@@ -1,0 +1,280 @@
+---
+id: 211
+title: "Laravel withSum() and withExists(): totals without loading rows"
+seoTitle: "Laravel withSum() and withExists() for List Pages"
+excerpt: "Hidden gem: withSum, withMax, withExists and withAggregate put totals and flags on each row in one query. Plus null sums, Postgres strings, the select() trap. 23 tests."
+date: 2026-11-30T02:30:00Z
+snippet: "Customer::withSum('orders as paid_total', 'total')->withExists('tickets')->get();"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+Your customer list shows four small things per row: number of orders, total paid, last order date, and a red dot when a ticket is open. To get them, you eager load every order and every ticket, then count and sum in PHP. The page has 20 rows. The query behind it just hydrated 9,000 order models.
+
+<TLDR
+  audience="Laravel + Vue developers building list pages, dashboards and admin tables that show counts, totals or yes/no flags per row"
+  learn={['withSum, withMax, withMin, withAvg and withExists, and the column names they produce', 'Aliases and closures: paid total and refunded total from the same relation', 'withAggregate() to pull one column from a belongsTo without loading the model', 'A paginated Inertia + Vue customer list in 2 queries', 'Gotchas we proved: null sums, decimal strings on Postgres, select() wiping the aggregate, filtering on the alias']}
+  tested="Laravel 13.44 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 · SQLite and PostgreSQL 17 (23 tests, 78 assertions)"
+>
+
+- `withCount()` has siblings: `withSum()`, `withMin()`, `withMax()`, `withAvg()` and `withExists()`. Each adds **one subquery** to the parent query, so you get the number on the row without loading a single child model.
+- Columns are named `{relation}_{function}_{column}` (`orders_sum_total`), or whatever you alias: `withSum(['orders as paid_total' => fn ($q) => $q->where('status', 'paid')], 'total')`.
+- `withExists()` comes back as a real `true`/`false`. Sums come back as `null` when there are no rows, and as **strings** for decimal columns on PostgreSQL. Add `withCasts()`.
+- Call `select()` **before** the aggregates. After them, it silently wipes the aggregate column.
+
+</TLDR>
+
+## What it is and why people miss it
+
+Everybody knows `withCount()`. Fewer people know it has had a family since Laravel 8: `withSum()`, `withMin()`, `withMax()` and `withAvg()` landed in 8.12 in October 2020 ([PR #34965](https://github.com/laravel/framework/pull/34965)), and `withExists()` in 8.42 in May 2021 ([PR #37302](https://github.com/laravel/framework/pull/37302)). In the docs they share one short section, "Other Aggregate Functions", right before the long eager loading chapter.
+
+```php title="app/Http/Controllers/CustomerController.php"
+use App\Models\Customer;
+
+$customers = Customer::query()
+    ->withCount('orders')                 // orders_count
+    ->withSum('orders', 'total')          // orders_sum_total
+    ->withMax('orders', 'placed_at')      // orders_max_placed_at
+    ->withExists('tickets')               // tickets_exists
+    ->get();
+```
+
+All of them go through one method, `withAggregate($relations, $column, $function)`. That method is public too, and it has a trick of its own we'll get to.
+
+<Diagram name="laravel-withsum-withexists-aggregates" alt="Two ways to build a customer list with orders, paid total, last order date and an open ticket flag. Eager loading orders and tickets loads every order row and computes the numbers in PHP, so memory grows with the number of orders. withCount, withSum, withMax and withExists add one correlated subquery per number to the customers query, so one query returns one row per customer and no order models are created." caption="Eager loading brings the rows to PHP. Aggregates bring the answer." />
+
+## The usual way vs aggregates
+
+Our lab has three customers. Ana has two paid orders (120.50 and 79.50) and a refunded one, plus an open ticket. Ben has one paid order of 15.25 and a 300.00 order that was soft deleted. Cy has nothing yet.
+
+<CodeCompare before="Eager load, then do math in PHP" after="Let the database answer">
+
+```php title="app/Http/Controllers/CustomerController.php"
+$customers = Customer::with(['orders', 'tickets', 'plan'])->get();
+
+$rows = $customers->map(fn ($c) => [
+    'name' => $c->name,
+    'plan' => $c->plan->name,
+    'orders' => $c->orders->count(),
+    'paid' => $c->orders->where('status', 'paid')->sum('total'),
+    'last_order_at' => $c->orders->max('placed_at'),
+    'needs_reply' => $c->tickets->contains('status', 'open'),
+]);
+```
+
+```php title="app/Http/Controllers/CustomerController.php"
+$customers = Customer::query()
+    ->select(['id', 'name', 'plan_id'])
+    ->withCount('orders')
+    ->withSum(['orders as paid_total' => fn ($q) => $q->where('status', 'paid')], 'total')
+    ->withMax('orders', 'placed_at')
+    ->withExists(['tickets as has_open_ticket' => fn ($q) => $q->where('status', 'open')])
+    ->withAggregate('plan', 'name')
+    ->get();
+```
+
+</CodeCompare>
+
+| | Eager load + PHP | Aggregates |
+|---|---|---|
+| Queries | 4 (customers, orders, tickets, plans) | **1** |
+| Child models in memory | every order and ticket | **none** |
+| Grows with | number of orders | number of customers |
+| Empty customer | `0` from `sum()` | `null` (see gotchas) |
+
+This is the one query Laravel built in our lab (table prefix trimmed):
+
+```sql
+select "id", "name", "plan_id",
+  (select count(*) from "orders" where "customers"."id" = "orders"."customer_id" and "orders"."deleted_at" is null) as "orders_count",
+  (select sum("orders"."total") from "orders" where "customers"."id" = "orders"."customer_id" and "status" = 'paid' and "orders"."deleted_at" is null) as "paid_total",
+  (select max("orders"."placed_at") from "orders" where "customers"."id" = "orders"."customer_id" and "orders"."deleted_at" is null) as "orders_max_placed_at",
+  exists(select * from "tickets" where "customers"."id" = "tickets"."customer_id" and "status" = 'open') as "has_open_ticket",
+  (select name from "plans" where "customers"."plan_id" = "plans"."id" limit 1) as "plan_name"
+from "customers" order by "id" asc
+```
+
+Notice `deleted_at is null`. The related model's global scopes apply, so Ben's deleted 300.00 order is not in his count or his total. Add `->withTrashed()` inside the closure when you want it: our lab got 315.25.
+
+## Aliases, closures and the naming rule
+
+Without an alias, the column is `snake_case("{relation} {function} {column}")`. Our lab checked `orders_sum_total`, `orders_avg_items` and `orders_min_placed_at`. `withExists('tickets')` gives `tickets_exists`.
+
+To aggregate the same relation twice, alias each one with `as`. The closure is a normal query constraint:
+
+```php
+$ana = Customer::withSum([
+    'orders as paid_total' => fn ($q) => $q->where('status', 'paid'),
+    'orders as refunded_total' => fn ($q) => $q->where('status', 'refunded'),
+], 'total')->find(1);
+
+$ana->paid_total;     // 200
+$ana->refunded_total; // 40
+```
+
+<Callout type="tip" title="Already have the models? Use load*()">
+
+`loadCount()`, `loadSum()`, `loadMax()`, `loadExists()` and `loadAggregate()` work on a model and on an Eloquent collection. On a collection, each call is **one** query for all the models. They also work on a paginator, which forwards the call to its collection: `$page->loadCount('orders')`.
+
+</Callout>
+
+## withAggregate(): one column from a parent, no model
+
+`withAggregate('plan', 'name')` with no function becomes `(select name from plans ... limit 1) as plan_name`. That's a neat way to show a parent's label without eager loading the whole `Plan` model, and without a join that you then have to alias around.
+
+Keep it for `belongsTo` and `hasOne`. On a `hasMany` it picks **any** row, and you can't steer it: Laravel strips the `orderBy` from your closure before it builds the subquery (it does that so `count`/`sum` don't break). For "the latest order's number", use [latestOfMany()](/laravel-latestofmany-has-one-of-many) instead.
+
+## Real-world example: a customer list in Vue
+
+The admin page lists customers 20 per page with their plan, order count, total paid, last order date and a "needs reply" badge.
+
+```php title="app/Http/Controllers/CustomerController.php"
+use App\Models\Customer;
+use Inertia\Inertia;
+
+class CustomerController
+{
+    public function index()
+    {
+        return Inertia::render('Customers/Index', [
+            'customers' => Customer::query()
+                ->select(['id', 'name', 'plan_id'])
+                ->withCount('orders')
+                ->withSum(['orders as paid_total' => fn ($q) => $q->where('status', 'paid')], 'total')
+                ->withMax('orders', 'placed_at')
+                ->withExists(['tickets as has_open_ticket' => fn ($q) => $q->where('status', 'open')])
+                ->withAggregate('plan', 'name')
+                ->withCasts(['paid_total' => 'decimal:2']) // [!code highlight]
+                ->orderBy('name')
+                ->paginate(20)
+                ->through(fn (Customer $c) => [
+                    'id' => $c->id,
+                    'name' => $c->name,
+                    'plan' => $c->plan_name,
+                    'orders' => $c->orders_count,
+                    'paid' => $c->paid_total ?? '0.00',
+                    'last_order_at' => $c->orders_max_placed_at,
+                    'needs_reply' => $c->has_open_ticket,
+                ]),
+        ]);
+    }
+}
+```
+
+```vue title="resources/js/pages/Customers/Index.vue"
+<script setup lang="ts">
+type Customer = {
+  id: number
+  name: string
+  plan: string
+  orders: number
+  paid: string
+  last_order_at: string | null
+  needs_reply: boolean
+}
+
+defineProps<{ customers: { data: Customer[] } }>()
+</script>
+
+<template>
+  <table>
+    <tr v-for="customer in customers.data" :key="customer.id">
+      <td>
+        {{ customer.name }}
+        <span v-if="customer.needs_reply" class="badge">needs reply</span>
+      </td>
+      <td>{{ customer.plan }}</td>
+      <td>{{ customer.orders }}</td>
+      <td>${{ customer.paid }}</td>
+      <td>{{ customer.last_order_at ?? 'never' }}</td>
+    </tr>
+  </table>
+</template>
+```
+
+Our lab test hit this route and asserted the Inertia props: Ana `paid` is `"200.00"` with `needs_reply` `true`, Ben is `"15.25"`, Cy is `"0.00"` with `last_order_at` `null` and plan `Free`. The whole page ran **2 queries**: the paginator's count and the list. `needs_reply` arrives in Vue as a real boolean, so `v-if` works without `=== 1` tricks.
+
+## Gotchas we proved
+
+<Callout type="gotcha" title="select() after the aggregate wipes it out">
+
+`withSum()` adds its subquery to the select list. A `select()` called afterwards replaces the whole list. `Customer::withSum('orders', 'total')->select('id', 'name')` came back **without** `orders_sum_total`, and reading it gave `null`, no error. With `Model::preventAccessingMissingAttributes()` on (part of [shouldBeStrict()](/laravel-model-should-be-strict)), it throws `MissingAttributeException`, which is one more reason to turn strict mode on locally. Call `select()` first. `addSelect()` is fine anywhere.
+
+</Callout>
+
+**An empty relation sums to `null`, not 0.** SQL `sum()` over zero rows is `NULL`, and Laravel doesn't wrap it in `coalesce()`. `withCount()` is the exception, it gives `0`. Casts keep `null` as `null`, so handle it in PHP (`?? 0`) or write your own `selectSub()` with `coalesce(sum(total), 0)`.
+
+**PostgreSQL returns decimal sums as strings.** On SQLite, Ana's `paid_total` was the float `200.0`. On PostgreSQL 17 it was the string `"200.00"`, and `withAvg('orders', 'total')` gave `"80.0000000000000000"`. Counts and exists were int and bool on both. If Vue does math with it, cast it: `withCasts(['paid_total' => 'float'])` gave `200.0` on Postgres, and `'decimal:2'` gives a stable 2-decimal string for display.
+
+**Aggregates don't borrow the child model's casts.** `Order` casts `placed_at` to `datetime`, but `orders_max_placed_at` was a plain string. `withCasts(['orders_max_placed_at' => 'datetime'])` gave a Carbon instance.
+
+**You can sort by the alias, but not always filter on it.** `orderByDesc('paid_total')` worked on both databases, with one surprise: PostgreSQL puts `null` first on a descending sort, so Cy (no orders) topped the "best customers" list. Use `orderByRaw('paid_total desc nulls last')` there. `where('paid_total', '>', 100)` worked on SQLite and failed on PostgreSQL with `column "paid_total" does not exist`, and so did `having()`. SQL evaluates `WHERE` before the select list exists. Two fixes that passed on Postgres:
+
+```php
+// counts: filter with has()
+Customer::has('orders', '>=', 2)->get();
+
+// anything else: wrap the query and filter the outer one
+Customer::query()
+    ->fromSub($customersWithTotals, 'customers')
+    ->where('paid_total', '>', 100)
+    ->get();
+```
+
+**`paginate()` columns are ignored.** `Customer::withCount('orders')->paginate(2, ['id'])` returned every column. The aggregate already set the select list, so the `$columns` argument has nothing to fill. Use `select()` before the aggregates instead.
+
+**Each aggregate is a correlated subquery.** Five aggregates means five subqueries per row. That's usually far cheaper than hydrating the children, but index the foreign key with the column you filter on, for example `orders (customer_id, status)`.
+
+## Try it yourself
+
+<TryIt title="Find counts and sums done in PHP">
+
+```bash
+grep -rnE --include='*.php' -e '->[a-z_]+->(count|sum|max|min|avg)\(' app resources/views
+```
+
+Each hit inside a loop or a `map()` is a candidate. If the relation isn't used for anything else on that page, replace the eager load with `withCount()`, `withSum()` or `withExists()`, then check the query log.
+
+</TryIt>
+
+## How useful is this?
+
+| | Score |
+|---|---|
+| Time saved per use | ★★★★☆ One line per number, no child models, and the page stops slowing down as data grows |
+| How often you'll reach for it | ★★★★★ Admin tables, dashboards, "3 comments" badges, "has unpaid invoice" dots |
+| Risk if misused | ★★☆☆☆ Null sums, string decimals on Postgres and the `select()` order are the traps |
+| **Overall** | **5 / 5**: the cheapest performance win on most list pages |
+
+## Recap
+
+- `withSum()`, `withMin()`, `withMax()`, `withAvg()` and `withExists()` put one number or flag per row in the parent query, with no child models loaded.
+- Columns are `{relation}_{function}_{column}`. Alias with `'orders as paid_total'` and constrain with a closure.
+- `withAggregate('plan', 'name')` pulls one parent column without loading the model. Don't use it on `hasMany`.
+- Sums are `null` for no rows, strings for decimals on PostgreSQL, and never cast like the child model. Use `withCasts()` and `?? 0`.
+- Call `select()` before the aggregates, and filter on aliases with `has()` or `fromSub()`, not `where()`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Which Laravel version has withSum() and withExists()?', a: 'withSum, withMin, withMax and withAvg arrived in Laravel 8.12 (October 2020, PR #34965) and withExists in 8.42 (May 2021, PR #37302). We tested on Laravel 13.44.' },
+  { q: 'Is withSum() faster than with() plus sum() in PHP?', a: 'For list pages, almost always. It sends one subquery per row instead of loading every child row into PHP. In our lab the customer list went from 4 queries and every order model to 1 query and no order models.' },
+  { q: 'Why is my withSum() result null instead of 0?', a: 'SQL sum() over zero rows returns NULL, and Laravel does not add coalesce(). Use ?? 0 in PHP, or a selectSub() with coalesce(sum(column), 0). withCount() always returns 0.' },
+  { q: 'Can I use where() on a withCount() or withSum() alias?', a: 'Not portably. SQLite allowed it in our lab, PostgreSQL rejected where() and having(). Use has() for counts, or wrap the query with fromSub() and filter the outer query.' },
+  { q: 'Do withSum() and withCount() respect soft deletes?', a: 'Yes. The related model global scopes apply, so soft deleted children are skipped. Add withTrashed() inside the closure to include them.' },
+]} />
+
+## Next steps
+
+- [withWhereHas()](/laravel-withwherehas-filter-and-eager-load), when you need the filtered children themselves, not just their count
+- [latestOfMany()](/laravel-latestofmany-has-one-of-many), for "the latest order" as a real model
+- [Model::shouldBeStrict()](/laravel-model-should-be-strict), to make the `select()` trap throw instead of returning `null`
+- [Laravel docs: Aggregating Related Models](https://laravel.com/framework/docs/13.x/eloquent-relationships#aggregating-related-models)
+
+## Sources
+
+- [Laravel 13 docs: Aggregating Related Models](https://laravel.com/framework/docs/13.x/eloquent-relationships#aggregating-related-models)
+- [Laravel 13 docs: Other Aggregate Functions](https://laravel.com/framework/docs/13.x/eloquent-relationships#other-aggregate-functions)
+- [laravel/framework PR #34965: withMax, withMin, withSum and withAvg (8.12)](https://github.com/laravel/framework/pull/34965)
+- [laravel/framework PR #35029: loadAggregate and load* methods (8.12)](https://github.com/laravel/framework/pull/35029)
+- [laravel/framework PR #37302: withExists (8.42)](https://github.com/laravel/framework/pull/37302)
+- [Source: QueriesRelationships concern](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Eloquent/Concerns/QueriesRelationships.php)
