@@ -1,0 +1,17 @@
+flowchart LR
+  A["`**Customer list:**
+  orders, paid total,
+  last order, open ticket`"] --> B{"`How do you get
+  the numbers?`"}
+  B -- "with('orders', 'tickets')" --> C["`Load **every order row**,
+  then count and sum
+  in PHP`"]
+  B -- "withCount / withSum /
+  withMax / withExists" --> D["`One correlated subquery
+  per number, inside
+  the customers query`"]
+  C --> E["`Memory grows with
+  orders, not customers`"]
+  D --> F["`One query, one row
+  per customer, no
+  order models`"]
