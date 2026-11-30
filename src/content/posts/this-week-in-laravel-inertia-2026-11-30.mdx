@@ -1,0 +1,299 @@
+---
+id: 210
+title: "This week in Laravel & Inertia: AI SDK 1.4.2 and Laravel 12.74, Nov 30, 2026"
+seoTitle: "This week in Laravel & Inertia: AI SDK 1.4.2, 12.74 (Nov 30)"
+excerpt: "AI SDK 1.4.2 streams tool input as the model writes it and flags failed tools for Claude. Laravel 12.74 caps request key bytes and escapes mail attributes."
+date: 2026-11-30T00:30:00Z
+snippet: "composer update laravel/ai laravel/framework"
+categories: [laravel]
+tags: [laravel, release, upgrade, testing]
+---
+Your chat UI says "Thinking…" for eleven seconds, then a tool call appears all at once. The model was writing that tool's input the whole time, you just couldn't see it. Laravel AI SDK **1.4.2** streams it as it arrives.
+
+On the framework side, Laravel **12.74.0** is a quiet-looking 12.x release with two fixes you want: a cap on request key bytes that closes an unauthenticated denial of service, and proper escaping of quotes in secured Markdown mail.
+
+<TLDR
+  audience="Laravel 12 and 13 developers using the Laravel AI SDK with streaming or Anthropic, and anyone still running Laravel 12 in production"
+  learn={['The new tool_input_start and tool_input_delta stream events, and how to show them in a Vue page', 'What 1.4.2 changes for Claude: is_error on failed tools, tool choice with structured output, prompt cache with ToolSearch', 'The 413 key byte limit and the Markdown mail escaping fix in Laravel 12.74.0', 'The small 12.74 fixes: trans_choice, passwordless logins, distinct speed']}
+  tested="laravel/ai 1.4.1 → 1.4.2 on Laravel 13.42 · PHP 8.4 · Pest (4 tests: failed tool → is_error for Anthropic, #[Strict] on Mistral, tool input events in stream(), tool_input_start in the raw SSE body) · Laravel 12.73.0 → 12.74.0 (5 tests: 413 on 30 MB of key bytes, quote in a mail attribute, passwordless login, trans_choice with spaces, distinct on 16,000 items). All fail or run slower on the old version. OpenAI-compatible, AG-UI and the Anthropic cache and tool choice changes checked against the PRs, not run."
+>
+
+- **AI SDK 1.4.2** emits `ToolInputStart` and `ToolInputDelta` while the model writes a tool call, on every provider except Ollama. The raw SSE stream gets `tool_input_start` and `tool_input_delta`, the Vercel protocol gets `tool-input-start` and `tool-input-delta`.
+- For Claude, a tool that throws is now sent back with `is_error: true`, `ToolChoice` works with native structured output, and `#[CacheToolDefinitions]` no longer breaks requests that end with `ToolSearch`. `#[Strict]` now also reaches Mistral and OpenRouter.
+- **Laravel 12.74.0** throws a 413 once request keys add up to more than 20 MB, backporting the fix Laravel 13 got in 13.38. In secured Markdown mail, a `"` inside an HTML attribute can no longer break out of it.
+- Also in 12.74: `trans_choice` reads conditions after `" | "`, a passwordless login clears the old password hash, and `distinct` went from 4.8 s to 1.2 s on 16,000 items in our lab.
+
+</TLDR>
+
+## The week at a glance
+
+| Package | Version | Released (UTC) | Should you hurry? |
+|---|---|---|---|
+| `laravel/ai` | 1.4.2 | Nov 24 | Soon, it's fixes plus new stream events |
+| `laravel/framework` (12.x line) | 12.74.0 | Nov 24 | **Yes**, it closes an unauthenticated DoS |
+
+Laravel 13.44 came out the same day and has its own post: [Laravel 13.44: FormRequest model(), lockForNoKeyUpdate() and slow transaction alerts](/laravel-13-44-form-request-model-no-key-lock). Inertia's Laravel adapter shipped 3.8 the day before, covered in [inertia-laravel 3.8: forgetFlashed() and toasts that survive a deploy](/inertia-laravel-3-8-flash-data). The Inertia client, Wayfinder, Boost and Reverb had no new releases.
+
+**Coming up:** the Laravel blog is announcing "the new era of Laravel" on **Tuesday, December 1, at 10am PT** (18:00 UTC). No details yet, and we won't guess. We'll cover whatever ships.
+
+## AI SDK 1.4.2: tool input streams as the model writes it
+
+Providers stream a tool call's arguments in pieces, but until now every gateway waited for the whole input before emitting `ToolCall`. With a big input, that's a long silence in your UI. 1.4.2 adds two events that fire as the pieces arrive ([#1239](https://github.com/laravel/ai/pull/1239)):
+
+| Event | Raw SSE `type` | Vercel protocol | Carries |
+|---|---|---|---|
+| `ToolInputStart` | `tool_input_start` | `tool-input-start` | `toolId`, `toolName` |
+| `ToolInputDelta` | `tool_input_delta` | `tool-input-delta` | `toolId`, `delta` (a JSON fragment) |
+| `ToolInputError` | `tool_input_error` | reported as a failed call | `toolId`, `toolName`, `input`, `error` |
+
+`ToolInputError` fires when a call gets cut off before it completes, for example by the token limit. Tools still run at the same moment as before, so this only changes what the client sees.
+
+Here's what our lab got from Anthropic for one tool call with its input split in two:
+
+```text
+stream_start > tool_input_start > tool_input_delta > tool_input_delta > tool_call > tool_result > stream_start > text_start > text_delta > text_end > stream_end
+```
+
+On 1.4.1 the same stream went straight from `stream_start` to `tool_call`.
+
+### Show it in a Vue page
+
+A streamed reply lives on its own route, not an Inertia visit:
+
+```php title="routes/web.php"
+use App\Ai\Agents\SupportAgent;
+use Illuminate\Http\Request;
+
+Route::post('/support/stream', function (Request $request) {
+    $validated = $request->validate(['question' => ['required', 'string', 'max:2000']]);
+
+    return (new SupportAgent)->stream($validated['question']);
+})->middleware('auth');
+```
+
+The default response sends one `data: {json}` line per event. Read it with `fetch` and flip a status line when a tool starts:
+
+```vue title="resources/js/components/SupportChat.vue"
+<script setup lang="ts">
+import { ref } from 'vue'
+
+const status = ref('')
+const answer = ref('')
+
+const xsrf = () => decodeURIComponent(document.cookie.match(/XSRF-TOKEN=([^;]+)/)?.[1] ?? '')
+
+async function ask(question: string) {
+  answer.value = ''
+  const response = await fetch('/support/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrf() },
+    body: JSON.stringify({ question }),
+  })
+
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += value
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+
+    for (const line of lines) {
+      if (!line.startsWith('data: ') || line === 'data: [DONE]') continue
+      const event = JSON.parse(line.slice(6))
+
+      if (event.type === 'tool_input_start') status.value = `Calling ${event.tool_name}…` // [!code highlight]
+      if (event.type === 'tool_result') status.value = ''
+      if (event.type === 'text_delta') answer.value += event.delta
+    }
+  }
+}
+</script>
+```
+
+We ran that parsing loop in Node against the SSE body from our lab, fed in 37-byte chunks so events split across reads. It showed `Calling SearchDocs…` and then the answer.
+
+<Callout type="heads-up" title="Three side effects to know about">
+
+On streamed Anthropic requests, every function tool now carries `eager_input_streaming: true`. A proxy behind `ANTHROPIC_URL` that rejects that field will fail streamed requests with tools, and there's no opt-out yet. Streamed and prompted Anthropic requests also stop sharing a prompt cache, because their tool definitions differ. And broadcast agents now send one event per fragment: add `#[WithoutBroadcasting(ToolInputDelta::class)]` if that's too chatty.
+
+</Callout>
+
+## AI SDK 1.4.2: better manners with Claude
+
+Last week's 1.4.1 turned a throwing sub-agent into a failed tool call. 1.4.2 tells Claude about it properly. A failed `ToolResult` now goes out with `is_error: true`, which is what Anthropic documents for tool errors, and the flag is replayed from stored conversations too ([#1250](https://github.com/laravel/ai/pull/1250)).
+
+```php title="tests/Feature/FailedToolTest.php"
+use App\Ai\Tools\SearchDocs;
+use Illuminate\Support\Facades\Http;
+
+use function Laravel\Ai\agent;
+
+it('flags a failed tool result as an error for Claude', function () {
+    // two faked Anthropic replies: a tool_use for SearchDocs, then a short text answer
+    Http::fakeSequence('api.anthropic.com/*')->push($toolUse)->push($finalText);
+    SearchDocs::$onHandle = fn () => throw new RuntimeException('Docs index is down.'); // lab hook: make the tool throw
+
+    agent('Answer with the docs tool.', tools: [new SearchDocs])
+        ->prompt('Refund policy?', provider: 'anthropic');
+
+    $toolResult = collect(Http::recorded()[1][0]->data()['messages'])
+        ->flatMap(fn ($message) => is_array($message['content']) ? $message['content'] : [])
+        ->firstWhere('type', 'tool_result');
+
+    expect($toolResult['is_error'])->toBeTrue(); // 1.4.1: no is_error key
+});
+```
+
+The other Anthropic fixes:
+
+- **Tool choice with structured output** ([#1251](https://github.com/laravel/ai/pull/1251)). A structured agent with tools always sent `tool_choice: auto`, so `ToolChoice::none`, `required` and `tool()` were ignored. They're sent now. Heads up: models that reject a forced tool choice will return the API's 400 for `required` here, like they already did without a schema.
+- **Prompt cache with `ToolSearch` last** ([#1249](https://github.com/laravel/ai/pull/1249)). `#[CacheToolDefinitions]` put `cache_control` on the last tool. When that was a deferred tool, Anthropic rejected the whole request. The breakpoint now goes on the last non-deferred tool.
+
+## The rest of 1.4.2
+
+- **`#[Strict]` reaches Mistral and OpenRouter** ([#1233](https://github.com/laravel/ai/pull/1233)). Their tool definitions now get `strict: true`. Our lab test asserted it in the Mistral request body on 1.4.2. On 1.4.1 the key was missing. Groq, Cohere, DeepSeek and the OpenAI-compatible driver are unchanged.
+- **Reasoning is replayed on the OpenAI-compatible provider** in tool loops ([#1245](https://github.com/laravel/ai/pull/1245)), which reasoning models served by vLLM or SGLang expect.
+- **AG-UI replays keep the provider call id** ([#1241](https://github.com/laravel/ai/pull/1241)). OpenAI rejected the next turn with `Missing required parameter: 'input[N].call_id'`.
+
+## Laravel 12.74.0: the 413 you want
+
+`TrimStrings` and `ConvertEmptyStringsToNull` walk every input key, and they run globally before routing and auth. One very long JSON key holding a big array made them build a fresh copy of that key per element. The PR measured about 30 seconds of CPU for a body of roughly 590 KB, sent by anyone, no login needed ([#62582](https://github.com/laravel/framework/pull/62582)).
+
+12.74 keeps a running total of key bytes per request. Past 20 MB, it throws `PostTooLargeException`, which renders as a **413**. It's a backport of the cap Laravel 13 got in 13.38.
+
+```php title="tests/Feature/KeyByteLimitTest.php"
+use Illuminate\Support\Facades\Route;
+
+it('answers 413 when the input keys add up to more than 20 MB', function () {
+    Route::post('/webhooks/orders', fn () => response()->json(['ok' => true]));
+
+    $hugeKey = str_repeat('k', 300_000);              // ~300 KB key
+    $payload = [$hugeKey => array_fill(0, 100, 'x')]; // 100 items -> ~30 MB of key bytes
+
+    $this->postJson('/webhooks/orders', $payload)->assertStatus(413); // 12.73: 200
+    $this->postJson('/webhooks/orders', ['order' => ['id' => 1, 'lines' => [1, 2]]])->assertOk();
+});
+```
+
+Normal payloads are nowhere near 20 MB of keys. If you have a real endpoint that is, override `$maxKeyBytes` in your own subclass of the middleware.
+
+<Callout type="pro-tip" title="Laravel 12 still gets security fixes">
+
+Laravel 12 is inside its security window until February 2027, and this is exactly the kind of fix that lands there. If you're not ready for 13 yet, keep taking 12.x releases.
+
+</Callout>
+
+## Laravel 12.74.0: quotes stay inside mail attributes
+
+With `Markdown::withSecuredEncoding()` on, `{{ }}` in a Markdown mail escaped `<`, `>` and Markdown brackets, but not quotes. Inside an HTML attribute, that's the one character that matters ([#62597](https://github.com/laravel/framework/pull/62597)).
+
+```blade title="resources/views/mail/product-shared.blade.php"
+<x-mail::message>
+<img src="https://shop.test/p.png" alt="{{ $productName }}">
+
+Someone shared {{ $productName }} with you.
+</x-mail::message>
+```
+
+With a product name of `Mug" onerror="alert(1)`, here's the rendered `<img>` from our lab (inline styles trimmed):
+
+<CodeCompare before="Laravel 12.73.0" after="Laravel 12.74.0">
+
+```html title="rendered mail"
+<img src="https://shop.test/p.png" alt="Mug" onerror="alert(1)">
+```
+
+```html title="rendered mail"
+<img src="https://shop.test/p.png" alt="Mug&quot; onerror=&quot;alert(1)">
+```
+
+</CodeCompare>
+
+Most mail clients strip handlers like `onerror`, but don't count on every client, or on the web view of the same template. If you send user-supplied text through secured Markdown mail, this one's for you.
+
+## The rest of 12.74
+
+| Fix | What changed | PR |
+|---|---|---|
+| `trans_choice` | `'{0} No orders \| {1} One order'` returned `" No orders "` for 1. The condition after `" \| "` is read now | [#62562](https://github.com/laravel/framework/pull/62562) |
+| Passwordless login | Logging in a user with no password (magic link, impersonation) after one with a password kept the old hash, and Sanctum answered 401 | [#62561](https://github.com/laravel/framework/pull/62561) |
+| `distinct` | 16,000 items: **4.8 s on 12.73, 1.2 s on 12.74** in our lab | [#62594](https://github.com/laravel/framework/pull/62594) |
+| Numeric rules | `multiple_of` and field-based `gt`/`gte`/`lt`/`lte` normalise input like `min`/`max`. The `decimal:N` cast throws `MathException` on input those rules reject | [#62589](https://github.com/laravel/framework/pull/62589) |
+| Broadcasting stub | `install:broadcasting` publishes `channels.php` comparing user IDs as strings, so a UUID starting with `9` no longer matches user `9`. New installs only | [#62569](https://github.com/laravel/framework/pull/62569) |
+| `db` command | MySQL, MariaDB and SQL Server passwords go through the environment, not the command line | [#62592](https://github.com/laravel/framework/pull/62592) |
+| JSON Schema | `uniqueItems` compares scalars strictly, so `['1', '01']` isn't a duplicate | [#62557](https://github.com/laravel/framework/pull/62557) |
+| Laravel Cloud | Scheduled task output goes to the Cloud log socket. Nothing changes off Cloud | [#62612](https://github.com/laravel/framework/pull/62612) |
+
+The broadcasting stub is worth a look even on an old app. Published stubs don't update themselves:
+
+```php title="routes/channels.php"
+Broadcast::channel('App.Models.User.{id}', function ($user, $id) {
+    return (int) $user->id === (int) $id; // [!code --]
+    return (string) $user->id === (string) $id; // [!code ++]
+});
+```
+
+<TryIt title="Try it yourself">
+
+Run this in a Laravel 12 app before and after `composer update laravel/framework`:
+
+```php title="tests/Feature/Laravel1274Test.php"
+use Illuminate\Auth\GenericUser;
+use Illuminate\Support\Facades\Auth;
+
+it('reads every trans_choice condition', function () {
+    expect(trans_choice('{0} No orders | {1} One order | [2,*] :count orders', 1))->toBe('One order');
+});
+
+it('forgets the password hash when a passwordless user logs in', function () {
+    Auth::guard('web')->login(new GenericUser(['id' => 1, 'password' => bcrypt('secret')]));
+    Auth::guard('web')->login(new GenericUser(['id' => 2, 'password' => null]));
+
+    expect(session()->has('password_hash_web'))->toBeFalse();
+});
+```
+
+Both fail on 12.73.0 and pass on 12.74.0.
+
+</TryIt>
+
+## Upgrade notes
+
+- **Laravel AI SDK:** `composer update laravel/ai` to 1.4.2. If you call Anthropic through a proxy with `ANTHROPIC_URL`, test a streamed request with tools first (`eager_input_streaming`). If your frontend parses the stream, ignore the event types it doesn't know, or use the new ones. Broadcast agents get one event per tool input fragment.
+- **Anthropic structured agents:** a `ToolChoice` you set is now sent. If you set `required` on a model that rejects forced tool choice, you'll see a 400.
+- **Laravel 12:** update to 12.74.0 this week. If an endpoint legitimately posts more than 20 MB of keys, raise `$maxKeyBytes`. If you rely on the broadcasting stub, update your `routes/channels.php` by hand.
+- **Laravel 13:** take 13.44.1. The key byte cap has been there since 13.38.
+
+## Recap
+
+- AI SDK 1.4.2 streams tool input with `ToolInputStart`, `ToolInputDelta` and `ToolInputError`, so your UI can show a tool call while the model writes it.
+- Claude gets `is_error` on failed tools, your `ToolChoice` with structured output, and a working cache breakpoint with `ToolSearch`. `#[Strict]` now covers Mistral and OpenRouter.
+- Laravel 12.74.0 caps request key bytes at 20 MB (413 past that) and escapes quotes in secured Markdown mail attributes.
+- Plus `trans_choice`, passwordless login, `distinct` speed and a safer broadcasting stub.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Do I need to change my code for the new tool input events?', a: 'No. They are extra events in the stream. A client that ignores unknown types keeps working. Use them if you want to show a tool call before it completes.' },
+  { q: 'Will the 20 MB key limit break my uploads?', a: 'No. It counts the bytes of input keys, not values or files. A normal form or JSON body uses a few kilobytes of keys at most.' },
+  { q: 'Is 12.74 a security release?', a: 'It carries the backport of an unauthenticated denial of service fix and the Markdown mail attribute escaping fix. Treat it like one and update this week.' },
+  { q: 'I am on Laravel 13. Is any of the 12.74 section relevant?', a: 'Not as an update. Laravel 13 has had the key byte cap since 13.38, and got the other fixes in 13.43 or 13.44. The broadcasting stub tip applies to any app that published the old stub.' },
+  { q: 'What is the new era of Laravel event?', a: 'An announcement the Laravel blog lists for Tuesday, December 1, at 10am PT. Nothing has been published about its content yet.' },
+]} />
+
+## Next steps
+
+- [Laravel 13.44: FormRequest model(), lockForNoKeyUpdate() and slow transaction alerts](/laravel-13-44-form-request-model-no-key-lock)
+- [inertia-laravel 3.8: forgetFlashed() and toasts that survive a deploy](/inertia-laravel-3-8-flash-data)
+- [This week in Laravel & Inertia, Nov 23: AI SDK 1.4.1 and Laravel 12.73](/this-week-in-laravel-inertia-2026-11-23)
+- [Call the Laravel AI SDK from a Vue page](/laravel-ai-sdk-vue)
+
+## Sources
+
+- [laravel/ai v1.4.2 release notes](https://github.com/laravel/ai/releases/tag/v1.4.2): [#1239](https://github.com/laravel/ai/pull/1239), [#1250](https://github.com/laravel/ai/pull/1250), [#1251](https://github.com/laravel/ai/pull/1251), [#1249](https://github.com/laravel/ai/pull/1249), [#1233](https://github.com/laravel/ai/pull/1233), [#1245](https://github.com/laravel/ai/pull/1245), [#1241](https://github.com/laravel/ai/pull/1241)
+- [laravel/framework v12.74.0 release notes](https://github.com/laravel/framework/releases/tag/v12.74.0): [#62582](https://github.com/laravel/framework/pull/62582), [#62597](https://github.com/laravel/framework/pull/62597), [#62562](https://github.com/laravel/framework/pull/62562), [#62561](https://github.com/laravel/framework/pull/62561), [#62594](https://github.com/laravel/framework/pull/62594), [#62589](https://github.com/laravel/framework/pull/62589), [#62569](https://github.com/laravel/framework/pull/62569), [#62592](https://github.com/laravel/framework/pull/62592), [#62557](https://github.com/laravel/framework/pull/62557), [#62612](https://github.com/laravel/framework/pull/62612)
+- [Laravel blog](https://laravel.com/blog) (event announcement for December 1)
+- [Laravel support policy](https://laravel.com/docs/13.x/releases#support-policy)
