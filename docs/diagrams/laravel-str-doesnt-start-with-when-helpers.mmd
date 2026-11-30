@@ -1,0 +1,6 @@
+flowchart TD
+  A["A Vue avatar path arrives"] --> B{"doesntStartWith http or https?"}
+  B -- "Yes, a relative path" --> C["whenDoesntStartWith prepends the CDN"]
+  B -- "No, already absolute" --> D["Leave the URL alone"]
+  C --> E["Inertia prop: a full URL the page can render"]
+  D --> E

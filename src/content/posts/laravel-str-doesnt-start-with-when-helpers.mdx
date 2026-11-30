@@ -1,0 +1,246 @@
+---
+id: 215
+title: "Laravel Str::doesntStartWith() and Stringable when* helpers"
+excerpt: "Rewrite Vue asset URLs with Str::doesntStartWith() and Stringable when* helpers. Empty needles, case rules, and a callback that must return. 18 tests."
+date: 2026-11-30T22:28:00Z
+snippet: "Str::of($path)->whenDoesntStartWith('https://', fn ($s) => $s->prepend($cdn));"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+Your Vue page gets avatar paths that are sometimes `avatars/ana.png` and sometimes a full CDN URL. You keep writing `if (! Str::startsWith($path, 'https://'))`. Laravel already has the negative check, and a fluent `when*` chain that does the rewrite without the `if`.
+
+<TLDR
+  audience="Laravel + Vue developers shaping Inertia props, asset URLs and string fields"
+  learn={['Str::doesntStartWith() and doesntEndWith(), including array and Collection needles', 'Stringable whenDoesntStartWith() to prepend a CDN only on relative paths', 'Why an empty needle is a non-match, unlike PHP str_starts_with()', 'Why prefix checks are case-sensitive and have no ignoreCase flag', 'Why a when* callback must return the Stringable, or the chain breaks']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 (18 tests, 90 assertions)"
+>
+
+- `Str::doesntStartWith()` and `doesntEndWith()` arrived in Laravel 12.20. They are the readable inverse of `startsWith()` / `endsWith()`, and they accept a string, an array, or a Collection of needles.
+- `Str::of($path)->whenDoesntStartWith(['http://', 'https://'], fn ($s) => $s->prepend($cdn))` rewrites a relative Vue asset path and leaves an absolute URL alone.
+- An empty needle is **ignored**. PHP's `str_starts_with('hello', '')` is `true`; Laravel's `Str::doesntStartWith('hello', '')` is also `true`, because `startsWith()` treats `''` as a non-match.
+- Prefix and suffix checks are **case-sensitive** and have no `ignoreCase` flag. `doesntContain()` does. `whenContains()` cannot take `ignoreCase` either: its third argument is the default callback.
+- A `when*` callback that returns nothing keeps the original string. A callback that returns a plain `string` breaks the next method on the chain.
+
+</TLDR>
+
+## The negative check you already wanted
+
+`Str::doesntStartWith()` and `Str::doesntEndWith()` landed in Laravel 12.20.0, added by [balboacodes in PR #56168](https://github.com/laravel/framework/pull/56168) (merged 1 July 2025, released 8 July 2025). They exist so you can stop writing `! Str::startsWith()`. The fluent versions live on `Stringable` too, including the `str()` helper.
+
+```php title="app/Support/assets.php"
+use Illuminate\Support\Str;
+
+Str::doesntStartWith('avatars/ana.png', 'https://'); // true
+Str::doesntStartWith('https://cdn.test/ana.png', 'https://'); // false
+
+Str::doesntEndWith('posts', '/');  // true
+Str::doesntEndWith('posts/', '/'); // false
+```
+
+Pass an array (or a Collection) when any of several prefixes should count as a match. The method returns `true` only when the string starts with **none** of them:
+
+```php
+Str::doesntStartWith('https://cdn.test/a.png', ['http://', 'https://']); // false
+Str::doesntStartWith('avatars/a.png', ['http://', 'https://']);          // true
+Str::doesntStartWith('avatars/a.png', collect(['http://', 'https://'])); // true
+```
+
+## Rewrite the path in one chain
+
+The `when*` helpers on `Stringable` run a callback only when the check passes. `whenStartsWith()`, `whenEndsWith()`, `whenContains()` and friends arrived in Laravel 8.79 (PR [#40320](https://github.com/laravel/framework/pull/40320) and [#40285](https://github.com/laravel/framework/pull/40285), 12 January 2022). `whenDoesntStartWith()` and `whenDoesntEndWith()` joined them in 12.20, with the negative checks.
+
+That is the right tool for a Vue avatar that might already be a full URL:
+
+<CodeCompare before="if (! startsWith)" after="whenDoesntStartWith">
+
+```php title="app/Http/Controllers/TeamController.php"
+$url = $user->avatar;
+if (! Str::startsWith($url, ['http://', 'https://'])) {
+    $url = 'https://cdn.test/'.ltrim($url, '/');
+}
+```
+
+```php title="app/Http/Controllers/TeamController.php"
+$url = (string) Str::of($user->avatar)->whenDoesntStartWith(
+    ['http://', 'https://'],
+    fn (Stringable $s) => $s->ltrim('/')->prepend('https://cdn.test/'),
+);
+```
+
+</CodeCompare>
+
+A path of `avatars/ana.png` becomes `https://cdn.test/avatars/ana.png`. `https://cdn.test/sam.png` and a leftover `http://` URL stay as they are.
+
+`whenEndsWith` is the same idea at the other end: strip a trailing slash, or append `.md` only when it is missing.
+
+```php
+(string) Str::of('posts/')->whenEndsWith('/', fn (Stringable $s) => $s->rtrim('/'));
+// 'posts'
+```
+
+<Diagram name="laravel-str-doesnt-start-with-when-helpers" alt="A Vue avatar path arrives. If it does not start with http or https, whenDoesntStartWith prepends the CDN. If it is already absolute, the URL is left alone. Either way, the Inertia prop is a full URL the page can render." caption="Relative paths get a CDN prefix. Absolute URLs pass through." />
+
+## An empty needle is not a prefix
+
+PHP's `str_starts_with('hello', '')` and `str_ends_with('hello', '')` are `true`. Laravel skips empty needles on purpose: the loop only counts a needle when `(string) $needle !== ''`. So:
+
+```php
+str_starts_with('hello', '');          // true
+Str::startsWith('hello', '');          // false
+Str::doesntStartWith('hello', '');     // true
+Str::doesntStartWith('hello', ['']);   // true
+Str::startsWith('hello', ['', 'he']);  // true, because 'he' matches
+```
+
+An empty needles array is the same idea: `startsWith($s, [])` is `false`, so `doesntStartWith($s, [])` is `true`. If you build the needle list from request input and it comes out empty, every string will look like a non-match, and `whenDoesntStartWith` will always run the callback.
+
+<Callout type="gotcha" title="Empty string vs PHP">
+
+Do not use `doesntStartWith($value, '')` as a "has a prefix" check. Laravel will say it does not start with `''`, even though PHP says it does. Filter empty needles out of the array, or use `filled($prefix)` before you call the helper.
+
+</Callout>
+
+## Case-sensitive, and no ignoreCase
+
+`Str::contains()` and `doesntContain()` take `ignoreCase: true`. `startsWith()`, `endsWith()`, `doesntStartWith()` and `doesntEndWith()` do not.
+
+```php
+Str::doesntStartWith('jason', 'J');                 // true
+Str::contains('jason', 'JAS', ignoreCase: true);    // true
+Str::doesntContain('jason', 'JAS', ignoreCase: true); // false
+```
+
+The same rule bites `chopStart()`: `Str::chopStart('HTTPS://laravel.com', 'https://')` leaves the string unchanged. Pass both casings if you really need to, or lowercase the value first.
+
+`whenContains()` looks like it could take that flag. It cannot. Its third argument is the **default callback**, the one that runs when the needle is missing. Passing `true` throws a `TypeError`. A case-mismatched needle just misses:
+
+```php
+(string) Str::of('HELLO')->whenContains(
+    'hello',
+    fn (Stringable $s) => $s->append(' hit'),
+    fn (Stringable $s) => $s->append(' miss'),
+);
+// 'HELLO miss'
+```
+
+If you need a case-insensitive contains check, call `contains()` yourself and pass the boolean into `when()`:
+
+```php
+Str::of($value)->when(
+    fn (Stringable $s) => $s->contains('hello', ignoreCase: true),
+    fn (Stringable $s) => $s->lower(),
+);
+```
+
+## Return the Stringable, or the chain lies to you
+
+`when*` is built on `Conditionable::when()`. The callback's return value is kept, unless it is `null`, in which case you get the original instance back (`$callback(...) ?? $this`).
+
+```php
+// Forgot to return: upper() ran, but the chain still holds 'hello'.
+$forgot = Str::of('hello')->whenStartsWith('h', function (Stringable $s) {
+    $s->upper();
+});
+(string) $forgot; // 'hello'
+
+// Returned a plain string: the next method fatals.
+$plain = Str::of('hello')->whenStartsWith('h', fn (Stringable $s) => $s->upper()->toString());
+$plain->lower(); // Error: Call to a member function lower() on string
+```
+
+Return the `Stringable`. Cast to `string` only at the end, when you assign the Inertia prop.
+
+Numeric needles are cast to strings (`startsWith('7a', 7)` is `true`). Multibyte prefixes work (`'Jönköping'` starts with `'Jö'`, not `'Jo'`). A `null` entry in the needles array is ignored, same as an empty string.
+
+## When to use chopStart or start instead
+
+`whenDoesntStartWith` is for a **transform** of the whole string (prepend a CDN, title-case a heading, append an extension). If you only want to add or remove a prefix, the dedicated helpers are shorter:
+
+| Goal | Helper |
+| --- | --- |
+| Is this *not* a CDN URL? | `Str::doesntStartWith($path, ['http://', 'https://'])` |
+| Prepend a CDN only when needed | `Str::of($path)->whenDoesntStartWith([...], fn ($s) => $s->prepend($cdn))` |
+| Strip `https://` or `http://` | `Str::chopStart($url, ['https://', 'http://'])` |
+| Guarantee a leading `/` | `Str::start($path, '/')` |
+| Guarantee a trailing `/` | `Str::finish($path, '/')` |
+
+`Str::start()` will not double the prefix. `chopStart()` only removes a match at the beginning, and it is case-sensitive too.
+
+## An Inertia team page
+
+We rendered a `Team/Index` page with mixed avatar values. The relative path picked up the CDN, the two absolute URLs were left alone, and a trailing slash on the index path was stripped:
+
+```php title="app/Http/Controllers/TeamController.php"
+return Inertia::render('Team/Index', [
+    'users' => collect($users)->map(fn (array $user) => [
+        'name' => $user['name'],
+        'avatar' => (string) Str::of($user['avatar'])->whenDoesntStartWith(
+            ['http://', 'https://'],
+            fn (Stringable $s) => $s->ltrim('/')->prepend('https://cdn.test/'),
+        ),
+    ])->all(),
+    'indexPath' => (string) Str::of('team/')->whenEndsWith('/', fn (Stringable $s) => $s->rtrim('/')),
+]);
+```
+
+The props were `https://cdn.test/avatars/ana.png`, `https://cdn.test/sam.png`, `http://legacy.test/lee.png`, and `indexPath: 'team'`.
+
+<TryIt title="Try it yourself">
+
+```php
+use Illuminate\Support\Str;
+use Illuminate\Support\Stringable;
+
+$cdn = 'https://cdn.test/';
+
+foreach (['avatars/ana.png', 'https://cdn.test/sam.png', ''] as $path) {
+    $url = (string) Str::of($path)->whenDoesntStartWith(
+        ['http://', 'https://'],
+        fn (Stringable $s) => $s->whenNotEmpty(fn (Stringable $s) => $s->prepend($cdn)),
+    );
+    dump($path, $url, Str::doesntStartWith($path, ''));
+}
+```
+
+The empty path is the interesting row: `doesntStartWith('', '')` is `true`, and `whenNotEmpty` stops you prepending the CDN onto nothing.
+
+</TryIt>
+
+## Recap
+
+- `doesntStartWith()` / `doesntEndWith()` are the inverse of `startsWith()` / `endsWith()`. They accept a string, an array or a Collection.
+- `whenDoesntStartWith()` is the fluent rewrite for Vue asset paths: prepend a CDN on relative values, leave absolute URLs alone.
+- An empty needle is ignored, so `doesntStartWith('hello', '')` is `true`, unlike PHP's `str_starts_with()`.
+- Prefix checks are case-sensitive and have no `ignoreCase` flag. `whenContains()`'s third argument is a default callback, not that flag.
+- Return the `Stringable` from a `when*` callback. Returning nothing keeps the original string; returning a plain `string` breaks the chain.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Which Laravel version added these helpers?', a: 'whenStartsWith() and the other when* checks arrived in Laravel 8.79 (12 January 2022, PRs #40285 and #40320). Str::doesntStartWith(), doesntEndWith(), whenDoesntStartWith() and whenDoesntEndWith() arrived in Laravel 12.20.0 (8 July 2025, PR #56168). We tested on Laravel 13.44.1.' },
+  { q: 'Why is doesntStartWith(\'hello\', \'\') true?', a: 'Laravel skips empty needles, so startsWith() is false and the negative helper is true. PHP\'s str_starts_with(\'hello\', \'\') is the opposite: true. Filter empty prefixes out before you call the helper.' },
+  { q: 'Can I make startsWith() case-insensitive?', a: 'Not with a flag. contains() and doesntContain() take ignoreCase: true; the prefix and suffix helpers do not. Lowercase both sides, or pass every casing you need to accept.' },
+  { q: 'Why did my whenContains(..., true) throw?', a: 'The third argument is the default callback, not ignoreCase. Passing true is a TypeError. Use when(fn ($s) => $s->contains(\'needle\', ignoreCase: true), ...) if you need a case-insensitive branch.' },
+  { q: 'whenStartsWith ran, but the string did not change. Why?', a: 'The callback probably did not return the Stringable. Conditionable::when() keeps the original instance when the callback returns null. If you returned toString(), the next chained method will fatal on a plain string.' },
+]} />
+
+## Next steps
+
+- [Arr::from(), Arr::hasAny() and Str::apa()](/laravel-arr-from-hasany-str-apa), more helpers that show up in Inertia props
+- [API resources for Vue](/laravel-api-resources-vue), when this rewrite belongs in a resource
+- [Laravel 13 docs: Str::doesntStartWith()](https://laravel.com/docs/13.x/strings#method-str-doesnt-start-with)
+- [Laravel 13 docs: whenDoesntStartWith](https://laravel.com/docs/13.x/strings#method-fluent-str-when-doesnt-start-with)
+
+## Sources
+
+- [Laravel 13 docs: Str::doesntStartWith()](https://laravel.com/docs/13.x/strings#method-str-doesnt-start-with)
+- [Laravel 13 docs: Str::doesntEndWith()](https://laravel.com/docs/13.x/strings#method-str-doesnt-end-with)
+- [Laravel 13 docs: whenDoesntStartWith](https://laravel.com/docs/13.x/strings#method-fluent-str-when-doesnt-start-with)
+- [Laravel 13 docs: whenStartsWith](https://laravel.com/docs/13.x/strings#method-fluent-str-when-starts-with)
+- [laravel/framework PR #56168: doesntStartWith() and doesntEndWith() (12.20.0)](https://github.com/laravel/framework/pull/56168)
+- [laravel/framework v12.20.0](https://github.com/laravel/framework/releases/tag/v12.20.0)
+- [laravel/framework PR #40320: whenStartsWith() and friends (8.79.0)](https://github.com/laravel/framework/pull/40320)
+- [laravel/framework v8.79.0](https://github.com/laravel/framework/releases/tag/v8.79.0)
+- [Source: Str::doesntStartWith()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Support/Str.php)
+- [Source: Stringable whenDoesntStartWith()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Support/Stringable.php)
+- [Source: Conditionable::when()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Conditionable/Traits/Conditionable.php)
