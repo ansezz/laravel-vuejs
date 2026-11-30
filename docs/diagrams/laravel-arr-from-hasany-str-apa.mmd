@@ -1,0 +1,13 @@
+flowchart TD
+  A["`A mixed value arrives
+  in the controller`"] --> B{"`Arr::from()`"}
+  B -- "array" --> C["`Return it as-is`"]
+  B -- "Collection" --> D["`all(): items stay
+  as they are, so models
+  stay models`"]
+  B -- "Model / Arrayable" --> E["`toArray(): hidden
+  attributes are dropped`"]
+  B -- "Jsonable, Traversable
+  or a plain object" --> F["`Decode, iterate,
+  or PHP (array) cast`"]
+  B -- "string, int, bool, null" --> G["`InvalidArgumentException`"]
