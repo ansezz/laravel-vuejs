@@ -1,0 +1,278 @@
+---
+id: 212
+title: "Laravel Arr::from(), Arr::hasAny() and Str::apa(): cleaner Vue props"
+seoTitle: "Laravel Arr::from(), hasAny() and Str::apa()"
+excerpt: "Hidden gem: Arr::from() converts Collections and objects, hasAny() checks optional keys, Str::apa() titles without capitalizing every 'a'. 27 tests."
+date: 2026-11-30T09:50:00Z
+snippet: "Arr::from($payload); Arr::hasAny($filters, ['q', 'status']);"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+A webhook arrives as `stdClass`. Your Eloquent list is a Collection. A Vue form posts optional filters, and the page heading comes out as "Creating A Project" because `Str::title()` capitalizes every word, including "a". Laravel already has three helpers for this, and they have sharper edges than the docs let on.
+
+<TLDR
+  audience="Laravel + Vue developers shaping Inertia props, request filters and page titles"
+  learn={['What Arr::from() accepts, and why a Collection of models does not become arrays', 'Arr::from() vs Arr::wrap() vs a raw (array) cast', 'Arr::hasAny() versus has() and hasAll(), including null values', 'Str::apa() versus title() and headline(), and the APA rules it skips', 'An Inertia index that normalizes filters and titles']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 · SQLite (27 tests, 98 assertions)"
+>
+
+- `Arr::from()` turns arrays, Collections, `Arrayable` objects, `Jsonable` / `JsonSerializable` values, `Traversable` instances, `WeakMap`s and plain objects into a PHP array. **Scalars and `null` throw** `InvalidArgumentException`.
+- A Collection uses `all()`, so a Collection of models **stays models**. A single model uses `toArray()` and drops `$hidden` attributes.
+- `Arr::hasAny()` is the OR cousin of `has()` / `hasAll()`. A key whose value is `null` still counts as present.
+- `Str::apa('Creating A Project')` is `'Creating a Project'`. It does **not** capitalize a last-word minor word (`'How to'` stays `'How to'`), and acronyms become `Json Api`.
+
+</TLDR>
+
+## What Arr::from() actually accepts
+
+`Arr::from()` arrived in Laravel 12.14, added by Sergey Danilchenko in [PR #55715](https://github.com/laravel/framework/pull/55715) (merged May 12, 2025). It is the shared "get me a plain array" path behind several collection helpers, pulled out so you can call it yourself:
+
+```php title="app/Http/Controllers/PostController.php"
+use Illuminate\Support\Arr;
+
+$filters = Arr::from($payload);
+```
+
+In our lab, this is what each input became:
+
+| Input | Result |
+|---|---|
+| A plain array | The same array |
+| A Collection of scalars | `all()`: the same associative array |
+| A Collection of models | `all()`: an array of **model instances** |
+| A single Eloquent model | `toArray()`: attributes only, `$hidden` dropped |
+| An `Arrayable` / a `Request` | `toArray()` (for a request, the input bag) |
+| A `Jsonable` | `json_decode($item->toJson(), true)` |
+| A `JsonSerializable` | `(array) $item->jsonSerialize()` (only if it isn't also `Jsonable`) |
+| A `stdClass` or other object | PHP's `(array)` cast |
+| A `WeakMap` | A list of values; object keys are dropped |
+| A string, int, float, bool or `null` | Throws `InvalidArgumentException`: "Items cannot be represented by a scalar value." |
+
+<Diagram name="laravel-arr-from-hasany-str-apa" alt="A mixed value enters Arr::from(). An array is returned as-is. A Collection uses all(), so models stay models. A Model or other Arrayable uses toArray(), which drops hidden attributes. Jsonable, Traversable and plain objects are decoded, iterated or cast with PHP's array cast. A string, int, bool or null throws InvalidArgumentException." caption="One method, six paths. The Collection path is the one that surprises people." />
+
+<Callout type="gotcha" title="A Collection of models is not toArray()">
+
+`Enumerable` is checked first, and a Collection is `Enumerable`, so `Arr::from($posts)` calls `$posts->all()`, not `$posts->toArray()`. In our lab the two items were still `Post` models, and `$from[0]->secret` still returned the hidden `token-one`. `$posts->toArray()` had already dropped `secret`.
+
+For Inertia this often still looks fine, because `json_encode` on a model uses `toArray()` and the hidden attribute stays out of the props. The trap is in PHP: you think you have arrays, you still have models, and the secret is still on the object if you log or pass it elsewhere. When you want arrays, call `toArray()` on the Collection.
+
+</Callout>
+
+## Don't use `(array)` on arbitrary objects
+
+A `stdClass` from `json_decode` casts cleanly: `Arr::from((object) ['foo' => 'bar'])` is `['foo' => 'bar']`. That's the case you actually want.
+
+A custom object is a different story. We gave `Arr::from()` a class with a public `$name`, a protected `$hidden` and a private `$secret`. The public property became `'name' => 'visible'`. The others landed under PHP's nul-byte keys: `"\0GemArrFrom\PrivateBox\0secret"` and `"\0*\0hidden"`. Those keys are ugly, they break `json_encode` in surprising ways, and they leak values you meant to keep private. If you control the class, implement `Arrayable` and return only what should be in the array.
+
+## Arr::from() vs Arr::wrap()
+
+They look related. They are not.
+
+<CodeCompare before="Arr::wrap() always gives you a list" after="Arr::from() unwraps, or throws">
+
+```php
+Arr::wrap('foo');   // ['foo']
+Arr::wrap(['foo']); // ['foo']
+```
+
+```php
+Arr::from('foo');   // InvalidArgumentException
+Arr::from(['foo']); // ['foo']
+```
+
+</CodeCompare>
+
+`wrap()` is "make sure I can foreach this". `from()` is "this should already be array-shaped; give me the array". That is deliberate: the PR kept wrapping in `collect()` / `getArrayableItems()`, and left `from()` strict so a string doesn't silently become `['the string']`.
+
+Enums sit in the middle. `Arr::from(PostStatus::Draft)` was `['name' => 'Draft', 'value' => 'draft']`, and a unit enum was `['name' => 'Red']`. If your Vue select needs the backing value `'draft'`, use `$status->value`, not `Arr::from($status)`.
+
+<Callout type="heads-up" title="Arr::arrayable() is not a complete guard">
+
+The same PR added `Arr::arrayable()` and suggested using it next to `from()`. In our lab it returned `true` for arrays, Collections and `Arrayable` objects, and `false` for a string. It also returned **`false` for `stdClass` and for enums**, even though `Arr::from()` accepts both. If you write `Arr::arrayable($value) ? Arr::from($value) : …`, you will skip the object path and never convert a decoded JSON object. Catch the exception, or check `is_array()` / `is_object()` yourself.
+
+A `Jsonable` that returns invalid JSON is another quiet miss: `Arr::from()` gave us **`null`**, not an exception, because `json_decode('not-json', true)` is `null`.
+
+</Callout>
+
+## Arr::hasAny(): OR, not AND
+
+`Arr::has()` with one key is a simple "does this dot path exist?". Pass it an array of keys, and it means **all of them**, the same as `Arr::hasAll()` (Laravel 12.16, [PR #55815](https://github.com/laravel/framework/pull/55815)). `Arr::hasAny()` is the one that means **at least one**:
+
+```php
+$filters = ['product' => ['name' => 'Desk', 'price' => 100]];
+
+Arr::has($filters, 'product.name');                                // true
+Arr::has($filters, ['product.price', 'product.discount']);         // false
+Arr::hasAll($filters, ['product.price', 'product.discount']);      // false
+Arr::hasAny($filters, ['product.price', 'product.discount']);      // true
+```
+
+That is the difference that matters on a Vue index page. "Did the user send any filter?" is `hasAny()`. "Do I have every required key?" is `has()` / `hasAll()`.
+
+A few edges we proved:
+
+- A key whose value is `null` still counts as present. `Arr::hasAny(['q' => null], ['q', 'status'])` was `true`. If you want "a non-empty filter", check the value, not just the key.
+- An empty key list, `null` keys, or an empty array all return `false`.
+- If the payload has a **literal** key `'product.name'` and a nested `'product' => ['price' => 1]`, `Arr::has($payload, 'product.name')` matches the literal key first and returns `true` without walking into `product`.
+
+On a `Request`, you already have `$request->hasAny(['q', 'status', 'from', 'to'])`, which uses `Arr::hasAny()` under the hood. Use the `Arr` helper when the data is already a plain array: decoded JSON, a config bag, or props you built yourself.
+
+## Str::apa() vs title() and headline()
+
+`Str::apa()` arrived in Laravel 10.40, added by Adam Campbell in [PR #49572](https://github.com/laravel/framework/pull/49572) (merged January 7, 2024). It title-cases a string using the [APA title-case rules](https://apastyle.apa.org/style-grammar-guidelines/capitalization/title-case): minor words stay lowercase, unless they are the first word or follow certain punctuation.
+
+```php
+Str::title('creating a project');    // 'Creating A Project'
+Str::headline('creating a project'); // 'Creating A Project'
+Str::apa('creating a project');      // 'Creating a Project'
+Str::apa('Creating A Project');      // 'Creating a Project'
+Str::apa('the complete guide');      // 'The Complete Guide'
+```
+
+`title()` is `mb_convert_case(..., MB_CASE_TITLE)`. `headline()` also capitalizes every word, and will split `snake_case` and kebab-case. `apa()` is the one that leaves "a", "an", "the", "and", "or", "of", "to" and the rest of its minor-word list in lowercase. `"with"` is not on that list (it is four letters), so `Str::apa('working with vue')` is `'Working With Vue'`, which matches APA 7 for words of four letters or more. You can chain it as `Str::of($title)->apa()`.
+
+The word after a colon, em dash, question mark, exclamation mark **or comma** is capitalized, even when it is a minor word: `'Laravel: the Complete Guide'` became `'Laravel: The Complete Guide'`, and `'Yes, the End'` became `'Yes, The End'`.
+
+## The APA rules Laravel does not follow
+
+The [APA 7 title-case guidance](https://apastyle.apa.org/style-grammar-guidelines/capitalization/title-case) also says to capitalize the **last** word, even when it is short. Laravel's implementation does not. In our lab:
+
+```php
+Str::apa('How to');       // 'How to'    (last word stays lowercase)
+Str::apa('A Guide to');   // 'A Guide to'
+Str::apa('A Day of Rest'); // 'A Day of Rest'  (last word is major, so it looks right)
+```
+
+Hyphenated words are split and each segment is title-cased, unless that segment is a minor word of three letters or fewer. There is no special case for the first segment of the first word, so `'on-demand computing'` became **`'on-Demand Computing'`**, with "on" still lowercase. `'state-of-the-art tools'` correctly became `'State-of-the-Art Tools'`.
+
+And like `title()` and `headline()`, `apa()` lowercases the rest of every word first. Acronyms do not survive:
+
+```php
+Str::apa('JSON API in Laravel'); // 'Json Api in Laravel'
+Str::title('JSON API');          // 'Json Api'
+Str::headline('JSON API');       // 'Json Api'
+```
+
+If you show "JSON" or "API" in a heading, apply `apa()` to the rest of the title, or fix those tokens afterwards. Extra whitespace is collapsed (`'  hello  world  '` became `'Hello World'`); a string that is already blank is returned as-is.
+
+<Callout type="tip" title="Use apa() for headings, not for slugs">
+
+`Str::apa()` is for display: article titles, modal headings, a CMS preview. Keep `Str::slug()` for the URL, and don't run `apa()` over a string that must keep its acronyms or a trailing "to".
+
+</Callout>
+
+## An Inertia index: filters, props and titles
+
+Here is the shape we used in the lab: normalize the request, decide whether any filters were sent, and APA-case the titles you show in Vue. For the list itself we used `toArray()`, not `Arr::from($posts)`, so the PHP side and the props are both plain arrays.
+
+```php title="app/Http/Controllers/PostController.php"
+use App\Models\Post;
+use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Str;
+use Inertia\Inertia;
+use Inertia\Response;
+
+class PostController
+{
+    public function index(Request $request): Response
+    {
+        $filters = Arr::from($request);
+
+        $posts = Post::query()
+            ->when(
+                Arr::hasAny($filters, ['q', 'status', 'from', 'to']),
+                function ($query) use ($filters) {
+                    $query->when($filters['q'] ?? null, fn ($q, $term) => $q->where('title', 'like', "%{$term}%"));
+                    $query->when($filters['status'] ?? null, fn ($q, $status) => $q->where('status', $status));
+                }
+            )
+            ->orderBy('id')
+            ->get();
+
+        return Inertia::render('Posts/Index', [
+            'filters' => $filters,
+            'hasFilters' => Arr::hasAny($filters, ['q', 'status', 'from', 'to']),
+            'posts' => $posts->toArray(),
+            'titles' => $posts->map(fn (Post $post) => Str::apa($post->title))->all(),
+        ]);
+    }
+}
+```
+
+```vue title="resources/js/pages/Posts/Index.vue"
+<script setup lang="ts">
+defineProps<{
+  filters: Record<string, string>
+  hasFilters: boolean
+  posts: { id: number; title: string; slug: string }[]
+  titles: string[]
+}>()
+</script>
+
+<template>
+  <p v-if="!hasFilters">Showing all posts.</p>
+  <h2 v-for="(title, index) in titles" :key="posts[index].id">
+    {{ title }}
+  </h2>
+</template>
+```
+
+Our lab route asserted the props: `hasFilters` was `true` when `q=project` was present, `posts.0.secret` was missing, and the titles were `Creating a Project` and `Json Api in Laravel`. On a real HTTP request, query values arrive as strings; `Arr::from($request)` does not cast them.
+
+## Try it yourself
+
+<TryIt title="Find title() and raw array casts in app code">
+
+```bash
+rg -n --glob '*.php' 'Str::title\(|->title\(|\(array\)\s*\$' app
+```
+
+Each `Str::title()` on a heading is a candidate for `Str::apa()`. Each `(array) $object` on something that isn't a `stdClass` is a candidate for `Arr::from()`, or for an `Arrayable` `toArray()` you control. If the value might be a scalar, wrap the call in a try/catch or confirm it is an array or object first.
+
+</TryIt>
+
+## How useful is this?
+
+| | Score |
+|---|---|
+| Time saved per use | ★★★☆☆ One line to normalize a payload or title-case a heading, instead of hand-rolled casts and `isset` chains |
+| How often you'll reach for it | ★★★★☆ Controllers that accept mixed input, Vue index filters, CMS and blog titles |
+| Risk if misused | ★★★☆☆ Collections of models, enums, invalid JSON, acronyms and last-word minor words are the traps |
+| **Overall** | **4 / 5**: small helpers, but the gotchas are sharp enough to be worth learning once |
+
+## Recap
+
+- `Arr::from()` converts array-shaped values to a plain array and **throws** on scalars and `null`. A Collection uses `all()` (models stay models); a single model uses `toArray()`.
+- Don't `(array)`-cast arbitrary objects, and don't treat `Arr::arrayable()` as a complete guard: it is `false` for `stdClass` and enums, which `from()` still accepts.
+- `Arr::hasAny()` means at least one key exists, including keys whose value is `null`. `has()` / `hasAll()` mean every key.
+- `Str::apa()` leaves minor words lowercase, unlike `title()` and `headline()`. It does not capitalize a last-word minor word, it smashes acronyms, and `'on-demand'` at the start stays `'on-Demand'`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Which Laravel version added these helpers?', a: 'Arr::from() arrived in Laravel 12.14 (May 2025, PR #55715). Str::apa() arrived in Laravel 10.40 (January 2024, PR #49572). Arr::hasAny() has been in the framework for years; Arr::hasAll() joined it in 12.16 (PR #55815). We tested on Laravel 13.44.1.' },
+  { q: 'Why does Arr::from($users) still give me models?', a: 'A Collection is Enumerable, so from() calls all(), not toArray(). The items stay whatever was in the Collection. Use $users->toArray() when you want attribute arrays with hidden values removed.' },
+  { q: 'Can I use Arr::arrayable() before Arr::from()?', a: 'Only as a partial guard. It is true for arrays, Collections and Arrayable objects, and false for strings. It is also false for stdClass and enums, which from() still converts. Catch InvalidArgumentException, or check is_array() / is_object() yourself.' },
+  { q: 'Does hasAny() treat a null value as missing?', a: 'No. A key that exists with a null value counts as present. If you need "a non-empty filter", check the value as well as the key.' },
+  { q: 'Why did "JSON API" become "Json Api"?', a: 'apa(), title() and headline() all lowercase the rest of each word. Fix acronyms after apa(), or keep them out of the string you pass in. apa() also leaves a last-word minor word lowercase, so "How to" stays "How to".' },
+]} />
+
+## Next steps
+
+- [once()](/laravel-once-helper-memoization), when the same expensive value is built more than once in a request
+- [Number::forHumans()](/laravel-number-forhumans-abbreviate), for display numbers next to your display titles
+- [whereAny() / whereAll() / whereNone()](/laravel-whereany-whereall-wherenone), when the "any of these keys" idea belongs in the query
+- [Laravel docs: Arr::from()](https://laravel.com/framework/docs/13.x/helpers#method-array-from)
+
+## Sources
+
+- [Laravel 13 docs: Arr::from()](https://laravel.com/framework/docs/13.x/helpers#method-array-from)
+- [Laravel 13 docs: Arr::hasAny()](https://laravel.com/framework/docs/13.x/helpers#method-array-hasany)
+- [Laravel 13 docs: Str::apa()](https://laravel.com/framework/docs/13.x/strings#method-str-apa)
+- [laravel/framework PR #55715: Arr::from() (12.14)](https://github.com/laravel/framework/pull/55715)
+- [laravel/framework PR #55815: Arr::hasAll() (12.16)](https://github.com/laravel/framework/pull/55815)
+- [laravel/framework PR #49572: Str::apa() (10.40)](https://github.com/laravel/framework/pull/49572)
+- [Source: Arr::from() and Arr::hasAny()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Collections/Arr.php)
+- [Source: Str::apa()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Support/Str.php)
+- [APA title-case capitalization](https://apastyle.apa.org/style-grammar-guidelines/capitalization/title-case)
