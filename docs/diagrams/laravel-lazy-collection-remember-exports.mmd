@@ -1,0 +1,8 @@
+flowchart TD
+  A["You need to export 100k paid orders"] --> B{"Which lazy()?"}
+  B -- "lazy() after get()" --> C["Collection::lazy() wraps the same array. Memory does not drop."]
+  B -- "Order::lazy() with OFFSET" --> D["Chunks of 1,000 with LIMIT and OFFSET. Updating a filter mid-stream can skip rows."]
+  B -- "Order::lazyById()" --> E["Pages by id. Safe to update as you go. Group orWhere or it can loop forever."]
+  E --> F{"Need a second pass?"}
+  F -- "Header total or count" --> G["Run SUM or COUNT on the builder, then stream."]
+  F -- "remember() after a full walk" --> H["No second query, but every row is now in the remember() cache."]

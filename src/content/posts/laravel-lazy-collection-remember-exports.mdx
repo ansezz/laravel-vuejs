@@ -1,0 +1,290 @@
+---
+id: 213
+title: "Laravel lazy() and remember(): stream 100k-row CSV exports"
+excerpt: "Stream CSV exports with Model::lazy() and remember(), and why Collection::lazy() after get() does not free memory. 27 tests on Laravel 13.44."
+date: 2026-11-30T21:20:00Z
+snippet: "Order::query()->lazyById(500)->each(...)"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+You need a CSV of 100,000 paid orders. `Order::all()` loads every model, and the queue worker dies. So you try `$orders->lazy()`, and memory does not drop, because that `lazy()` is not the one that talks to the database. Laravel has three methods with the same name, and only one of them streams a 100k-row export.
+
+<TLDR
+  audience="Laravel + Vue developers who export large tables or process rows in queued jobs"
+  learn={['Collection::lazy() versus Model::lazy() versus Factory::lazy()', 'Why query-builder lazy() requires orderBy and Eloquent does not', 'lazy() OFFSET skips rows if you update a filter mid-stream; use lazyById()', 'Ungrouped orWhere with lazyById() can loop forever', 'remember() avoids a second query, and also keeps every yielded row in memory', 'A streamed CSV download with a separate COUNT(*) for the filename']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · SQLite (27 tests, 80 assertions)"
+>
+
+- `Collection::lazy()` wraps an **already-loaded** collection. The original array stays in memory. It is the wrong tool for a database export.
+- `Order::lazy()` / `query()->lazy($chunkSize)` streams rows in `LIMIT` / `OFFSET` chunks (default 1,000). Eloquent adds `orderBy` on the primary key; the query builder throws without one.
+- `lazyById()` / `lazyByIdDesc()` page by id. Use these when you update rows as you go. Group `orWhere` conditions in a closure, or later pages can **repeat the same rows forever**.
+- `LazyCollection::remember()` caches yielded rows so a second pass does not re-query. After a full walk, that cache holds everything. For a header total, run `SUM()` / `COUNT(*)` on the builder, then stream.
+- `cursor()` is one `SELECT` with no `LIMIT`. `lazy()` is one `SELECT` per chunk, plus an empty last page when the count is an exact multiple of the chunk size.
+
+</TLDR>
+
+## Three methods named lazy()
+
+This is the mix-up that wastes an afternoon:
+
+| Call | What you get |
+|---|---|
+| `$orders->lazy()` after `get()` / `all()` | A `LazyCollection` around the **same in-memory array**. The Collection is not freed. |
+| `Order::lazy()` or `Order::query()->lazy(1000)` | A `LazyCollection` that runs chunked `SELECT`s as you iterate. |
+| `Order::factory()->lazy([...])` | A **closure**. Call it and it `create()`s one model. Not a collection at all. |
+
+`Collection::lazy()` arrived with [Lazy Collections in Laravel 6](https://laravel.com/docs/13.x/collections#lazy-collections). It is useful when you already have a big array and you want later `map()` / `filter()` steps to stay lazy, so you do not allocate a new Collection at every step. In our lab, a `map` on `collect([1, 2, 3, 4])->lazy()` did not run until we called `all()`. The original Collection still held every item afterwards.
+
+For an export, you never wanted that array in memory in the first place. Start from the query:
+
+```php title="app/Http/Controllers/OrderExportController.php"
+use App\Models\Order;
+
+foreach (Order::query()->where('status', 'paid')->lazyById(500) as $order) {
+    // one model at a time, after each chunk of 500 is loaded
+}
+```
+
+<Callout type="gotcha" title="`$orders->lazy()` is not `Order::lazy()`">
+
+`$orders = Order::all()` has already loaded every row. Calling `lazy()` on that Collection only wraps `$orders->all()`. In our lab the original Collection still had eight models, and `$lazy->first()` was the **same instance**. If you are exporting from the database, call `lazy()` on the builder, not on the result of `get()`.
+
+</Callout>
+
+## Stream the query, not the Collection
+
+Query-builder `lazy()` and `lazyById()` arrived in Laravel 8.34, added by Joseph Silber in [PR #36699](https://github.com/laravel/framework/pull/36699) (merged March 23, 2021). They chunk behind the scenes and return one `LazyCollection`, so you can `map()`, `filter()`, `take()` and `each()` instead of nesting `chunk()` callbacks.
+
+The two builders do not agree about `orderBy`.
+
+<CodeCompare before="The query builder throws without orderBy" after="Eloquent adds orderBy the primary key">
+
+```php
+use Illuminate\Support\Facades\DB;
+
+DB::table('orders')->lazy()->all();
+// RuntimeException: You must specify an orderBy clause
+// when using this function.
+```
+
+```php
+use App\Models\Order;
+
+Order::query()->lazy(3)->pluck('id')->all();
+// [1, 2, 3, 4, 5, 6, 7, 8] — ordered by id ascending
+```
+
+</CodeCompare>
+
+In our lab, `Order::query()->orderBy('id')->lazy(3)` on eight rows ran **three** `SELECT`s (`LIMIT 3 OFFSET 0`, then 3, then 2). `map()` on that collection ran **zero** queries until we iterated. A query `limit(5)` was respected across chunks: we got ids `1..5`. A chunk size below 1 throws `InvalidArgumentException`: "The chunk size should be at least 1".
+
+When the last chunk is **exactly** the chunk size, `lazy()` does not know it is done until it asks for one more page and gets nothing. Eight rows with `lazy(4)` ran three selects: two full pages, then an empty one. Harmless, but it shows up in the query log.
+
+## lazy() vs cursor() vs get()
+
+`cursor()` is the older streaming API. It still has a place.
+
+| Method | Queries in our lab (8 rows) | Memory shape |
+|---|---|---|
+| `get()` / `all()` | One `SELECT`, no `LIMIT` | Every model in a Collection at once |
+| `cursor()` | One `SELECT`, no `LIMIT` | Rows yielded one at a time from a PDO statement |
+| `lazy(3)` | One `SELECT` per chunk (plus an empty last page when the count divides evenly) | One chunk of models at a time |
+
+Iterating a query `lazy()` or `cursor()` **twice** without `remember()` re-runs the queries. In our lab, `lazy(3)` ran three selects per pass; `cursor()` ran one select per pass, and that SQL had no `LIMIT`.
+
+`cursor()` keeps a database statement open for the whole loop, and on some drivers PHP buffers the full result in memory anyway. That buffering is a big reason `lazy()` exists (see [PR #36699](https://github.com/laravel/framework/pull/36699)). We counted queries on SQLite; we did not re-measure MySQL's PDO buffer. For exports that also run other queries inside the loop, or that need eager loading, prefer `lazy()` / `lazyById()`.
+
+## OFFSET will skip rows. Use lazyById().
+
+`lazy()` pages with `LIMIT` and `OFFSET`. If you update the column you filtered on, the next offset lands in the wrong place.
+
+We created six pending orders and marked each one paid as it came out of `lazy(2)`:
+
+```php
+Order::query()
+    ->where('status', 'pending')
+    ->orderBy('id')
+    ->lazy(2)
+    ->each(function (Order $order) {
+        $order->update(['status' => 'paid']);
+    });
+```
+
+The ids we saw were `1, 2, 5, 6`. After the first page updated `1` and `2`, the remaining pending rows were `3, 4, 5, 6`, and `OFFSET 2` jumped to `5` and `6`. Two rows never appeared, and `pending` still had a count of 2.
+
+`lazyById(2)` on the same setup saw `1, 2, 3, 4, 5, 6` and left zero pending rows. It pages with `id > lastId`, so rows you already processed drop out of the filter without shifting the next page. `lazyByIdDesc()` walks the other way: in our lab, `Order::query()->lazyByIdDesc(3)` returned `[8, 7, 6, 5, 4, 3, 2, 1]`.
+
+If the id column is missing from the select list, `lazyById()` throws: "The lazyById operation was aborted because the `[id]` column is not present in the query result." Do not `select('email')` only and then page by id.
+
+<Callout type="pro-tip" title="This is the same rule as chunk() vs chunkById()">
+
+The docs already warn you: if you filter on a column you also update, use `chunkById()` / `lazyById()`, and wrap your own `orWhere` conditions in a closure, because these methods append their own `where` on the id. The closure part is easy to skip. The next section is why you should not.
+
+</Callout>
+
+## Ungrouped orWhere can loop forever
+
+This is the sharpest edge we hit. Six rows, statuses `pending, pending, pending, failed, failed, failed`. We wanted every pending or failed order, in pages of two:
+
+```php
+// Looks fine. It is not.
+Order::query()
+    ->where('status', 'pending')
+    ->orWhere('status', 'failed')
+    ->lazyById(2)
+    ->each(...);
+```
+
+`lazyById()` appends `and id > :last`. Combined with the ungrouped `orWhere`, the second page becomes:
+
+```sql
+where status = 'pending'
+   or (status = 'failed' and id > 2)
+```
+
+Every later page still matches the early pending rows. In our lab the stream was `1, 2, 1, 2, 1, 2, 1, 2, …`. Walking it with `all()` exhausted the 128 MB PHP memory limit. We had to break after eight yields.
+
+Group the status predicates so the id clause applies to the whole filter:
+
+<CodeCompare before="orWhere at the top level loops" after="A grouped where stays stable">
+
+```php
+Order::query()
+    ->where('status', 'pending')
+    ->orWhere('status', 'failed')
+    ->lazyById(2)
+    ->pluck('id')
+    ->all();
+// 1, 2, 1, 2, 1, 2, … until memory dies
+```
+
+```php
+Order::query()
+    ->where(function ($query) {
+        $query->where('status', 'pending')
+            ->orWhere('status', 'failed');
+    })
+    ->lazyById(2)
+    ->pluck('id')
+    ->all();
+// [1, 2, 3, 4, 5, 6]
+```
+
+</CodeCompare>
+
+<Diagram name="laravel-lazy-collection-remember-exports" alt="An export of 100k paid orders can go four ways. Collection::lazy() after get() wraps the same in-memory array, so memory does not drop. Order::lazy() streams OFFSET chunks and can skip rows if you update a filter mid-stream. Order::lazyById() pages by id and is safe to update, but ungrouped orWhere conditions can loop forever. For a second pass, run a SUM or COUNT on the builder, or call remember() and accept that every yielded row stays in the cache." caption="Same method name, four outcomes. The infinite loop is the one that does not look like a bug until memory runs out." />
+
+## remember() is a second-pass cache, not a free lunch
+
+`LazyCollection::remember()` arrived in Laravel 6, added by Joseph Silber in [PR #30443](https://github.com/laravel/framework/pull/30443) (merged October 31, 2019). It returns a new lazy collection that stores each value as it is yielded. The next iteration does not go back to the source.
+
+In our lab, `Order::query()->orderBy('id')->lazy(3)->remember()` ran three selects on the first `pluck()`, and **zero** on the second. The same thing happened with `cursor()->remember()`: one select, then none.
+
+It is also fully lazy about what it has not seen yet. `take(2)` on `lazy(3)->remember()` ran the first chunk query (three rows loaded, two yielded and cached). A later `all()` continued the paused generator: it finished the leftover row of that chunk, then ran two more page queries for the rest. Only the two rows from `take(2)` were served from the cache.
+
+The catch is the full walk. We ran `sum('total')` on a remembered paid-order stream, then `pluck('email')`. The sum already visited every chunk, so the second pass issued no queries, **and** every model was sitting in the `remember()` cache. For a 100k-row export, that is the same memory problem you started with.
+
+`count()` on a query `LazyCollection` is the same trap in a smaller package. It does not run `COUNT(*)`. It walks every chunk with `iterator_count()`. In our lab, `$lazy->count()` on `lazy(3)` ran three `SELECT *` queries, and none of them contained `count(`. `Order::query()->count()` ran one `COUNT(*)`.
+
+<Callout type="tip" title="Need a total for the filename or a header row? Query the builder.">
+
+Run `Order::query()->where('status', 'paid')->count()` or `sum('total')` first, then stream the rows with `lazyById()`. In our lab that was one aggregate query plus the chunk selects. You get the number without parking 100k models in a `remember()` cache.
+
+</Callout>
+
+## Export a CSV from a Vue page
+
+Do not put 100k rows in Inertia props. A `LazyCollection` passed to `Inertia::render()` will be enumerated and JSON-encoded like any other collection, which loads everything and then sends it to the browser. Give the Vue page a link, and stream the file:
+
+```php title="app/Http/Controllers/OrderExportController.php"
+use App\Models\Order;
+use Illuminate\Support\Facades\Response;
+
+public function __invoke()
+{
+    $count = Order::query()->where('status', 'paid')->count();
+
+    return Response::streamDownload(function () {
+        $handle = fopen('php://output', 'w');
+        fputcsv($handle, ['id', 'email', 'total']);
+
+        Order::query()
+            ->where('status', 'paid')
+            ->lazyById(500)
+            ->each(function (Order $order) use ($handle) {
+                fputcsv($handle, [$order->id, $order->email, $order->total]);
+            });
+
+        fclose($handle);
+    }, "paid-orders-{$count}.csv");
+}
+```
+
+```vue title="resources/js/Pages/Orders/Index.vue"
+<template>
+  <a href="/orders/export" rel="nofollow">Download paid orders (CSV)</a>
+</template>
+```
+
+In our lab the streamed response was a `StreamedResponse`, the `Content-Disposition` filename was `paid-orders-6.csv`, and the body was a header plus the six paid rows, in id order, without a `collect()` first.
+
+For a long export, push the same loop into a queued job and store the file on a disk, with [`ShouldBeUnique`](/laravel-unique-jobs-until-processing) if two clicks should not start two jobs. `streamDownload` is the version that can stay in the request.
+
+## Try it yourself
+
+<TryIt title="Find exports that still call get() or all()">
+
+```bash
+rg -n --glob '*.php' 'streamDownload|::all\(\)|->get\(\)|->chunk\(|->lazy\(|->lazyById\(|->cursor\(' app
+```
+
+Each `get()` / `all()` on an unbounded export query is a candidate for `lazyById()`. Each `chunk()` that updates the filtered column should already be `chunkById()` or `lazyById()`. If you see `orWhere` next to `lazyById` or `chunkById` and the conditions are not inside a closure, group them before you run it on production data.
+
+</TryIt>
+
+## How useful is this?
+
+| | Score |
+|---|---|
+| Time saved per use | ★★★★☆ A streamed export or a safe row-by-row update, without a custom chunk loop |
+| How often you'll reach for it | ★★★★☆ CSV/XLSX jobs, backfills, "mark these as processed" commands, any table that outgrew `get()` |
+| Risk if misused | ★★★★★ `Collection::lazy()` after `get()`, OFFSET skips, and ungrouped `orWhere` with `lazyById()` (an infinite loop in our lab) |
+| **Overall** | **5 / 5**: everyday API, sharp enough edges that one lab afternoon pays for itself |
+
+## Recap
+
+- `Collection::lazy()` wraps an already-loaded array and does not free it. `Factory::lazy()` returns a closure. Database exports start at `Order::lazy()` / `lazyById()`.
+- Query-builder `lazy()` requires `orderBy`. Eloquent adds `orderBy` on the primary key. An exact multiple of the chunk size issues one empty last page.
+- `lazy()` uses `OFFSET` and will skip rows if you update the filter mid-stream. `lazyById()` / `lazyByIdDesc()` page by id.
+- Ungrouped `orWhere` with `lazyById()` can repeat the first page forever. Wrap those conditions in a closure.
+- `remember()` skips the second query, and after a full walk it holds every row. Use `COUNT(*)` / `SUM()` on the builder for a header, then stream with `streamDownload` and `lazyById()`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Which Laravel version added these?', a: 'LazyCollection, Collection::lazy() and remember() arrived in Laravel 6. remember() was added by Joseph Silber in PR #30443 (merged 31 Oct 2019). Query-builder lazy() and lazyById() arrived in Laravel 8.34 (23 Mar 2021, PR #36699), also by Silber. We tested on Laravel 13.44.1.' },
+  { q: 'Why did memory not drop after I called lazy()?', a: 'You probably called it on a Collection you already loaded with get() or all(). That lazy() only wraps the same array. Call lazy() or lazyById() on the Eloquent or query builder instead.' },
+  { q: 'Does remember() keep memory constant?', a: 'Only for rows you have not yielded yet. Once you walk the whole stream, every item is in the remember() cache. For a 100k export, run aggregates on the query builder and stream a single pass.' },
+  { q: 'Why did lazyById() hang or run out of memory?', a: 'If you combined it with a top-level orWhere, the id predicate only applied to the last clause, and later pages kept returning the same early rows. In our lab the ids were 1, 2, 1, 2, … until memory ran out. Group the orWhere in a closure.' },
+  { q: 'Should I use cursor() instead?', a: 'cursor() is one SELECT and yields row by row, which is fine for a simple read. It holds a statement open, and on some drivers the full result is still buffered. lazy() / lazyById() issue chunked queries, play nicely with other queries inside the loop, and give you collection methods on the stream.' },
+]} />
+
+## Next steps
+
+- [withSum() / withExists() / withAggregate()](/laravel-withsum-withexists-aggregates), when you need totals on a list page without loading every child row
+- [Automatic eager loading](/laravel-automatic-eager-loading), so a streamed loop does not become an N+1
+- [Unique jobs](/laravel-unique-jobs-until-processing), if the export should run as a queued job and a double click should not start two
+- [Laravel docs: streaming results lazily](https://laravel.com/docs/13.x/queries#streaming-results-lazily)
+
+## Sources
+
+- [Laravel 13 docs: Lazy Collections](https://laravel.com/docs/13.x/collections#lazy-collections)
+- [Laravel 13 docs: Collection::lazy()](https://laravel.com/docs/13.x/collections#method-lazy)
+- [Laravel 13 docs: chunking using lazy collections](https://laravel.com/docs/13.x/eloquent#chunking-using-lazy-collections)
+- [Laravel 13 docs: streaming results lazily](https://laravel.com/docs/13.x/queries#streaming-results-lazily)
+- [Laravel 13 docs: streamed downloads](https://laravel.com/docs/13.x/responses#streamed-downloads)
+- [laravel/framework PR #30443: LazyCollection::remember() (Laravel 6)](https://github.com/laravel/framework/pull/30443)
+- [laravel/framework PR #36699: Builder::lazy() and lazyById() (8.34)](https://github.com/laravel/framework/pull/36699)
+- [Source: BuildsQueries::lazy() / lazyById()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Concerns/BuildsQueries.php)
+- [Source: LazyCollection::remember()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Collections/LazyCollection.php)
+- [Source: Collection::lazy()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Collections/Collection.php)
