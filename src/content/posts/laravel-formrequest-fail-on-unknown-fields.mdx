@@ -1,0 +1,222 @@
+---
+id: 214
+title: "Laravel FormRequest::failOnUnknownFields() for Vue forms"
+excerpt: "Reject unexpected Vue form keys in the FormRequest, before they reach all() or fill(). 23 Pest tests on Laravel 13.44."
+date: 2026-11-30T22:10:00Z
+snippet: "FormRequest::failOnUnknownFields();"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+Your Vue form posts `title`, `body`, and a leftover `is_admin` from an earlier draft, or a typo like `emial`. `$request->validated()` drops the extra keys. `$request->all()` and `fill($request->all())` do not. Laravel can reject those keys at the FormRequest, before they go anywhere else.
+
+<TLDR
+  audience="Laravel + Vue developers who validate Inertia forms with FormRequest"
+  learn={['How failOnUnknownFields() differs from validated() and from Model::shouldBeStrict()', 'The global switch versus the #[FailOnUnknownFields] attribute, including opt-out', 'Why _token, _method and password_confirmation are allowed', 'Literal dotted keys, empty tags arrays, query strings and uploaded files', 'A Vue typo or leftover is_admin that becomes a prohibited Inertia error']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 · SQLite (23 tests, 45 assertions)"
+>
+
+- `FormRequest::failOnUnknownFields()` (Laravel 13.4) rejects any input key that is not in `rules()`. The error is `validation.prohibited`: "The is admin field is prohibited."
+- It is **off by default**. Turn it on globally, or per class with `#[FailOnUnknownFields]`. Opt one request out with `#[FailOnUnknownFields(false)]`. The old `$failOnUnknownFields` property from the original PR does **not** work.
+- `$request->validated()` already drops unknown keys. This feature exists because `$request->all()` and `fill($request->all())` do not. If the extra column is fillable, [shouldBeStrict()](/laravel-model-should-be-strict) will not save you either.
+- `_token`, `_method`, and a `*_confirmation` field whose base key is in the rules are allowed. An empty `tags: []` with only a `tags.*` rule is **rejected**. Query-string keys and unexpected uploaded files are **not checked**.
+
+</TLDR>
+
+## Why validated() is not enough
+
+`failOnUnknownFields()` arrived in Laravel 13.4.0, added by Nurullah Demirel in [PR #59430](https://github.com/laravel/framework/pull/59430) (merged April 6, 2026, released April 7). It is off until you turn it on, so existing form requests do not start failing.
+
+The usual habit is "just use `validated()`":
+
+```php title="app/Http/Controllers/PostController.php"
+$post = Post::query()->create($request->validated());
+```
+
+That is the right habit, and in our lab it already dropped `is_admin`. The trap is everything else: `$request->all()`, `$request->input('is_admin')`, a job you pass the request into, a service that calls `fill($request->all())`. With the switch off, those still saw `is_admin: true`.
+
+<Callout type="gotcha" title="shouldBeStrict() does not catch a fillable extra key">
+
+[Model::preventSilentlyDiscardingAttributes()](/laravel-model-should-be-strict) throws only when the key is **not** fillable. In our lab the `Post` was unguarded, so `fill(['title' => 'Hello', 'is_admin' => true])` set `is_admin` with no exception. `failOnUnknownFields()` rejected the same payload earlier, as a validation error. Use both: the FormRequest for unexpected input, strict mode for unexpected `fill()`.
+
+</Callout>
+
+## Turn it on
+
+Globally, in a service provider, the same way you might turn on strict Eloquent:
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Foundation\Http\FormRequest;
+
+public function boot(): void
+{
+    FormRequest::failOnUnknownFields(! app()->isProduction());
+}
+```
+
+Or on one class, including a parent that children inherit (our `ChildInheritsStrictRequest` failed on an extra key with no attribute of its own):
+
+```php title="app/Http/Requests/StorePostRequest.php"
+use Illuminate\Foundation\Http\Attributes\FailOnUnknownFields;
+use Illuminate\Foundation\Http\FormRequest;
+
+#[FailOnUnknownFields]
+class StorePostRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return [
+            'title' => ['required', 'string'],
+            'body' => ['nullable', 'string'],
+        ];
+    }
+}
+```
+
+Opt one request out of the global switch with `#[FailOnUnknownFields(false)]`. Webhooks and third-party callbacks often need that.
+
+The original PR showed a `$failOnUnknownFields` property. That property is not read in Laravel 13.44.1. In our lab, a subclass that set `protected ?bool $failOnUnknownFields = false` still rejected `signature` once the global switch was on. Use the attribute.
+
+Laravel's test case already calls `FormRequest::flushState()` between tests, which resets the global flag to `false`. If you enable it in a test, you do not have to clean up, but you do have to turn it on again in the next test.
+
+## What is allowed without being in rules()
+
+In our lab, with the switch on, these still passed:
+
+| Input | Result |
+|---|---|
+| `_token` and `_method` | Allowed (stripped before the check) |
+| `password` + `password_confirmation`, with only `password` in the rules | Allowed; `validated()` still returns only `password` |
+| Nested `profile[name]` with a `profile.name` rule | Allowed |
+| `items[0][id]` with an `items.*.id` rule | Allowed |
+| `tags: []` with both `tags` and `tags.*` rules | Allowed |
+
+The confirmation exception is the same one the `confirmed` rule relies on: the `*_confirmation` field is not usually listed in `rules()`, but the client has to send it.
+
+## The sharp edges
+
+The interesting failures are the ones that look legitimate.
+
+<CodeCompare before="A Vue multi-select that sends an empty list" after="Declare the array itself, not only its items">
+
+```php
+public function rules(): array
+{
+    return [
+        'tags.*' => ['string'],
+    ];
+}
+
+// tags: []  →  "The tags field is prohibited."
+```
+
+```php
+public function rules(): array
+{
+    return [
+        'tags' => ['sometimes', 'array'],
+        'tags.*' => ['string'],
+    ];
+}
+
+// tags: []  →  allowed
+```
+
+</CodeCompare>
+
+An empty array is not recursed, so the key Laravel checks is `tags`, which does not match `tags.*`. A Vue multi-select that posts `tags: []` when nothing is selected will fail until you add the parent rule. A sibling under a wildcard is also rejected: `items[0][secret]` failed next to a valid `items[0][id]`.
+
+Literal dots in keys were a real bug, fixed in [PR #61313](https://github.com/laravel/framework/pull/61313) (August 24, 2026). Today the check and the validator agree:
+
+- A nested `profile[name]` matches the `profile.name` rule.
+- A literal JSON key `"profile.name"` does **not**, and is prohibited, unless you write the rule as `profile\.name`.
+- The error key is unescaped, so the bag still shows `profile.name`.
+
+`prepareForValidation()` can trip the same check. We merged a `slug` from the title and did not list `slug` in `rules()`. The request failed with "The slug field is prohibited." If you merge a value, put it in the rules.
+
+<Callout type="heads-up" title="Query strings and uploaded files are not checked">
+
+The check reads the JSON body (`$this->json()->all()`) or the form body (`$this->request->all()`). It does not look at the query string or at uploaded files. In our lab, a form POST to `/posts?utm_source=newsletter&debug=1` passed, and an unexpected `avatar` file was still on `$request->file('avatar')`. Put file inputs in `rules()`, and do not treat query leftovers as validated.
+
+</Callout>
+
+<Diagram name="laravel-formrequest-fail-on-unknown-fields" alt="A Vue form posts a title, a typo, and is_admin. If failOnUnknownFields() is off, validated() drops the extra keys but all() and fill() still have them. If it is on, keys that are in rules(), plus _token, _method and confirmation fields, continue as usual; anything else is prohibited and Inertia gets a session error. An empty tags array with only a tags.* rule is rejected. Query-string keys and unexpected uploaded files are not checked." caption="validated() is still the right way to read input. This switch is what stops the keys you did not declare from travelling further." />
+
+## A Vue typo becomes a prohibited field
+
+Turn the switch on, then post an Inertia form with a leftover key. The message uses the `prohibited` translation, and underscores become spaces:
+
+```php title="app/Providers/AppServiceProvider.php"
+FormRequest::failOnUnknownFields(! app()->isProduction());
+```
+
+```vue title="resources/js/Pages/Posts/Create.vue"
+<script setup>
+import { useForm } from '@inertiajs/vue3'
+
+const form = useForm({
+  title: '',
+  body: '',
+})
+
+function submit() {
+  form.post('/posts')
+}
+</script>
+```
+
+In our lab, posting `title=Hello` plus `is_admin=true` from an Inertia request redirected back with a session error on `is_admin`: "The is admin field is prohibited." The typo `emial` became "The emial field is prohibited." A clean payload with only `title` passed, and `postJson` to the same rules returned 422 with a JSON validation error on `is_admin`.
+
+If a form needs a field the rules forgot, add the rule. Do not reach for `$request->all()` to "just take everything the Vue form sent."
+
+## Try it yourself
+
+<TryIt title="Find all() and fill() on form requests">
+
+```bash
+rg -n --glob '*.php' '\$request->all\(|fill\(\$request|FormRequest::failOnUnknownFields|FailOnUnknownFields' app
+```
+
+Each `$request->all()` in a controller or action is a candidate for `validated()`, and a reason to turn this switch on in local and testing. If you already ship a Vue multi-select, check whether an empty selection posts `[]` and whether `rules()` includes the parent array key.
+
+</TryIt>
+
+## How useful is this?
+
+| | Score |
+|---|---|
+| Time saved per use | ★★★★☆ One switch instead of hunting leftover Vue keys after they have already been stored |
+| How often you'll reach for it | ★★★★☆ Every Inertia form request, especially create and update endpoints |
+| Risk if misused | ★★★★☆ Empty `tags: []`, merged slugs, and files or query keys you assumed were covered |
+| **Overall** | **4 / 5**: a small API with a sharp, practical payoff next to shouldBeStrict() |
+
+## Recap
+
+- `failOnUnknownFields()` rejects input keys that are not in `rules()`. It is off by default. Use the global method or `#[FailOnUnknownFields]`; opt out with `#[FailOnUnknownFields(false)]`, not a property.
+- `validated()` already drops unknown keys. This exists because `all()` and `fill($request->all())` do not, including when the extra column is fillable.
+- `_token`, `_method` and `*_confirmation` are allowed. An empty array with only a `*.` item rule is not. Literal dotted keys need an escaped rule.
+- Query-string keys and unexpected files are not checked. If `prepareForValidation()` merges a key, put that key in `rules()`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Which Laravel version added this?', a: 'Laravel 13.4.0, released 7 April 2026, via PR #59430. Literal dotted keys were fixed in PR #61313 (24 August 2026). We tested on Laravel 13.44.1.' },
+  { q: 'Is this the same as Model::shouldBeStrict()?', a: 'No. shouldBeStrict() / preventSilentlyDiscardingAttributes() throw when fill() gets a key that is not fillable. failOnUnknownFields() is a validation error for keys that are not in rules(), and it still fires when the column is fillable. Use both.' },
+  { q: 'Why did my empty tags array fail?', a: 'An empty array is checked as the parent key (tags), which does not match a tags.* rule. Add a tags array rule as well as tags.*.' },
+  { q: 'Can I opt one webhook out of the global switch?', a: 'Yes: put #[FailOnUnknownFields(false)] on that FormRequest. A leftover $failOnUnknownFields property is ignored in 13.44.1.' },
+  { q: 'Does this inspect query strings or file uploads?', a: 'No. It reads the JSON body or the form body only. Put file inputs in rules(), and do not treat query leftovers as validated.' },
+]} />
+
+## Next steps
+
+- [Model::shouldBeStrict()](/laravel-model-should-be-strict), for mass-assignment and missing-attribute checks on the model
+- [Form requests for Inertia forms](/laravel-form-request-inertia), including `Rule::enum()->only()`
+- [Rule::anyOf()](/laravel-rule-anyof), when one field must match any of several rulesets
+- [Laravel docs: failing on unknown fields](https://laravel.com/docs/13.x/validation#failing-on-unknown-fields)
+
+## Sources
+
+- [Laravel 13 docs: failing on unknown fields](https://laravel.com/docs/13.x/validation#failing-on-unknown-fields)
+- [laravel/framework PR #59430: FormRequest strict mode (13.4.0)](https://github.com/laravel/framework/pull/59430)
+- [laravel/framework PR #61313: literal dots in unknown-field keys](https://github.com/laravel/framework/pull/61313)
+- [Source: FormRequest::failOnUnknownFields()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Foundation/Http/FormRequest.php)
+- [Source: FailOnUnknownFields attribute](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Foundation/Http/Attributes/FailOnUnknownFields.php)

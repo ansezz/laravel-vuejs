@@ -1,0 +1,8 @@
+flowchart TD
+  A["A Vue form posts title, a typo, and is_admin"] --> B{"failOnUnknownFields()?"}
+  B -- "Off, the default" --> C["validated() drops the extra keys. all() and fill() still have them."]
+  B -- "On, global or the attribute" --> D{"Is the key in rules()?"}
+  D -- "Yes, or _token / _method / a confirmation field" --> E["Validation continues as usual."]
+  D -- "No" --> F["The field is prohibited. Inertia gets a session error."]
+  D -- "Empty tags with only tags.*" --> G["Rejected: an empty array is the key tags, which does not match tags.*."]
+  D -- "Query string or an uploaded file" --> H["Not checked. Those bags are outside the form or JSON body."]
