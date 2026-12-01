@@ -1,0 +1,9 @@
+flowchart TD
+  A["A Vue dashboard query runs"] --> B{"Total query duration is over the threshold?"}
+  B -- "No" --> C["Stay quiet"]
+  B -- "Yes" --> D{"Has this handler already fired on this connection?"}
+  D -- "Yes" --> C
+  D -- "No" --> E{"Lottery wins?"}
+  E -- "Win: 1 in 100, or alwaysWin in tests" --> F["report or log the slow query"]
+  E -- "Lose" --> C
+  F --> G["Mark the handler as already fired until you allow it to run again"]

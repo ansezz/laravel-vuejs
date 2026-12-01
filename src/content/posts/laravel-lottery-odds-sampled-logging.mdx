@@ -1,0 +1,225 @@
+---
+id: 218
+title: "Laravel Lottery::odds() for sampled Vue query logs"
+excerpt: "Sample 1 in 100 slow Inertia queries with Lottery::odds(). Watch float tickets that never win, sticky alwaysWin(), and one-shot query handlers. 11 tests."
+date: 2026-12-01T10:10:00Z
+snippet: "Lottery::odds(1, 100)->choose()"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+A busy Inertia dashboard can throw the same slow query hundreds of times an hour. You want a sample in your tracker, not a flood. `random_int` works, until you cannot test it, or you force a win in one place and forget that the force is global. Laravel already has `Lottery` for this.
+
+<TLDR
+  audience="Laravel + Vue developers sampling slow Inertia queries and exception reports"
+  learn={['Lottery::odds() runs a winner or loser callback, or returns true / false by default', 'The class is callable, so you can pass it to DB::whenQueryingForLongerThan() and exception throttling', 'odds(1, 100) is integer tickets; odds(0.01) is a 0–1 probability; mixing them can never win', 'alwaysWin() without a callback stays forced until you reset', 'A slow-query handler fires once per connection until you allow it to run again']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 · SQLite (11 tests, 73 assertions)"
+>
+
+- `Lottery::odds(1, 100)->winner($fn)->loser($fn)->choose()` runs the winner about once every 100 calls. Skip the callbacks and `choose()` returns `true` or `false`. It landed in Laravel 9.40.
+- Because a lottery is callable, you can pass it straight into `DB::whenQueryingForLongerThan()` or `bootstrap/app.php` exception throttling. You do not call `choose()` in those cases; Laravel invokes the object.
+- `odds(1, 100)` uses integer tickets: `random_int(1, 100) <= 1`. `odds(0.01)` is the float form: a 1% probability. `odds(0.5, 100)` **never** wins, because no integer ticket is `<= 0.5`.
+- `Lottery::alwaysWin()` without a callback is sticky. Laravel's test case resets it between tests. A queue worker or a long-lived process will not, unless you pass a callback (which resets afterwards) or call `determineResultNormally()`.
+- `whenQueryingForLongerThan()` runs your handler **once** on that connection, then stays quiet until `allowQueryDurationHandlersToRunAgain()`. Queue workers reset this between jobs.
+
+</TLDR>
+
+## Two ways to write the odds
+
+`Lottery` arrived in Laravel 9.40.0 on 15 November 2022, added by Tim MacDonald in [PR #44894](https://github.com/laravel/framework/pull/44894). You will find it in the [helpers docs](https://laravel.com/docs/13.x/helpers#lottery).
+
+The first form is integer tickets. `odds(1, 100)` means "1 winning ticket out of 100":
+
+```php title="app/Providers/AppServiceProvider.php"
+use Carbon\CarbonInterval;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Lottery;
+
+public function boot(): void
+{
+    DB::whenQueryingForLongerThan(
+        CarbonInterval::seconds(2),
+        Lottery::odds(1, 100)->winner(fn () => report('Querying > 2 seconds.')),
+    );
+}
+```
+
+That is the official sampled-logging example. The lottery is callable, so the query listener invokes it. You do not call `choose()` here.
+
+The second form is a probability between 0 and 1, with no `outOf` argument: `Lottery::odds(0.01)` is also "about 1 in 100". A float greater than 1 with no `outOf` throws `RuntimeException`: "Float must not be greater than 1." An integer such as `odds(1)` or `odds(2)` with no `outOf` is treated as a probability of 100% or more, so it **always** wins.
+
+| Call | Meaning | Notes |
+|---|---|---|
+| `odds(1, 100)` | 1 winning ticket out of 100 | `random_int(1, 100) <= 1` |
+| `odds(0.01)` | 1% probability | `random_int(0, PHP_INT_MAX) / PHP_INT_MAX <= 0.01` |
+| `odds(1, 1)` / `odds(0, 1)` | Always win / always lose | Useful in tests, or as a temporary clamp |
+| `odds(1)` or `odds(2)` | Always win | An integer with no `outOf` is still a probability, and 1 or 2 is at least 100% |
+| `odds(0.5, 100)` | **Never** wins | Tickets are integers. `random_int(1, 100) <= 0.5` is never true |
+| `odds(1.5)` | Throws | Floats greater than 1 need an `outOf` |
+| `odds(1, 0)` | Throws | `outOf` must be at least 1 |
+
+<Callout type="gotcha" title="Do not mix a fraction with a ticket count">
+
+`Lottery::odds(0.5, 100)` looks like "50 in 100". It is not. The two-argument form compares an integer ticket to `$chances`. A float below 1 never wins. Write `odds(1, 2)` or `odds(0.5)` instead. We ran the mixed form 200 times in the lab; it won zero times.
+
+</Callout>
+
+## choose() or invoke it
+
+`choose()` runs the lottery once and returns the callback result (or `true` / `false` when you omit the callbacks). `choose(4)` returns an array of four results. `choose(0)` and `choose(-1)` return `[]`.
+
+`__invoke()` does the same as a single `choose()`, but it forwards arguments to the winner or loser. That is why the official slow-query example works: Laravel calls `$handler($connection, $event)`. A winner of `fn () => report(...)` is fine in PHP; extra arguments on a user-defined closure are ignored.
+
+```php
+Lottery::odds(1, 20)
+    ->winner(fn () => 'treatment')
+    ->loser(fn () => 'control')
+    ->choose();
+
+// Same odds, as a callable, with arguments forwarded:
+$lottery = Lottery::odds(1, 20)->winner(fn ($page) => "sampled:{$page}");
+$lottery('dashboard');
+```
+
+## Sample a log around an Inertia query
+
+If you only want to log 1 in 100 dashboard loads, keep the query in both branches so Vue still gets the prop:
+
+```php title="app/Http/Controllers/DashboardController.php"
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Lottery;
+use Inertia\Inertia;
+
+public function __invoke()
+{
+    $logged = false;
+
+    $count = Lottery::odds(1, 100)
+        ->winner(function () use (&$logged) {
+            $logged = true;
+
+            return DB::table('posts')->count();
+        })
+        ->loser(fn () => DB::table('posts')->count())
+        ->choose();
+
+    return Inertia::render('Dashboard', [
+        'count' => $count,
+        'sampled' => $logged,
+    ]);
+}
+```
+
+For slow queries specifically, prefer `DB::whenQueryingForLongerThan()` so you are not wrapping every builder by hand. The same lottery can also sample [lazy-loading violations](https://laravel.com/docs/13.x/eloquent-relationships#preventing-lazy-loading) or, as in our [Pennant article](/laravel-pennant-feature-flag-vue), decide a feature flag with `Lottery::odds(1, 10)`.
+
+<Callout type="gotcha" title="The slow-query handler fires once">
+
+`whenQueryingForLongerThan()` records `has_run` after the first time the total duration exceeds the threshold. A second slow query on the **same connection** will not fire again until you call `DB::allowQueryDurationHandlersToRunAgain()`. Queue workers already reset the duration and re-allow handlers between jobs. A long-lived process that reuses the connection (for example Octane) will not, unless you reset it yourself. The comparison is strictly greater-than, so a threshold of `0` misses a query recorded as `0.0` ms.
+
+</Callout>
+
+<Diagram
+  name="laravel-lottery-odds-sampled-logging"
+  alt="Flow of a Vue dashboard query: if the total duration is over the threshold and the handler has not already fired on this connection, a Lottery win reports the slow query and then marks the handler as fired; a loss, or a repeat on the same connection, stays quiet."
+  caption="Sampled slow-query logging: one lottery, one fire per connection, until you allow it to run again."
+/>
+
+## Sample exception reports
+
+If the flood is exceptions rather than queries, Laravel's [error docs](https://laravel.com/docs/13.x/errors#throttling-reported-exceptions) let you return a lottery from `throttle()` in `bootstrap/app.php`. A win is reported. A loss is throttled:
+
+```php title="bootstrap/app.php"
+use Illuminate\Support\Lottery;
+use Throwable;
+
+->withExceptions(function (Exceptions $exceptions): void {
+    $exceptions->throttle(function (Throwable $e) {
+        return Lottery::odds(1, 100);
+    });
+})
+```
+
+You can return a lottery only for one exception class, or mix lotteries with `Limit` instances. We confirmed the win/lose path on the exception handler: with `alwaysWin()` a `RuntimeException` was reportable; with `alwaysLose()` it was not. `throttleUsing()` **appends** callbacks, so a second registration does not replace the first.
+
+## Force results in tests
+
+The [testing helpers](https://laravel.com/docs/13.x/helpers#testing-lotteries) live on the class, not on one instance. They change a static result factory:
+
+```php title="tests/Feature/DashboardSampleTest.php"
+use Illuminate\Support\Lottery;
+
+Lottery::alwaysWin();
+Lottery::alwaysLose();
+Lottery::fix([true, false, true]);
+Lottery::determineResultNormally();
+```
+
+| Helper | What it does |
+|---|---|
+| `alwaysWin()` / `alwaysLose()` with no callback | Stays forced until you reset |
+| `alwaysWin(fn () => …)` / `alwaysLose(fn () => …)` | Forces only while the callback runs, then resets |
+| `fix([true, false])` | Plays that sequence, then falls back to a real lottery |
+| `fix([true], fn () => false)` | After the sequence, uses your `whenMissing` callback |
+| `determineResultNormally()` | Clears the static factory (`determineResultsNormally()` is an alias) |
+
+<Callout type="gotcha" title="alwaysWin() without a callback is sticky">
+
+The factory is static. `Lottery::alwaysWin()` in one test, job, or request will make **every** later lottery win, including `odds(0, 1_000_000)`, until something calls `determineResultNormally()`. Laravel's test case already does that between tests. Pass a callback when you can: `Lottery::alwaysWin(function () { … })` resets itself when the callback returns.
+
+</Callout>
+
+## Try it yourself
+
+<TryIt title="Prove the float-ticket trap and a forced win">
+
+```php
+use Illuminate\Support\Lottery;
+
+// This never wins. Use odds(1, 2) or odds(0.5) instead.
+$wins = 0;
+for ($i = 0; $i < 50; $i++) {
+    $wins += Lottery::odds(0.5, 100)->choose() ? 1 : 0;
+}
+
+Lottery::alwaysWin();
+$forced = Lottery::odds(0, 1_000_000)->choose(); // true
+Lottery::determineResultNormally();
+
+dump($wins, $forced);
+```
+
+</TryIt>
+
+## Recap
+
+- Use `Lottery::odds(1, 100)` (integer tickets) or `Lottery::odds(0.01)` (a 0–1 probability) to sample logs, slow queries, and exception reports.
+- The class is callable. Pass it to `DB::whenQueryingForLongerThan()` or `throttle()`; call `choose()` when you want to run it yourself.
+- `odds(0.5, 100)` never wins. Do not mix a fraction with a ticket count.
+- `alwaysWin()` / `alwaysLose()` without a callback stay forced. Prefer the callback form, or reset with `determineResultNormally()`.
+- A `whenQueryingForLongerThan()` handler fires once per connection until you allow it to run again. Queue workers already reset this between jobs.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Should I write odds(1, 100) or odds(0.01)?', a: 'Both are about 1%. Prefer the two-integer form when you mean “1 ticket in 100”. Use the float form only with a value between 0 and 1, and never pass that float together with an outOf ticket count.' },
+  { q: 'Why did odds(0.5, 100) never log anything?', a: 'The two-argument form draws an integer ticket from 1 to outOf and checks whether it is less than or equal to chances. A ticket is never less than or equal to 0.5. Write odds(1, 2) or odds(0.5).' },
+  { q: 'Why did every lottery in my queue worker start winning?', a: 'You probably called Lottery::alwaysWin() without a callback, or you left a fix() sequence in place. That static factory is process-wide. Laravel resets it between tests, not between jobs. Call determineResultNormally(), or pass a callback to alwaysWin().' },
+  { q: 'Why did my slow-query report fire only once?', a: 'whenQueryingForLongerThan() sets has_run after the first crossing of the threshold on that connection. Queue workers re-allow handlers between jobs. On a reused connection, call DB::allowQueryDurationHandlersToRunAgain().' },
+  { q: 'Can I use Lottery with Pennant feature flags?', a: 'Yes. Feature::define() can return Lottery::odds(1, 10) so a percentage of users see the new Vue editor. We cover that pattern in the Pennant hidden gem; this post is about sampled logging.' },
+]} />
+
+## Next steps
+
+- [Pennant feature flags in Vue](/laravel-pennant-feature-flag-vue), where `Lottery::odds()` can assign a percentage of users to a flag
+- [Benchmark::measure() and value() for Vue queries](/laravel-benchmark-measure-value), when you want the duration, not a sample of logs
+- [Request IDs in logs and queued jobs](/laravel-context-request-id-logs-queued-jobs), so a sampled report is still traceable
+- [Laravel 13 docs: Lottery](https://laravel.com/docs/13.x/helpers#lottery)
+- [Laravel 13 docs: Throttling reported exceptions](https://laravel.com/docs/13.x/errors#throttling-reported-exceptions)
+
+## Sources
+
+- [Laravel 13 docs: Lottery](https://laravel.com/docs/13.x/helpers#lottery)
+- [Laravel 13 docs: Testing lotteries](https://laravel.com/docs/13.x/helpers#testing-lotteries)
+- [Laravel 13 docs: Throttling reported exceptions](https://laravel.com/docs/13.x/errors#throttling-reported-exceptions)
+- [laravel/framework PR #44894: Lottery (Tim MacDonald)](https://github.com/laravel/framework/pull/44894)
+- [laravel/framework v9.40.0](https://github.com/laravel/framework/releases/tag/v9.40.0)
+- [Source: Illuminate\Support\Lottery](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Support/Lottery.php)
