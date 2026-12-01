@@ -1,0 +1,7 @@
+flowchart TD
+  A["Agent calls record-rule with a glob"] --> B{"Is there a rule file whose only path is exactly this glob?"}
+  B -- "Yes" --> C["Append the rule to that file"]
+  B -- "No" --> D["Create a new file named after the glob"]
+  C --> E["Regenerate .ai/rules/index.md"]
+  D --> E
+  E --> F["Index lists every rule file, including those in sub-folders"]
