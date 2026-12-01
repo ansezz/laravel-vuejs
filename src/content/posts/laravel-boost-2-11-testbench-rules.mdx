@@ -1,0 +1,277 @@
+---
+id: 222
+title: "Laravel Boost 2.11: Testbench support and sharper rules"
+seoTitle: "Laravel Boost 2.11: Testbench and project rules"
+excerpt: "Boost 2.11 runs inside packages through Testbench, stops record-rule from widening scopes, indexes nested rules and adds route params to get-absolute-url."
+date: 2026-12-01T20:15:00Z
+snippet: "vendor/bin/testbench boost:install"
+categories: [laravel, vuejs]
+tags: [laravel, release, upgrade, tooling]
+---
+You told your coding agent to "remember" a rule for one model, and it quietly made that rule apply to every model. Or you build a Laravel package and Boost scribbles its files into a folder deep inside `vendor/`. Boost **2.11.0**, released on December 1, 2026 (07:18 UTC), fixes both, plus a pile of smaller things your agent trips over every day. **2.11.1** followed at 14:01 UTC with one guideline fix, so that's the version you'll install.
+
+<TLDR
+  audience="Laravel + Vue developers who use Boost with Cursor, Claude Code or Codex, and anyone who maintains a Laravel package"
+  learn={['How Boost runs through the Testbench CLI in a package', 'Why `record-rule` now gives every glob its own file, and how sub-folders of `.ai/rules` are indexed', 'What changed for `get-absolute-url`, browser logs and error levels', 'The new dependency floors (Laravel 12+), and what 2.11.1 changed']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Boost 2.10.4 → 2.11.0 → 2.11.1 · Roster 1.1.0 · Testbench 11 · Pest 4 (7 lab tests, 6 of them fail or misbehave on 2.10.4 and pass on 2.11.1, plus a Testbench package, a real php -S server for the browser logger, and a stable-only Composer resolve). Starter kit guidelines, TOML/JSON line endings and the skill-download fixes were read from the diffs, not run."
+>
+
+- **Packages work.** Under the Testbench CLI, Boost reads and writes in your package folder (`boost.json`, `.mcp.json`, guidelines) and tells agents to run `vendor/bin/testbench`, not `php artisan`.
+- **`record-rule` stops widening scopes.** A rule joins an existing file only when that file has the exact same glob. Rule files in sub-folders of `.ai/rules` now count too.
+- **Agents get better tools.** `get-absolute-url` takes route parameters, the browser logger can be injected into other middleware groups, and `last-error` sees `critical`, `alert` and `emergency` entries.
+- **Check your floors.** 2.11 needs Laravel 12.41.1+ or 13 and `laravel/roster ^1.1`. Roster **1.1.0** was tagged a few hours after Boost, so `composer update laravel/boost -W` now lands on 2.11.1 with a default (stable) Composer setup. We checked.
+
+</TLDR>
+
+## What's new at a glance
+
+| Change | PR | What it replaces |
+|---|---|---|
+| Run Boost in packages via the Testbench CLI | [#1109](https://github.com/laravel/boost/pull/1109) | Files written into the Testbench skeleton under `vendor/` |
+| `record-rule` joins a file only on an exact glob | [#1081](https://github.com/laravel/boost/pull/1081) | Rules silently widened to every glob in the same area |
+| Rules in sub-folders of `.ai/rules` are indexed | [#1103](https://github.com/laravel/boost/pull/1103) | Nested rules missing from `index.md` |
+| Starter kit guidelines (Agent Kit first) | [#1110](https://github.com/laravel/boost/pull/1110) | Nothing: kit-specific advice is new |
+| Route parameters in `get-absolute-url` | [#1104](https://github.com/laravel/boost/pull/1104) | "Missing required parameter" on `orders.show` |
+| `browser_logs_middleware_groups` config | [#1088](https://github.com/laravel/boost/pull/1088) | A workaround in `bootstrap/app.php` |
+| Log reading fixes | [#1095](https://github.com/laravel/boost/pull/1095), [#1100](https://github.com/laravel/boost/pull/1100) | Split entries and false "errors" |
+| Dependency floor bump | [#1099](https://github.com/laravel/boost/pull/1099) | Laravel 11, Pest 2 and Testbench 9 support |
+
+## Before you update
+
+Boost 2.11 requires `laravel/roster ^1.1` and `orchestra/sidekick ^1.2.15`. For about six hours on release day that was a problem: Boost 2.11.0 was out at 07:18 UTC, but Roster's `v1.1.0` tag only arrived at 13:09 UTC. In between, a default Composer setup refused the update:
+
+```text
+$ composer update   # with "laravel/boost": "^2.11", before 13:09 UTC
+  Problem 1
+    - laravel/boost v2.11.0 requires laravel/roster ^1.1 -> found laravel/roster[1.x-dev]
+      but it does not match your minimum-stability.
+```
+
+That's over. With `minimum-stability: stable`, `composer update laravel/boost -W` resolved **Boost 2.11.1** and **Roster 1.1.0** in our lab tonight. If you set `minimum-stability: dev` in a branch to try 2.11.0 early, put it back.
+
+```shell
+composer update laravel/boost -W
+php artisan boost:update
+```
+
+**2.11.1** ([#1111](https://github.com/laravel/boost/pull/1111)) only touches guidelines: the testing guidance (and the testing skill) is skipped when the project doesn't have the test directories it refers to, so a bare package or a brand-new app isn't told to run tests that don't exist.
+
+Laravel 11 is also gone from the requirements, see the [upgrade notes](#upgrade-notes).
+
+## Boost in a package: the Testbench CLI
+
+Until now Boost assumed `base_path()` was your application. In a package that runs through Testbench, `base_path()` is Testbench's skeleton app inside `vendor/orchestra/testbench-core/laravel`. Boost wrote its files there, and told agents to run `php artisan`, which doesn't exist in a package.
+
+2.11 resolves every project path with `working_path()` from `orchestra/sidekick`: your app's root in an application, your **package root** under Testbench. The MCP config, tool subprocesses, Sail and the commands inside guidelines use `vendor/bin/testbench`, and Boost is always enabled under the Testbench CLI (its skeleton can run in the `workbench` environment with debug off).
+
+We ran `boost:install` in a tiny package with Testbench 11, once on each version:
+
+<CodeCompare before="Boost 2.10.4" after="Boost 2.11.0">
+
+```text title="what the package looks like after boost:install"
+acme-widgets/
+├── CLAUDE.md          # empty
+├── composer.json
+└── vendor/orchestra/testbench-core/laravel/
+    └── boost.json     # written in the skeleton
+# no .mcp.json in the package
+```
+
+```text title="what the package looks like after boost:install"
+acme-widgets/
+├── .mcp.json          # php vendor/bin/testbench boost:mcp
+├── CLAUDE.md          # guidelines, with testbench commands
+├── boost.json
+└── composer.json
+```
+
+</CodeCompare>
+
+The generated guidelines now say things like `php vendor/bin/testbench route:list` and `php vendor/bin/testbench tinker --execute '...'`. The skeleton stayed clean on 2.11.0.
+
+```bash title="inside your package"
+composer require laravel/boost --dev
+php vendor/bin/testbench boost:install
+```
+
+<Callout type="tip" title="how Boost finds your agent">
+
+We ran the installer with `--no-interaction`, so it only configures agents it detects in the package. We created `.claude/` and `CLAUDE.md` first. Run it interactively in a real package and pick your agents from the list.
+
+</Callout>
+
+One small related change: the "Frontend Bundling" and "JS packages" sections of the foundation guideline are now rendered only when the project has a `package.json`. A pure PHP package no longer gets told to run `npm run build`. A Vue app is unaffected.
+
+## record-rule no longer widens your rules
+
+[Project rules](https://laravel.com/framework/docs/13.x/boost#project-rules) live in `.ai/rules`. Your agent records one with the `record-rule` tool, giving it a glob. The glob decides which files the rule applies to, and every rule in a file shares that file's globs.
+
+The old code routed a new glob into any existing file in the same *area*, then added the glob to the file's `paths`. So a rule about `User.php` joined `app/Models/**` and applied to every model, or the other way around. Nobody was told.
+
+<CodeCompare before="Boost 2.10.4" after="Boost 2.11.0">
+
+```text title=".ai/rules after two record-rule calls"
+index.md
+models.md
+    paths:
+      - 'app/Models/**'
+      - app/Models/User.php      # widened
+    ## Every model uses strict types.
+    ## Users hash passwords in a cast.
+```
+
+```text title=".ai/rules after two record-rule calls"
+index.md
+models.md
+    paths:
+      - 'app/Models/**'
+    ## Every model uses strict types.
+models-user-php.md
+    paths:
+      - app/Models/User.php
+    ## Users hash passwords in a cast.
+```
+
+</CodeCompare>
+
+That is the real output from our lab, trimmed. A rule now joins a file only when the file's **only** path is exactly the glob. Two rules for the same glob still share a file. If the area name is taken, the new file is named after the specific file (`models-user-php.md`). Existing files that already merged globs are left alone, so check yours.
+
+<Diagram name="laravel-boost-2-11-testbench-rules" alt="An agent calls record-rule with a glob. If a rule file's only path is exactly that glob, the rule is appended to it. Otherwise Boost creates a new file named after the glob. Either way the index is regenerated, and it lists every rule file, including those in sub-folders of .ai/rules." caption="One glob, one file. The index lists everything, nested or not." />
+
+The index text changed too. It used to say "find the row whose globs match" and now says to check **every** row and read every match, because one file can match several globs.
+
+### Sub-folders now count
+
+Teams that group rules by area (one folder per payment provider, one per feature) found that `boost:index-rules` and `record-rule` ignored everything below the top level, and then dropped those rules from the index. 2.11 walks `.ai/rules` recursively. It still skips the top-level `index.md` and Boost's own `boost/` folder.
+
+```text title=".ai/rules/payments/stripe/webhooks.md"
+---
+paths:
+  - app/Http/Webhooks/**
+---
+# Stripe webhooks
+
+Verify the signature before you read the payload.
+```
+
+After `php artisan boost:index-rules`, our lab index listed `payments/stripe/webhooks.md` next to the top-level file; on 2.10.4 only the top-level one appeared. New rules from `record-rule` are still created at the top level, and a top-level file wins over a nested file with the same glob.
+
+<Callout type="pro-tip" title="Vue folders work too">
+
+A glob like `resources/js/pages/**` or `resources/js/components/**/*.vue` is a normal glob. Keep a rule per area and let the agent read only what matches the file it's editing.
+
+</Callout>
+
+## Starter kit guidelines
+
+Boost now reads `extra.laravel.starter-kit` from your `composer.json` (Roster detects it) and, if there is a guideline for that kit, adds it under `kits/<name>/core`. The only one shipped in 2.11 is for the **Laravel Agent Kit**, a slim starter for AI agents: where agents, tools, bots and evals live, class suffixes, and a reminder to keep the `RemembersConversations` trait.
+
+We set `"starter-kit": "laravel/agent-kit"` in a lab app and the composed guidelines contained the Agent Kit section. Setting `laravel/vue-starter-kit` added an empty `kits/laravel-vue-starter-kit` entry and no text. The Vue starter kit's `composer.json` doesn't declare a `starter-kit` today anyway. So if you use the Vue kit, nothing changes yet, but the hook is there. You can override a kit's guideline in `.ai/guidelines/kits/<name>/core.blade.php`, like any other Boost guideline.
+
+## Smaller changes your agent will notice
+
+### get-absolute-url takes route parameters
+
+The tool already accepted a named route, but not its parameters, so a resource route failed. It now takes a `parameters` object, passed to `route()`, and extra values become the query string.
+
+<CodeCompare before="Boost 2.10.4" after="Boost 2.11.0">
+
+```jsonc title="tool call"
+{ "route": "orders.show" }
+// Missing required parameter for [Route: orders.show] [URI: orders/{order}]
+```
+
+```jsonc title="tool call"
+{ "route": "orders.show", "parameters": { "order": 42, "tab": "items" } }
+// http://localhost:8000/orders/42?tab=items
+```
+
+</CodeCompare>
+
+Handy when an agent needs to open the Vue page it just built (Inertia pages are plain Laravel routes).
+
+### The browser logger can join other middleware groups
+
+Boost injects its browser logger script into HTML responses, but only in the `web` group. If your marketing pages or admin area use a custom group, you needed a workaround. Publish the config and add the groups:
+
+```php title="config/boost.php"
+'browser_logs_middleware_groups' => [
+    'web',
+    'admin', // [!code ++]
+],
+```
+
+We served a route in an `admin` group through a real PHP server: on 2.11.0 the response contained the `browser-logger-active` script, on 2.10.4 it did not. The default is `['web']`, so nothing changes until you edit it. The setting is not in the Boost docs yet.
+
+### Log reading is less confused
+
+- **Timestamps inside messages** ([#1095](https://github.com/laravel/boost/pull/1095)): a stack-trace line like `the CSV said [2026-11-30 23:59:59] …` used to be split into a fake log entry. In our lab, 3 real entries came back as 4 on 2.10.4 and as 3 on 2.11.0. Entries are now split only at the start of a line, and ISO timestamps with a `T` or a zone are understood.
+- **Real error levels** ([#1100](https://github.com/laravel/boost/pull/1100) and the `last-error` tool): `critical`, `alert` and `emergency` count as errors, and the word `ERROR` in a message body no longer does. `Log::critical('Payment provider is down')` is now what `last-error` reports; on 2.10.4 it returned an older, unrelated `ERROR` line.
+
+### Everything else, in one list
+
+- **Testing skill rules** ([#1091](https://github.com/laravel/boost/pull/1091)): the isolation and review rules no longer flag the global fakes the performance rule asks you to put in `setUp()` or `Pest.php`. Your agent stops reporting its own advice as a violation.
+- **Line endings** ([#1092](https://github.com/laravel/boost/pull/1092), [#1093](https://github.com/laravel/boost/pull/1093)): `boost.json` is always written with LF, and the Codex TOML config keeps the file's existing line endings instead of `PHP_EOL`. Fewer noisy diffs on Windows.
+- **Config parsing** ([#1094](https://github.com/laravel/boost/pull/1094), [#1101](https://github.com/laravel/boost/pull/1101)): indented TOML tables are recognised, and valid JSON is no longer mistaken for JSON5.
+- **Skills** ([#1096](https://github.com/laravel/boost/pull/1096), [#1097](https://github.com/laravel/boost/pull/1097), [#1105](https://github.com/laravel/boost/pull/1105)): remote skill file paths are encoded in download URLs and decoded from GitHub URLs, and a custom skill with invalid frontmatter is kept instead of being overwritten.
+- **Rules parsing** ([#1098](https://github.com/laravel/boost/pull/1098)): closing code fences with CRLF endings are recognised.
+- **Guideline text** ([#1106](https://github.com/laravel/boost/pull/1106), [#1107](https://github.com/laravel/boost/pull/1107)): an em dash spacing fix, and the Flux Pro table snippet uses `flux:table.column` and `flux:table.rows`.
+- **Skills from upstream**: the bundled `deploying-to-cloud` skill and its checklists were refreshed.
+
+Eight of the contributors were new to the project.
+
+## Upgrade notes
+
+- **Laravel 12.41.1+ or 13 only.** Laravel 11 support was dropped from `illuminate/*` ([#1099](https://github.com/laravel/boost/pull/1099)). Laravel 11 apps stay on 2.10.x. `php` is still `^8.2`.
+- **Dev dependencies in Boost's own tests** no longer cover Pest 2 or Testbench 9. This matters if you work on a fork.
+- **New requirements:** `laravel/roster ^1.1` (1.1.0 is out), `orchestra/sidekick ^1.2.15`, `guzzlehttp/guzzle ^7.15.2|^8.0.1`. See [Before you update](#before-you-update).
+- After updating, run `php artisan boost:update` and restart your coding agent, as in [Install Laravel Boost on a Vue starter kit](/laravel-boost-vue#update-boost-after-an-upgrade).
+- **Recorded rules:** existing `.ai/rules` files are not touched. If an earlier version merged several globs into one file, split it by hand, then run `php artisan boost:index-rules`.
+
+<TryIt title="Try the new record-rule in 2 minutes">
+
+```bash
+php artisan tinker --execute '
+$dir = sys_get_temp_dir()."/rules-demo-".uniqid();
+$repo = new Laravel\Boost\Rules\RuleRepository($dir);
+$repo->write("app/Models/**", "Strict types", "Every model declares strict types.");
+$repo->write("app/Models/User.php", "Hashed casts", "User hashes passwords in a cast.");
+echo collect(File::allFiles($dir))->map->getRelativePathname()->sort()->implode(PHP_EOL), PHP_EOL;
+'
+```
+
+On Boost 2.11 (we re-ran it on 2.11.1) you get three files: `index.md`, `models-user-php.md` and `models.md`. On 2.10.4 you get two, and `User.php` has been added to the `app/Models/**` rule.
+
+</TryIt>
+
+## Recap
+
+- Boost **2.11** (install **2.11.1**) runs in packages through Testbench: right folder, right commands, no files in `vendor/`.
+- `record-rule` keeps scopes exact (one glob, one file), and `.ai/rules` sub-folders are indexed.
+- `get-absolute-url` takes route parameters, `last-error` sees `critical`, and the browser logger can join other middleware groups.
+- Laravel 11 is out. The release-day Roster snag is fixed: Roster 1.1.0 is tagged.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Do I need Boost 2.11 for a Vue and Inertia app?', a: 'No. The Inertia Vue guidelines did not change. The rule, log and `get-absolute-url` fixes are nice to have, and the update is a one-liner now that Roster 1.1.0 is out.' },
+  { q: 'Why does Composer say laravel/roster 1.x-dev does not match my minimum-stability?', a: 'You probably have a lock or mirror from the morning of December 1, before Roster 1.1.0 was tagged (13:09 UTC). Run `composer update laravel/boost laravel/roster -W`, and refresh your Packagist mirror if you use one.' },
+  { q: 'Does record-rule merge my old rule files?', a: 'No. Existing files stay as they are. Only new recordings use the exact-glob rule, so split any file that already mixes globs.' },
+  { q: 'Can I use Boost 2.11 on Laravel 11?', a: 'No. The `illuminate/*` requirements now start at 12.41.1. Stay on 2.10.x for Laravel 11.' },
+  { q: 'Where do I set the browser logger middleware groups?', a: 'In `config/boost.php`, under `browser_logs_middleware_groups`. Publish the config first if you do not have the file.' },
+]} />
+
+## Next steps
+
+- [Install Laravel Boost on a Vue starter kit](/laravel-boost-vue)
+- [Laravel MCP server for a Vue app](/laravel-mcp-server-vue)
+- [Laravel 13.44: FormRequest model(), lockForNoKeyUpdate() and slow transaction alerts](/laravel-13-44-form-request-model-no-key-lock)
+
+## Sources
+
+- [laravel/boost v2.11.0 release](https://github.com/laravel/boost/releases/tag/v2.11.0), [v2.11.1 release](https://github.com/laravel/boost/releases/tag/v2.11.1) and [v2.10.4...v2.11.0 compare](https://github.com/laravel/boost/compare/v2.10.4...v2.11.0)
+- Feature PRs: [#1109](https://github.com/laravel/boost/pull/1109), [#1081](https://github.com/laravel/boost/pull/1081), [#1103](https://github.com/laravel/boost/pull/1103), [#1110](https://github.com/laravel/boost/pull/1110), [#1104](https://github.com/laravel/boost/pull/1104), [#1088](https://github.com/laravel/boost/pull/1088), [#1099](https://github.com/laravel/boost/pull/1099)
+- Fix PRs: [#1111](https://github.com/laravel/boost/pull/1111), [#1091](https://github.com/laravel/boost/pull/1091), [#1092](https://github.com/laravel/boost/pull/1092), [#1093](https://github.com/laravel/boost/pull/1093), [#1094](https://github.com/laravel/boost/pull/1094), [#1095](https://github.com/laravel/boost/pull/1095), [#1096](https://github.com/laravel/boost/pull/1096), [#1097](https://github.com/laravel/boost/pull/1097), [#1098](https://github.com/laravel/boost/pull/1098), [#1100](https://github.com/laravel/boost/pull/1100), [#1101](https://github.com/laravel/boost/pull/1101), [#1105](https://github.com/laravel/boost/pull/1105), [#1106](https://github.com/laravel/boost/pull/1106), [#1107](https://github.com/laravel/boost/pull/1107), [#1108](https://github.com/laravel/boost/pull/1108)
+- [laravel/roster v1.1.0](https://github.com/laravel/roster/releases/tag/v1.1.0)
+- Docs: [Laravel Boost](https://laravel.com/framework/docs/13.x/boost), [Project rules](https://laravel.com/framework/docs/13.x/boost#project-rules)
+- [Orchestra Testbench](https://packages.tools/testbench)
