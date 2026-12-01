@@ -1,0 +1,8 @@
+flowchart TD
+  A["Pipeline send: the order or DTO"] --> B["through: each pipe in listed order"]
+  B --> C{"The pipe returns next of the passable?"}
+  C -- "No: skipped or called without returning" --> D["Later pipes may not run, and the result can be null"]
+  C -- "Yes" --> E["then or thenReturn"]
+  E --> F["Vue / Inertia gets the final value"]
+  B -.-> G["withinTransaction wraps every step in one transaction"]
+  E -.-> H["finally always runs, with the original send value, after the transaction"]
