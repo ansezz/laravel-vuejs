@@ -1,0 +1,188 @@
+---
+id: 219
+title: "Laravel Pipeline::send() and thenReturn() for Vue flows"
+excerpt: "Pipe a Vue checkout through Pipeline::send() and thenReturn(). Watch forgotten returns, finally() seeing the original, and one transaction. 10 tests."
+date: 2026-12-01T10:36:00Z
+snippet: "Pipeline::send($order)->through($steps)->thenReturn()"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+Your Inertia checkout controller reserves stock, charges the card, and writes the invoice in one long method. The next change adds a gift card, and the method gets worse. Laravel already has `Pipeline` for this: the same "pass it on" idea as HTTP middleware, for your own actions.
+
+<TLDR
+  audience="Laravel + Vue developers breaking checkout, onboarding or import flows into steps"
+  learn={['Pipeline::send()->through()->thenReturn() runs pipes in listed order and returns the passable', 'then() can turn the final value into an Inertia response', 'You must return the result of $next($passable); calling it without returning yields null', 'finally() always runs, but it receives the original send() value, after the transaction', 'withinTransaction() wraps every step in one database transaction, not one per pipe']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 · SQLite (10 tests, 46 assertions)"
+>
+
+- `Pipeline::send($order)->through([...])->thenReturn()` pipes a value through closures or classes and returns whatever comes out the end. The [Pipeline facade](https://laravel.com/docs/13.x/helpers#pipeline) landed in Laravel 10.3.
+- `then($fn)` is the same run, but you decide the return value. That is the one to use when the last step should be `Inertia::render(...)`.
+- A pipe that calls `$next($order)` and forgets to `return` it still lets later pipes run, but the pipeline result is `null`. A pipe that never calls `$next` stops the rest, including `then()`.
+- `finally()` (Laravel 11.38) always runs, and it receives the **original** `send()` value, not a replaced DTO. It also runs **after** `withinTransaction()` has committed or rolled back.
+- `withinTransaction()` (Laravel 12.22) wraps **all** steps in a single transaction. It does not open a transaction per pipe. A later pipe that throws rolls everything back.
+
+</TLDR>
+
+## Send, through, then return
+
+The pipeline class is old. The pleasant facade arrived in Laravel 10.3.0 on 7 March 2023, added in [PR #46271](https://github.com/laravel/framework/pull/46271). `thenReturn()` just calls `then(fn ($passable) => $passable)`. `finally()` shipped in Laravel 11.38.0 ([PR #54110](https://github.com/laravel/framework/pull/54110), Nuno Maduro). `withinTransaction()` shipped in Laravel 12.22.0 on 7 August 2025 ([PR #56377](https://github.com/laravel/framework/pull/56377) and [PR #56550](https://github.com/laravel/framework/pull/56550), cosmastech).
+
+The shape is always the same. You send a value, list the steps, and finish with `thenReturn()` or `then()`:
+
+```php title="app/Http/Controllers/CheckoutController.php"
+use App\Pipes\ChargeCard;
+use App\Pipes\CreateInvoice;
+use App\Pipes\ReserveStock;
+use Illuminate\Support\Facades\Pipeline;
+use Inertia\Inertia;
+
+public function store()
+{
+    $order = (object) ['status' => 'new', 'total' => 20];
+
+    return Pipeline::send($order)
+        ->through([
+            ReserveStock::class,
+            ChargeCard::class,
+            CreateInvoice::class,
+        ])
+        ->then(fn (object $order) => Inertia::render('Checkout/Thanks', [
+            'status' => $order->status,
+            'total' => $order->total,
+        ]));
+}
+```
+
+Each pipe receives the passable and a `$next` closure, just like middleware. Closures work. Invokable classes work. Class names are resolved from the container, so they can take constructor dependencies. `pipe()` **appends** more steps; `through()` **replaces** the list.
+
+| Finish with | What you get |
+|---|---|
+| `thenReturn()` | The passable that came out of the last pipe |
+| `then(fn ($order) => Inertia::render(...))` | Whatever you return: a page, a redirect, a DTO |
+| No pipes at all | The original `send()` value |
+
+<Callout type="gotcha" title="Return the result of next()">
+
+If a pipe never calls `$next`, later pipes and `then()` do not run, and the pipeline result is whatever that pipe returned (`null` if it returned nothing). If it calls `$next($order)` and forgets the `return`, later pipes **do** run, but their return value is thrown away and the pipeline still yields `null`. Your Vue page then tries to read props on `null`. Always `return $next($order)`.
+
+</Callout>
+
+## handle() wins, unless you via()
+
+The default method on a class pipe is `handle()`. If that method does not exist, Laravel falls back to `__invoke`. If the class has **both**, `handle()` wins. The [docs](https://laravel.com/docs/13.x/helpers#pipeline) call these "invokable classes"; that is true only when there is no `handle()`. Use `via('__invoke')` or `via('process')` when you want a different method.
+
+String pipes can carry parameters, the same way middleware does: `through(TagOrder::class.':gift')` calls `handle($order, $next, 'gift')`.
+
+## finally() sees the original send() value
+
+`finally()` runs on success, on exception, and when a pipe short-circuits. The callback does not receive the pipeline result. It receives `$this->passable`, the value you handed to `send()`:
+
+```php
+$original = (object) ['n' => 0];
+
+$result = Pipeline::send($original)
+    ->through([
+        fn (object $o, Closure $next) => $next((object) ['n' => 1]),
+    ])
+    ->finally(function ($o) {
+        // $o->n is still 0
+    })
+    ->thenReturn();
+
+// $result->n is 1
+```
+
+If your pipes mutate the **same** object, `finally()` will see those mutations. If they return a new DTO, it will not.
+
+## One transaction for every step
+
+`withinTransaction()` wraps the whole run in a **single** database transaction on the default connection, or on the connection name you pass in: `withinTransaction('mysql')`. The method name is easy to misread. It does not open a transaction per pipe.
+
+If a later pipe throws, earlier inserts roll back. That is what you want for "reserve, then charge, then write the invoice".
+
+<Callout type="gotcha" title="finally() runs after the transaction">
+
+The `finally` callback is invoked outside the `transaction()` call. On failure, the rollback has already happened, so a `finally()` that counts the rows the pipe just inserted will see zero. On success, the work is already committed, so writes in `finally()` are a second, separate transaction. Do not use `finally()` to "undo" database work that `withinTransaction()` already rolled back.
+
+</Callout>
+
+<Diagram
+  name="laravel-pipeline-send-through-thenreturn"
+  alt="A Pipeline starts with send of an order or DTO, then runs each through pipe in listed order. If a pipe does not return next of the passable, later pipes may not run and the result can be null. If it does, then or thenReturn produces the value for Vue. withinTransaction wraps every step in one transaction. finally always runs with the original send value, after that transaction."
+  caption="Send, through, then: return next, or the Vue prop is null. finally() sees the original, after the transaction."
+/>
+
+The facade is not cached (`$cached = false`, and the container binding is `bind`, not a singleton). Two `Pipeline::send()` calls in the same request do not leak pipes into each other. We confirmed that in the lab. You can also use `when()` / `unless()` from the `Conditionable` trait to append a pipe only for some requests: `->when($user->isVip(), fn ($pipeline) => $pipeline->pipe(ApplyGift::class))`.
+
+## Try it yourself
+
+<TryIt title="Prove a forgotten return, and what finally() sees">
+
+```php
+use Illuminate\Support\Facades\Pipeline;
+
+$forgot = Pipeline::send((object) ['steps' => []])
+    ->through([
+        function (object $o, $next) {
+            $o->steps[] = 'first';
+            $next($o); // no return
+        },
+        function (object $o, $next) {
+            $o->steps[] = 'second';
+
+            return $next($o);
+        },
+    ])
+    ->thenReturn();
+
+$original = (object) ['n' => 0];
+$seen = null;
+$result = Pipeline::send($original)
+    ->through([fn (object $o, $next) => $next((object) ['n' => 1])])
+    ->finally(function ($o) use (&$seen) {
+        $seen = $o->n;
+    })
+    ->thenReturn();
+
+dump($forgot, $result->n, $seen);
+// null, 1, 0
+```
+
+</TryIt>
+
+## Recap
+
+- Use `Pipeline::send($order)->through($steps)->thenReturn()` for multi-step Vue flows, or `then()` when the last step should be an Inertia response.
+- Always `return $next($passable)`. Calling `$next` without returning it still runs later pipes, but the result is `null`.
+- Class pipes call `handle()` when it exists, otherwise `__invoke`. Use `via()` to pick a method. `through()` replaces; `pipe()` appends.
+- `finally()` always runs with the original `send()` value, after `withinTransaction()` has committed or rolled back.
+- `withinTransaction()` is one transaction for the whole pipeline, not one per step.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Should I use then() or thenReturn()?', a: 'thenReturn() when you want the passable itself, for example to pass an order into a job. then() when the last step should build a return value, such as Inertia::render() or a redirect.' },
+  { q: 'Why is my Inertia prop null after the pipeline?', a: 'A pipe probably called $next($order) and forgot to return it, or it never called $next and returned nothing. Later pipes may still have run. Return $next($order) from every pipe.' },
+  { q: 'Why did finally() not see the new DTO?', a: 'finally() is called with the original send() value, not the pipeline result. Mutate that same object, or close over the result yourself after thenReturn().' },
+  { q: 'Does withinTransaction() open a transaction per pipe?', a: 'No. It wraps every step, including then(), in a single transaction. A failure in the last pipe rolls back the earlier ones. finally() runs after that commit or rollback.' },
+  { q: 'Do I have to write a handle() method on each pipe class?', a: 'No. An invokable class without handle() works. If both exist, handle() wins unless you via() a different method.' },
+]} />
+
+## Next steps
+
+- [FormRequest::failOnUnknownFields()](/laravel-formrequest-fail-on-unknown-fields), to reject unexpected checkout keys before they reach a pipe
+- [defer() after the response](/laravel-defer-helper-after-response), for work that should not block the Inertia page, such as a receipt email
+- [Concurrency::run() for parallel dashboard work](/laravel-concurrency-run-parallel-dashboard), when the steps are independent and should not run one after another
+- [Laravel 13 docs: Pipeline](https://laravel.com/docs/13.x/helpers#pipeline)
+
+## Sources
+
+- [Laravel 13 docs: Pipeline](https://laravel.com/docs/13.x/helpers#pipeline)
+- [laravel/framework PR #46271: Pipeline facade (10.3.0)](https://github.com/laravel/framework/pull/46271)
+- [laravel/framework v10.3.0](https://github.com/laravel/framework/releases/tag/v10.3.0)
+- [laravel/framework PR #54110: finally() (11.38.0, Nuno Maduro)](https://github.com/laravel/framework/pull/54110)
+- [laravel/framework v11.38.0](https://github.com/laravel/framework/releases/tag/v11.38.0)
+- [laravel/framework PR #56377: withinTransaction()](https://github.com/laravel/framework/pull/56377)
+- [laravel/framework PR #56550: withinTransaction() accepts a connection](https://github.com/laravel/framework/pull/56550)
+- [laravel/framework v12.22.0](https://github.com/laravel/framework/releases/tag/v12.22.0)
+- [Source: Illuminate\Pipeline\Pipeline](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Pipeline/Pipeline.php)
