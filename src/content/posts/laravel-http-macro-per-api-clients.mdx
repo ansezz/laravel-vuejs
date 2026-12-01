@@ -1,0 +1,177 @@
+---
+id: 220
+title: "Laravel Http::macro() for per-API Vue clients"
+excerpt: "Http::macro() cannot be chained or used in a pool. PendingRequest::macro() can. We proved the mismatch in 6 Pest tests on Laravel 13.44."
+date: 2026-12-01T12:22:00Z
+snippet: "Http::crm()->get('/contacts')"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+You copy `baseUrl`, `withToken` and a timeout into every CRM call that fills an Inertia contacts page. You tidy that up with `Http::macro('crm')`, then put two calls in `Http::pool()`. The error is `Method Illuminate\Http\Client\PendingRequest::crm does not exist.` The official docs showed you only half of the API.
+
+<TLDR
+  audience="Laravel + Vue developers calling GitHub, CRM or billing APIs from Inertia controllers"
+  learn={['Http::macro() defines a named client on the factory, which is what the docs show', 'PendingRequest::macro() defines the same idea on each pending request, so it chains and works in a pool', 'Http::timeout(3)->crm() and $pool->crm() throw if the macro lives only on Http', 'If both classes define the same name, Http::crm() uses the factory and a chain uses PendingRequest', 'A macro that forgets to return the pending request cannot be chained']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 (6 tests, 32 assertions)"
+>
+
+- `Http::macro('github', fn () => Http::withHeaders([...])->baseUrl('https://api.github.com'))` is the [documented](https://laravel.com/docs/13.x/http-client#macros) way to get `Http::github()->get('/user')`. It has been part of the HTTP client since Laravel 7.0.
+- That macro lives on the **factory**. `Http::timeout(3)` already returned a `PendingRequest`, so `->github()` is not there. A pool entry is also a `PendingRequest`. Both throw `BadMethodCallException`.
+- `PendingRequest::macro('crm', fn () => $this->withToken(...)->baseUrl(...))` works as `Http::crm()`, as `Http::timeout(3)->crm()`, and as `$pool->as('contacts')->crm()`. Use this when the client feeds a Vue page that might later go into a pool or a batch.
+- If you register the same name on both classes, `Http::crm()` uses the factory macro. `Http::timeout(2)->crm()` uses the `PendingRequest` one. They can point at different hosts.
+- The macro must return the pending request. `Http::macro('broken', fn () => { Http::baseUrl(...); })` returns `null`, and `Http::broken()->get()` is an `Error`.
+
+</TLDR>
+
+## A named client for one API
+
+The HTTP client arrived in Laravel 7.0 in March 2020. Macros are documented under [HTTP Client: Macros](https://laravel.com/docs/13.x/http-client#macros). You define one in `AppServiceProvider::boot()` and call it like a custom method:
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Support\Facades\Http;
+
+public function boot(): void
+{
+    Http::macro('github', function () {
+        return Http::withHeaders([
+            'X-Client' => 'vue-app',
+        ])->baseUrl('https://api.github.com');
+    });
+}
+```
+
+```php title="app/Http/Controllers/ProfileController.php"
+public function show()
+{
+    $profile = Http::github()->get('/user')->json();
+
+    return Inertia::render('Profile/Show', [
+        'profile' => $profile,
+    ]);
+}
+```
+
+`Http::github()` starts a **new** pending request with those defaults. You can still chain after it: `Http::github()->withToken($token)->get('/user')`. Fakes and `Http::assertSent()` work as usual, against the full URL (`https://api.github.com/user` in the lab).
+
+That is enough when every call is a single `Http::github()->...` line. It is not enough once you chain **before** the macro, or send the same client through a pool.
+
+<Callout type="gotcha" title="Http::macro() does not exist on PendingRequest">
+
+`Http::timeout(3)` is not a factory call that stays on `Http`. The factory's `__call` creates a `PendingRequest` and runs `timeout()` on it. The next `->github()` is therefore `PendingRequest::github()`. If you only defined `Http::macro('github')`, Laravel throws `Method Illuminate\Http\Client\PendingRequest::github does not exist.`
+
+The same happens in a pool or a batch. `$pool->as('me')->github()` is already a pending request. The factory macro is not there.
+
+</Callout>
+
+## PendingRequest::macro() is the one that chains
+
+Define the client on the pending request when you need `timeout()`, `withHeaders()`, a pool, or `Http::batch()`:
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Http\Client\PendingRequest;
+
+public function boot(): void
+{
+    PendingRequest::macro('crm', function () {
+        return $this->withToken(config('services.crm.token'))
+            ->baseUrl(config('services.crm.url'));
+    });
+}
+```
+
+Notice `$this`, not a fresh `Http::` call. That keeps any options you already chained. In the lab this worked in all three shapes:
+
+| Call | `Http::macro('crm')` | `PendingRequest::macro('crm')` |
+|---|---|---|
+| `Http::crm()->get(...)` | Works | Works |
+| `Http::timeout(3)->crm()->get(...)` | Throws | Works |
+| `$pool->as('contacts')->crm()->get(...)` | Throws | Works |
+
+Use this for the CRM or billing client behind an Inertia dashboard. You can start with `Http::crm()->get('/contacts')` and later put two of those calls in a pool without rewriting the macro. We also used it to return contacts as Vue props in a passing Inertia test.
+
+Macros can take arguments: `Http::macro('billing', fn (?string $token = null) => Http::withToken($token ?? 'default')->baseUrl(...))`, then `Http::billing('tok_live')->get('/invoices/42')`.
+
+## The same name on both classes
+
+The factory checks its own macros first. Only if the name is missing does it create a pending request and call the method there. So if both classes define `api()`:
+
+- `Http::api()->get('/x')` uses the **factory** macro
+- `Http::timeout(2)->api()->get('/x')` uses the **PendingRequest** macro
+
+In the lab those two macros pointed at different hosts, and each request went to the host of the macro that actually ran. Pick one place for a given name, preferably `PendingRequest`, unless you deliberately want a factory-only shortcut.
+
+<Callout type="gotcha" title="Return the pending request">
+
+The official `github` example returns `Http::withHeaders(...)->baseUrl(...)`. If the closure configures a request and returns nothing, `Http::broken()` is `null`, and `Http::broken()->get()` is a PHP `Error`. Return `$this` (on `PendingRequest`) or the `Http::...` chain (on the factory).
+
+</Callout>
+
+<Diagram
+  name="laravel-http-macro-per-api-clients"
+  alt="A decision flow for a named HTTP client used from a Vue app: if you only need Http::crm then get, Http::macro on the factory is enough, but Http::timeout then crm and a pool call will throw. If you need to chain, or use a pool or batch, define PendingRequest::macro, which works in all of those shapes. If the same name is registered on both classes, the factory wins for Http::crm and PendingRequest wins after a chain."
+  caption="Factory macros for a single Http::crm() call. PendingRequest macros when you chain, pool, or batch."
+/>
+
+The macros themselves are static. They live for the rest of the PHP process until you `flushMacros()`. Laravel's HTTP fake state is reset between tests; the macros are not. Flush both `Http` and `PendingRequest` in `afterEach` when you register them in a test.
+
+For shared headers or tracing on every outgoing call, including ones built by a macro, [global HTTP middleware](/laravel-http-global-middleware-logging) is still the right tool. A macro is a named client. Global middleware is a rule for all clients.
+
+## Try it yourself
+
+<TryIt title="Prove the factory macro cannot be chained">
+
+```php
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Support\Facades\Http;
+
+Http::fake(['api.github.com/*' => Http::response(['ok' => true])]);
+
+Http::macro('github', function () {
+    return Http::baseUrl('https://api.github.com');
+});
+
+Http::github()->get('/user')->json(); // ['ok' => true]
+
+Http::timeout(3)->github()->get('/user');
+// BadMethodCallException: PendingRequest::github does not exist.
+
+PendingRequest::macro('github', function () {
+    return $this->baseUrl('https://api.github.com');
+});
+
+Http::timeout(3)->github()->get('/user')->json(); // ['ok' => true]
+```
+
+</TryIt>
+
+## Recap
+
+- Use `Http::macro()` for a named client you only ever call as `Http::github()->...`.
+- Use `PendingRequest::macro()` when the client must chain after `timeout()` or run inside `Http::pool()` / `Http::batch()`.
+- The official docs show the factory form. A pool entry is a pending request, so that form throws there.
+- Do not register the same name on both classes unless you want two different behaviours.
+- Always return the pending request from the macro. Flush macros between tests.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Why does Http::timeout(3)->crm() throw when Http::crm() works?', a: 'timeout(3) already returned a PendingRequest. crm() is then looked up there. An Http::macro lives only on the factory. Define PendingRequest::macro(\'crm\') instead.' },
+  { q: 'Why does my pool say PendingRequest::github does not exist?', a: '$pool->as(\'me\') is a PendingRequest. Http::macro(\'github\') is not copied onto it. Use PendingRequest::macro(\'github\') and $pool->as(\'me\')->github()->get(\'/user\').' },
+  { q: 'Should I use Http::macro or PendingRequest::macro by default?', a: 'Prefer PendingRequest::macro for any client that might later be chained, pooled or batched. Http::macro is fine for a one-liner you will never prefix with timeout or withHeaders.' },
+  { q: 'Can I still Http::fake() a macro client?', a: 'Yes. Fake the final host, for example api.github.com/*. assertSent sees the full URL and the headers the macro added.' },
+  { q: 'Is this the same as Http::globalRequestMiddleware()?', a: 'No. A macro is a named client with a base URL and defaults. Global middleware runs on every outgoing request, including ones built by a macro. Use both if you need a CRM client and a request id on every call.' },
+]} />
+
+## Next steps
+
+- [Http::pool() for concurrent outgoing HTTP](/laravel-http-pool-concurrent-requests), including `Http::batch()` callbacks and why `withHeaders()->pool()` drops headers
+- [Global HTTP middleware for logging](/laravel-http-global-middleware-logging), when the rule should apply to every client, not one named API
+- [Laravel 13 docs: HTTP client macros](https://laravel.com/docs/13.x/http-client#macros)
+
+## Sources
+
+- [Laravel 13 docs: HTTP client macros](https://laravel.com/docs/13.x/http-client#macros)
+- [Laravel 13 docs: HTTP client](https://laravel.com/docs/13.x/http-client)
+- [laravel/framework v7.0.0: HTTP client](https://github.com/laravel/framework/releases/tag/v7.0.0)
+- [Source: Illuminate\Http\Client\Factory](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Http/Client/Factory.php)
+- [Source: Illuminate\Http\Client\PendingRequest](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Http/Client/PendingRequest.php)
