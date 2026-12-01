@@ -1,0 +1,9 @@
+flowchart TD
+  A["You need to update a model that feeds a Vue page"] --> B{"Should updated at stay still?"}
+  B -- "No, a normal edit" --> C["save or update. Events fire and updated at bumps."]
+  B -- "Yes, a view count or sync" --> D{"Should observers also stay quiet?"}
+  D -- "No, only the stamp" --> E["Model withoutTimestamps around increment or save. Events still fire."]
+  D -- "Yes, stamp and events" --> F["withoutTimestamps around saveQuietly."]
+  E --> G["saveQuietly alone is the wrong tool. It skips events, not the stamp."]
+  F --> G
+  G --> H["A child with touches still stamps the parent. withoutTimestamps does not stop that. Use withoutTouching."]

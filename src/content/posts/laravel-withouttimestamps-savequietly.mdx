@@ -1,0 +1,159 @@
+---
+id: 221
+title: "Laravel withoutTimestamps() vs saveQuietly() for Vue"
+excerpt: "Increment view counts on a Vue page without bumping updated_at. saveQuietly() skips events, not timestamps, and $touches ignore withoutTimestamps()."
+date: 2026-12-01T14:08:00Z
+snippet: "Post::withoutTimestamps(fn () => $post->increment('views'))"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+A "Viewed 12,481 times" counter on an Inertia post page is doing its job. It is also rewriting `updated_at` on every hit, so the post jumps to the top of "recently updated" and your `updating` observer queues a search reindex. `saveQuietly()` looks like the fix. It is not.
+
+<TLDR
+  audience="Laravel + Vue developers bumping counters, syncing flags or touching related models from Inertia controllers"
+  learn={['withoutTimestamps() skips created_at and updated_at for one class during a callback', 'saveQuietly() skips events, not timestamps, and mutes the dispatcher for every model', 'Model::withoutTimestamps() silences every Eloquent model, because every model is a subclass of Model', '$touches on a child still stamps the parent: that path ignores withoutTimestamps() and uses withoutTouching() instead']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 (16 tests, 76 assertions)"
+>
+
+- `Post::withoutTimestamps(fn () => $post->increment('views'))` is the [documented](https://laravel.com/docs/13.x/eloquent#timestamps) way to bump a counter without touching `updated_at`. It arrived in Laravel 9.31.0. Events still fire.
+- `saveQuietly()`, `updateQuietly()`, `incrementQuietly()` and `touchQuietly()` only wrap `withoutEvents()`. In the lab they still bumped `updated_at`. They also replace the shared model dispatcher, so no model fires events for the duration of the call.
+- Need both a still stamp and a quiet observer? Wrap `saveQuietly()` (or `incrementQuietly()`) inside `withoutTimestamps()`.
+- `Model::withoutTimestamps()` disables timestamps on **every** Eloquent model, because `isIgnoringTimestamps()` treats subclasses as ignored too. Prefer `Post::withoutTimestamps()` or `withoutTimestampsOn([...])`.
+- A comment with `$touches = ['post']` still updates the post through a raw query. `withoutTimestamps()` does not stop that. `withoutTouching()` does. The parent never sees `updating` / `updated`; it may see a bare `saved`.
+
+</TLDR>
+
+## Two switches, not one
+
+`withoutTimestamps()` landed in Laravel 9.31.0 on 20 September 2022 ([PR #44138](https://github.com/laravel/framework/pull/44138), Tim MacDonald). A follow-up in 9.35.0 made it return the callback's value, like `withoutEvents()`. `saveQuietly()` has been on the model since Laravel 8.0.0 in September 2020. They look related. They are not.
+
+```php title="app/Http/Controllers/PostViewController.php"
+public function store(Post $post)
+{
+    Post::withoutTimestamps(fn () => $post->increment('views'));
+    $post->refresh();
+
+    return Inertia::render('Posts/Show', [
+        'post' => [
+            'id' => $post->id,
+            'title' => $post->title,
+            'views' => $post->views,
+            'updated_at' => $post->updated_at,
+        ],
+    ]);
+}
+```
+
+In the lab, a post with 3 views and `updated_at` at 10:00 came back on the Inertia page with 4 views and the same 10:00 stamp. A plain `$post->increment('views')` would have moved `updated_at` to 12:00.
+
+| Call | `updated_at` | Model events |
+|---|---|---|
+| `increment()` / `save()` / `update()` / `touch()` | Bumps | Fire |
+| `saveQuietly()` / `updateQuietly()` / `incrementQuietly()` / `touchQuietly()` | Bumps | Muted |
+| `Post::withoutTimestamps(fn () => $post->increment('views'))` | Stays | Fire |
+| `Post::withoutTimestamps(fn () => $post->saveQuietly())` | Stays | Muted |
+| `touch()` inside `withoutTimestamps()` | Stays (`false`) | None |
+
+`withoutTimestamps()` is a static, per-class list (`$ignoreTimestampsOn`). It does not flip `$post->timestamps` to `false`. `usesTimestamps()` checks the list. An exception in the callback still restores it, because the method uses `try` / `finally`.
+
+<Callout type="gotcha" title="saveQuietly() is the wrong tool for view counts">
+
+`saveQuietly()` is `withoutEvents(fn () => $this->save())`. Observers stay quiet. `updated_at` still moves. `updateQuietly()`, `incrementQuietly()` and `touchQuietly()` do the same thing. If a Vue "recently updated" list or a search indexer keys off the stamp, you have not fixed the bug, you have only hidden the observer.
+
+</Callout>
+
+## Model::withoutTimestamps() is broader than it looks
+
+The official snippet is `Model::withoutTimestamps(fn () => $post->increment('reads'))`. That works, and it does more than most people think.
+
+`isIgnoringTimestamps()` returns true when the class is on the list **or is a subclass of a class on the list**. Every Eloquent model extends `Model`. So `Model::withoutTimestamps()` disables stamps on posts, users, comments, everything, for the duration of the callback.
+
+`Post::withoutTimestamps()` only adds `Post` (and its subclasses). In the lab an `Author` saved inside that callback still got a fresh `updated_at`. To silence a known set of classes, use `Model::withoutTimestampsOn([Post::class, Author::class], $callback)`.
+
+Nested calls used to be unsafe: the original implementation removed every matching class from the list when the inner callback finished, so the outer one started stamping again. That was fixed in Laravel 11.23.5 on 13 September 2024 ([PR #52768](https://github.com/laravel/framework/pull/52768)). In 13.44 a nested `Post::withoutTimestamps()` still kept the stamp still after the inner call returned. An exception still clears the flag.
+
+For a model that should never stamp, Laravel 13 also has `#[WithoutTimestamps]` ([PR #59284](https://github.com/laravel/framework/pull/59284), 20 March 2026) and `#[Table(timestamps: false)]`. In the lab a view-log model with the attribute stored `created_at` and `updated_at` as `null` on create and on a later save.
+
+## $touches ignores withoutTimestamps()
+
+A comment with `protected $touches = ['post']` still updates the post when the comment is saved. That path is not `Post::touch()`. It is a raw query on the relation:
+
+```php
+$this->post()->touch(); // raw UPDATE of posts.updated_at
+```
+
+`Relation::touch()` checks `isIgnoringTouch()`, not `isIgnoringTimestamps()`. Those are two different lists. In the lab:
+
+- `Comment::withoutTimestamps()` kept the comment's stamp still, and still bumped the post.
+- `Post::withoutTimestamps()` also left the post stamp moving, because `$touches` never asked `usesTimestamps()`.
+- `Post::withoutTouching(fn () => $comment->save())` was the call that kept the post still.
+
+The parent update is raw, so it does not fire `updating` or `updated`. After the query, `touchOwners()` loads the relation and may fire a lone `saved` on the parent. Search-index observers hooked to `updated` will miss it; `saved` observers will not.
+
+`saveQuietly()` on the child still touches the parent. It also installs a `NullDispatcher` on the shared Eloquent dispatcher, so even that parent `saved` is muted, along with every other model event, until the quietly call returns. Pass `'touch' => false` into `saveQuietly()` if you want to skip the parent stamp on that one save.
+
+`touchQuietly()` arrived in Laravel 9.38.0 on 1 November 2022 ([PR #44722](https://github.com/laravel/framework/pull/44722)). It updates `updated_at` without events, which is the opposite of `withoutTimestamps()`. Inside `withoutTimestamps()`, a plain `touch()` returns `false` and writes nothing.
+
+<Diagram
+  name="laravel-withouttimestamps-savequietly"
+  alt="A decision flow for updating a model that feeds a Vue page. If updated at should move, use save or update. If it should stay still, wrap increment or save in withoutTimestamps; events will still fire. If observers should also stay quiet, wrap saveQuietly inside withoutTimestamps. saveQuietly alone is the wrong tool because it skips events, not the stamp. A child with touches still stamps the parent; withoutTimestamps does not stop that, withoutTouching does."
+  caption="withoutTimestamps() stills the stamp. saveQuietly() stills events. $touches needs withoutTouching()."
+/>
+
+## Try it yourself
+
+<TryIt title="Prove saveQuietly() still bumps updated_at">
+
+```php
+use Illuminate\Support\Carbon;
+use App\Models\Post;
+
+Carbon::setTestNow('2026-11-01 10:00:00');
+$post = Post::factory()->create(['views' => 10]);
+
+Carbon::setTestNow('2026-11-01 12:00:00');
+$post->saveQuietly(); // updated_at is 12:00
+
+Post::withoutTimestamps(fn () => $post->increment('views'));
+$post->refresh();
+// views is 11, updated_at is still 12:00
+```
+
+</TryIt>
+
+## Recap
+
+- Use `Post::withoutTimestamps()` to bump a Vue view counter or sync a flag without rewriting `updated_at`.
+- `saveQuietly()` and friends only mute events, and they mute them for every model, not just the one you saved.
+- Prefer `Post::withoutTimestamps()` over `Model::withoutTimestamps()`, unless you really want every model silenced.
+- `$touches` is a raw parent update. It ignores `withoutTimestamps()`. Use `withoutTouching()`.
+- Nesting is safe since Laravel 11.23.5. An exception still restores the flag.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Why did saveQuietly() still move my post up the recently-updated list?', a: 'saveQuietly() wraps withoutEvents(), not withoutTimestamps(). Observers stay quiet; updated_at still changes. Wrap the quietly call in Post::withoutTimestamps(), or increment the counter inside withoutTimestamps().' },
+  { q: 'Does increment() bump updated_at?', a: 'Yes. The Eloquent builder adds the updated_at column unless usesTimestamps() is false. That is why the docs show Model::withoutTimestamps(fn () => $post->increment(\'reads\')).' },
+  { q: 'Why did Model::withoutTimestamps() freeze stamps on every model?', a: 'The ignore list treats subclasses as ignored. Every Eloquent model extends Model, so Model::withoutTimestamps() is a process-wide mute for the callback. Call it on the specific class, or pass an array to withoutTimestampsOn().' },
+  { q: 'My comment still bumped the post updated_at inside withoutTimestamps(). Why?', a: 'protected $touches uses Relation::touch(), a raw UPDATE that checks isIgnoringTouch(), not isIgnoringTimestamps(). Wrap the save in Post::withoutTouching(), or pass touch => false on the save.' },
+  { q: 'Can I turn timestamps off for a model forever?', a: 'Yes. Use the WithoutTimestamps attribute, or Table(timestamps: false), or set public $timestamps = false. Those also make isIgnoringTouch() return true, so $touches will not stamp that model.' },
+]} />
+
+## Next steps
+
+- [Model::shouldBeStrict()](/laravel-model-should-be-strict), when a silent Eloquent miss should be an error instead
+- [chaperone()](/laravel-eloquent-chaperone), to stop child models re-querying their parent after you touch relations
+- [Soft deletes, a trash screen and restore](/laravel-soft-deletes-index-vue), including `restoreQuietly()` and `deleteQuietly()`
+- [Laravel 13 docs: timestamps](https://laravel.com/docs/13.x/eloquent#timestamps)
+
+## Sources
+
+- [Laravel 13 docs: timestamps](https://laravel.com/docs/13.x/eloquent#timestamps)
+- [Laravel 13 docs: muting events](https://laravel.com/docs/13.x/eloquent#muting-events)
+- [PR #44138: Model::withoutTimestamps() (Laravel 9.31.0, 20 September 2022)](https://github.com/laravel/framework/pull/44138)
+- [PR #44457: return the callback value (Laravel 9.35.0)](https://github.com/laravel/framework/pull/44457)
+- [PR #44722: touchQuietly() (Laravel 9.38.0, 1 November 2022)](https://github.com/laravel/framework/pull/44722)
+- [PR #52768: recursive withoutTimestamps() (Laravel 11.23.5, 13 September 2024)](https://github.com/laravel/framework/pull/52768)
+- [PR #59284: WithoutTimestamps attribute (20 March 2026)](https://github.com/laravel/framework/pull/59284)
+- [laravel/framework v8.0.0: saveQuietly()](https://github.com/laravel/framework/blob/v8.0.0/src/Illuminate/Database/Eloquent/Model.php)
+- [Source: HasTimestamps](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Eloquent/Concerns/HasTimestamps.php)
