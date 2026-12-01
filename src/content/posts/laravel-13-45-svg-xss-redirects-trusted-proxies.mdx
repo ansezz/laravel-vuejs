@@ -1,0 +1,282 @@
+---
+id: 224
+title: "Laravel 13.45: SVG upload XSS, backslash redirects and spoofed IPs fixed"
+seoTitle: "Laravel 13.45: SVG XSS, redirect and proxy IP fixes"
+excerpt: "Laravel 13.45 closes an SVG upload XSS, a backslash open redirect and a TrustProxies IP spoof, and adds job memory and migration timings."
+date: 2026-12-01T20:30:00Z
+snippet: "'avatar' => 'image:allow_svg|dimensions:max_width=1000'"
+categories: [laravel]
+tags: [laravel, release, upgrade, testing]
+---
+Your Vue settings page lets people upload an avatar, and the rule says `dimensions:max_width=1000`. Your login redirects to `?redirect=` after sign-in. Your rate limiter keys on `$request->ip()`. On Laravel 13.44, each of those could be fooled. Laravel **13.45** fixes all three, and adds two numbers you'll want on a dashboard: how long each migration took and how much memory each job used.
+
+<TLDR
+  audience="Laravel 13 developers who accept file uploads, redirect to user-supplied URLs, or run behind a proxy or load balancer (Laravel Cloud, Forge, Vapor), plus anyone on Laravel 12"
+  learn={['Why `dimensions` alone let any SVG through, and the rule to use now', 'How `https://evil.com\\@app.test` fooled `enforceSameOrigin()`', 'Which apps were open to client IP spoofing through `trustProxies(at: \'*\')`', '`MigrationEnded::$duration`, `JobAttempted::$memoryUsage`, batched database cache writes and the other changes']}
+  tested="Laravel 13.45.0 · PHP 8.4 · Pest 4 · SQLite (15 tests / 23 assertions: SVG with dimensions, image and image:allow_svg; Uri backslash host; enforceSameOrigin fallback; wildcard TrustProxies with a forged X-Forwarded-For; trustHosts(subdomains: false); prerender prefetch; isJson casing; doesnt_contain with JSON ints; MigrationEnded duration; JobAttempted memory from a real queue:work and from the sync queue; database cache putMany/deleteMultiple query counts; distinct on 16,000 items). 12 of the 15 fail on 13.44.1."
+>
+
+- **Update today.** Laravel **13.45.0** was released on **December 1, 2026** (17:12 UTC), with **12.75.0** for Laravel 12 a minute later. Both carry security fixes, but no GitHub advisories had been published when we wrote this.
+- **SVG uploads:** `dimensions` used to wave every SVG through, scripts included. Now an SVG only passes when the field explicitly allows it with `image:allow_svg`, `mimes:svg` or `mimetypes:image/svg+xml`.
+- **Redirects and IPs:** a backslash in a URL no longer tricks `enforceSameOrigin()` into sending users to another host, and `trustProxies(at: '*')` stops trusting every address in `X-Forwarded-For`, which let clients pick their own IP on 13.20 to 13.44.
+- **Also new:** `MigrationEnded::$duration`, `JobAttempted::$memoryUsage`, chunked database cache writes, `trustHosts(subdomains: false)` that works, prerender-aware `Request::prefetch()`, and test assertions that finally fail when they should.
+
+</TLDR>
+
+## What's new at a glance
+
+| Change | PR | Who should care |
+|---|---|---|
+| SVG must be explicitly allowed for `dimensions` | [#62716](https://github.com/laravel/framework/pull/62716) (12.x [#62715](https://github.com/laravel/framework/pull/62715)) | Anyone with avatar, logo or image uploads |
+| Backslashes in the URI authority parsed like browsers | [#62718](https://github.com/laravel/framework/pull/62718) (12.x [#62717](https://github.com/laravel/framework/pull/62717)) | Apps that redirect to `?redirect=` or `?return=` URLs |
+| Wildcard `TrustProxies` trusts only the calling proxy again | [#62702](https://github.com/laravel/framework/pull/62702) | 13.20 to 13.44 behind a proxy, incl. Cloud, Forge and Vapor defaults |
+| `trustHosts(subdomains: false)` without hosts | [#62677](https://github.com/laravel/framework/pull/62677) | Apps that don't want `*.example.com` trusted |
+| `MigrationEnded::$duration` | [#62605](https://github.com/laravel/framework/pull/62605) | Deploys with a time limit |
+| `JobAttempted::$memoryUsage` | [#62678](https://github.com/laravel/framework/pull/62678) | Workers that creep towards `--memory` |
+| Batched database cache writes and deletes | [#62626](https://github.com/laravel/framework/pull/62626) | `CACHE_STORE=database` |
+| `Request::prefetch()` knows Chrome prerenders | [#62665](https://github.com/laravel/framework/pull/62665) | Pages using the Speculation Rules API |
+| `PendingCommand` without Mockery | [#62669](https://github.com/laravel/framework/pull/62669) | Test suites that use `$this->artisan()` |
+
+## SVG uploads: dimensions no longer means "any SVG"
+
+An SVG is an XML document, and it can carry a `<script>`. If you store it on the `public` disk and serve it from your own domain, opening the file runs that script with your cookies in reach. That's stored XSS.
+
+The `dimensions` rule returned `true` for any SVG before checking anything (an SVG has no pixel size to check). The docs show `dimensions` used on its own, so a rule like this accepted every SVG, script and all:
+
+<CodeCompare before="Accepted any SVG on 13.44" after="Laravel 13.45">
+
+```php title="app/Http/Requests/UpdateAvatarRequest.php"
+public function rules(): array
+{
+    return [
+        'avatar' => ['required', 'file', 'dimensions:max_width=1000,max_height=1000'],
+    ];
+}
+```
+
+```php title="app/Http/Requests/UpdateAvatarRequest.php"
+public function rules(): array
+{
+    return [
+        // Raster images only: an SVG now fails this rule.
+        'avatar' => ['required', 'image', 'dimensions:max_width=1000,max_height=1000'],
+    ];
+}
+```
+
+</CodeCompare>
+
+We uploaded a 10x10 SVG with a `<script>` tag in the lab. With `dimensions:max_width=1000` alone it **passed on 13.44.1** and **fails on 13.45.0**.
+
+If you really want SVG logos, say so on the same field. Any one of these opts in, and `dimensions` then skips the size check for the SVG as before:
+
+```php title="app/Http/Requests/UpdateLogoRequest.php"
+use Illuminate\Validation\Rules\File;
+
+'logo' => ['required', 'image:allow_svg', 'dimensions:max_width=1000'],
+// or: File::image(allowSvg: true)
+// or: 'mimes:png,jpg,svg'
+// or: 'mimetypes:image/png,image/svg+xml'
+```
+
+<Callout type="gotcha" title="allowing SVG doesn't make it safe">
+
+The new rule only makes accepting SVGs a conscious choice. An allowed SVG can still contain a script. Sanitize it before you store it, serve uploads from a separate domain or with `Content-Disposition: attachment`, or keep SVG off the field entirely. In a Vue form, `accept="image/png,image/jpeg"` on the `<input type="file">` helps users pick the right file, but it's a hint, not validation.
+
+</Callout>
+
+## Backslash redirects: evil.com\@app.test
+
+Browsers parse `http` and `https` URLs with the WHATWG URL Standard, which reads a backslash like a forward slash. Laravel's `Uri` follows RFC 3986, which doesn't. So the two disagreed about the host:
+
+| URL | `Uri::of()->host()` on 13.44 | Browser goes to | 13.45 |
+|---|---|---|---|
+| `https://evil.com\@app.test` | `app.test` | `evil.com` | `evil.com` |
+| `https:\\evil.com` | throws | `evil.com` | `evil.com` |
+
+`RedirectResponse::enforceSameOrigin()` checks that host. That's the method you reach for when a login page sends people back to `?redirect=...`. On 13.44 it compared `app.test` with `app.test`, said "same origin" and sent the browser to `evil.com`. We ran exactly that:
+
+```php title="routes/web.php"
+Route::post('/login', function (LoginRequest $request) {
+    $request->authenticate();
+
+    return redirect($request->query('redirect', '/dashboard'))
+        ->enforceSameOrigin(route('dashboard'));
+});
+```
+
+With `?redirect=https://evil.com\@app.test/dashboard`, 13.44.1 kept the target as is. 13.45.0 now sends any target that contains a backslash, a control character or whitespace to the fallback, and a target `Uri` can't parse goes to the fallback too instead of throwing.
+
+<Callout type="tip" title="the boring fix is still the best one">
+
+If the place to go back to is always a page of your own app, don't redirect to a full URL at all. Store a route name or a path, or use `redirect()->intended()`, which reads the URL Laravel saved in the session.
+
+</Callout>
+
+## TrustProxies: the wildcard trusted everyone
+
+In 13.20 (July 2026), a fix for apps behind several proxies made `trustProxies(at: '*')` trust `0.0.0.0/0` and `::/0` ([#60726](https://github.com/laravel/framework/pull/60726)). That means every address in `X-Forwarded-For` counted as a proxy, so the left-most entry became the client IP. The left-most entry is the one the client writes itself.
+
+`'*'` is what the Laravel Cloud, Forge and Vapor setups use. So on 13.20 to 13.44, anyone could pick their own `$request->ip()` with one header:
+
+```php title="tests/Feature/Laravel1345Test.php"
+TrustProxies::at('*');
+
+$request = Request::create('/', 'GET', server: [
+    'REMOTE_ADDR' => '10.0.0.1',                        // your load balancer
+    'HTTP_X_FORWARDED_FOR' => '6.6.6.6, 203.0.113.9',   // "6.6.6.6" came from the client
+]);
+
+// 13.44.1: '6.6.6.6'    13.45.0: '203.0.113.9'
+```
+
+Think about what keys on the IP: `RateLimiter::for('login', fn ($r) => Limit::perMinute(5)->by($r->ip()))`, IP allow lists, audit logs, fraud checks. A spoofed IP means a fresh rate limit on every request.
+
+13.45 reverts the change. The wildcard trusts only the calling proxy (`REMOTE_ADDR`) again, the way it did up to 13.19. If you run behind a chain of proxies, list their ranges in `at:` instead of relying on `'*'`. Laravel 12 never had the bug.
+
+### trustHosts(subdomains: false) now does what it says
+
+A smaller one in the same area ([#62677](https://github.com/laravel/framework/pull/62677)): calling `trustHosts()` without `at` ignored `subdomains`, so this still trusted every subdomain of `APP_URL`:
+
+```php title="bootstrap/app.php"
+->withMiddleware(function (Middleware $middleware): void {
+    $middleware->trustHosts(subdomains: false); // 13.45: only ^app\.test$
+})
+```
+
+With `APP_URL=https://app.test`, `hosts()` returned `^(.+\.)?app\.test$` on 13.44.1 and returns `^app\.test$` on 13.45.0. We checked both.
+
+## MigrationEnded::$duration: watch your deploy window
+
+Each `MigrationEnded` event now carries how long that migration took, in milliseconds ([#62605](https://github.com/laravel/framework/pull/62605)). The PR author's use case is a 15-minute deploy window:
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Database\Events\MigrationEnded;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Log;
+
+public function boot(): void
+{
+    Event::listen(function (MigrationEnded $event) {
+        if ($event->duration > 60_000) {
+            Log::warning('Slow migration', [
+                'migration' => $event->name,
+                'ms' => $event->duration,
+            ]);
+        }
+    });
+}
+```
+
+It's a float rounded to two decimals (`0.23` for our tiny `create_table` on SQLite). It's `null` only if you build the event yourself.
+
+## JobAttempted::$memoryUsage: which job ate the RAM?
+
+Your worker restarts at `--memory=128`, and the graph says "a job spiked". `JobAttempted` already had `$duration`; now it has `$memoryUsage` too, in MB, for successful and failed attempts ([#62678](https://github.com/laravel/framework/pull/62678)):
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Queue\Events\JobAttempted;
+
+Event::listen(function (JobAttempted $event) {
+    Log::info('Job attempted', [
+        'job' => $event->job->resolveName(),
+        'ms' => $event->duration,
+        'mb' => $event->memoryUsage,
+    ]);
+});
+```
+
+<Callout type="heads-up" title="two things we saw in the lab">
+
+It's the **process peak** (`memory_get_peak_usage(true)`), not the job's own allocation. The worker resets the peak before each job, but the framework's baseline is included: a job that allocated 40 MB reported **88.5 MB** in our run. And it's only set by a real worker (`queue:work`, `queue:listen`). On the `sync` queue, which most test suites use, `$memoryUsage` is `null`.
+
+</Callout>
+
+## Database cache: 600 keys, 3 queries
+
+With `CACHE_STORE=database`, `Cache::putMany()` without a TTL and `Cache::deleteMultiple()` ran one query per key. They now run one query per 250 keys, which also keeps SQL Server under its 2,100 bound parameters per query ([#62626](https://github.com/laravel/framework/pull/62626)). In the lab, 600 keys took **600 write queries on 13.44.1** and **3 on 13.45.0**, and 3 for the delete. `putMany()` with a TTL was already a single upsert.
+
+## Request::prefetch() knows about prerendering
+
+Chrome sends `Sec-Purpose: prefetch;prerender` for pages prerendered with the Speculation Rules API, and Chrome 141 stopped sending the old `Purpose: prefetch` header with it. Laravel only matched the exact value `prefetch`, so a prerendered page counted as a real visit. `StartSession` then saved it as the previous URL, and `back()` could send users to a page they never opened ([#62665](https://github.com/laravel/framework/pull/62665)). 13.45 reads the first token before the `;`.
+
+Inertia's own `<Link prefetch>` fetches page data with XHR, not with these headers, so this matters for the server-rendered pages around your SPA (marketing pages, docs) that use speculation rules.
+
+## Tests that finally fail
+
+`$this->artisan()` used Mockery partial mocks for console output. Inside an app's `TestCase`, `doesntExpectOutput()` and `expectsOutput()` with no argument **never failed**, because teardown swallowed the Mockery errors. 13.45 replaces the mocks with two small recording classes ([#62669](https://github.com/laravel/framework/pull/62669)). The API and messages stay the same, but a suite that passed by accident may go red after the update. That's the test doing its job.
+
+## Also in this release
+
+- **`Request::isJson()` is case-insensitive** (RFC 9110), so `Content-Type: Application/JSON` bodies show up in `$request->input()` again ([#62701](https://github.com/laravel/framework/pull/62701)).
+- **`doesnt_contain` catches typed JSON values.** On 13.x, `array|doesnt_contain:1` let `[1]`, `[1.0]` and `[true]` from a JSON body through; it now casts each element to a string first ([#62704](https://github.com/laravel/framework/pull/62704)). Laravel 12 compared loosely and wasn't affected. On 12.x, `not_in` stops accepting numerically equal values and arrays ([#62703](https://github.com/laravel/framework/pull/62703)).
+- **Strict scalar comparison in JSON Schema `MatchesEnum`** ([#62656](https://github.com/laravel/framework/pull/62656)).
+- **`FormRequest::models()` ignores nested arrays** like `label_ids[0][]=1` instead of flattening them or throwing ([#62631](https://github.com/laravel/framework/pull/62631)). This is the 13.44 helper from [our last release post](/laravel-13-44-form-request-model-no-key-lock).
+- **`distinct`** now compares every item a wildcard rule validates, grouping values by how PHP compares them ([#62666](https://github.com/laravel/framework/pull/62666)). Our 16,000-item check ran in about 0.2 s on both 13.44.1 and 13.45.0, so the 13.44 speedup holds.
+- **`DatabaseTruncation`** checks up to 100 tables per query; the PR author's suite (150 tables, 1,600 tests) went from 230 s to 170 s ([#62647](https://github.com/laravel/framework/pull/62647)).
+- **Laravel Cloud:** scheduled task output and build/deploy logs show up properly ([#62612](https://github.com/laravel/framework/pull/62612), [#62673](https://github.com/laravel/framework/pull/62673)).
+- **Fixes:** Symfony 8.2 response compatibility ([#62654](https://github.com/laravel/framework/pull/62654)), console/schedule callbacks in `bootstrap/app.php` no longer capture the base application under Octane ([#62684](https://github.com/laravel/framework/pull/62684)), correct read replica details in query exceptions ([#62710](https://github.com/laravel/framework/pull/62710)), `route:list` alignment with full-width characters ([#62709](https://github.com/laravel/framework/pull/62709)), string `via()` channels in notification tests ([#62646](https://github.com/laravel/framework/pull/62646)), the process concurrency driver outside a booted app ([#62645](https://github.com/laravel/framework/pull/62645)), and more.
+
+## Upgrade notes
+
+- Run `composer update laravel/framework`. Do it this week: three of the changes above are security fixes.
+- **SVG uploads now fail `dimensions`** unless the field allows SVG with `image:allow_svg`, `File::image(allowSvg: true)`, `mimes:...,svg` or `mimetypes:image/svg+xml`. If your users upload SVG logos, add one of them, and sanitize the file.
+- **Wildcard proxies:** after the update, `$request->ip()` behind a chain of proxies may return a proxy's address instead of the client's. That's the safe behaviour. List the proxy ranges in `trustProxies(at: [...])` to get the real client IP back.
+- **`trustHosts()` with no arguments** now resets `TrustHosts::$alwaysTrust` to `null`. This only matters if you also call `TrustHosts::at()` yourself.
+- **`Uri` and invalid URLs:** `Uri::of('https://evil.com\@app.test')->value()` is now `https://evil.com/@app.test`, and a backslash in the user info of an `https` URL throws, like in browsers.
+- **Console tests** may start failing where `doesntExpectOutput()` or `expectsOutput()` were silently passing.
+- `getDistinctValuesToCompare()` and `getDistinctValueGroup()` on the validator are deprecated.
+- **Laravel 12:** **12.75.0** brings the SVG and backslash fixes, the `distinct` and wildcard lookup speedups, `not_in` and date-rule `TypeError` fixes, and MAC validation across all keys when you rotate `APP_PREVIOUS_KEYS`, so decryption takes the same work whichever key matches ([#62628](https://github.com/laravel/framework/pull/62628)). The new events and cache batching are 13.x only.
+
+<TryIt title="Check your upload rules in 2 minutes">
+
+```php title="tests/Feature/SvgUploadTest.php"
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Validator;
+
+it('rejects an SVG with a script unless SVG is allowed', function () {
+    $svg = UploadedFile::fake()->createWithContent('avatar.svg',
+        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><script>alert(1)</script></svg>');
+
+    expect(Validator::make(['avatar' => $svg], ['avatar' => 'dimensions:max_width=1000'])->fails())->toBeTrue()
+        ->and(Validator::make(['avatar' => $svg], ['avatar' => 'image:allow_svg|dimensions:max_width=1000'])->passes())->toBeTrue();
+});
+```
+
+Run `php artisan test --filter=SvgUploadTest`. It passes on 13.45.0. On 13.44.1 the first expectation fails, because the SVG got through. Then search your form requests for `dimensions` and check each one.
+
+</TryIt>
+
+## Recap
+
+- Update to **13.45.0** (or **12.75.0** on Laravel 12) this week.
+- `dimensions` no longer accepts SVGs unless the field allows them, and an allowed SVG still needs sanitizing.
+- `enforceSameOrigin()` can't be fooled by `evil.com\@app.test` anymore.
+- `trustProxies(at: '*')` trusts only the calling proxy again, so clients can't pick their IP.
+- New numbers for your logs: `MigrationEnded::$duration` and `JobAttempted::$memoryUsage`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Was my app affected by the TrustProxies IP spoofing?', a: 'Only on Laravel 13.20 to 13.44 with `trustProxies(at: \'*\')` or `\'**\'`, which includes the Laravel Cloud, Forge and Vapor defaults. Laravel 12 was not affected. Anything keyed on `$request->ip()`, like rate limits, could be bypassed with an `X-Forwarded-For` header.' },
+  { q: 'Do I need image:allow_svg if I never accept SVGs?', a: 'No. Use `image` (or `mimes:png,jpg,webp`) with `dimensions` and SVGs are rejected. You only need `allow_svg` if you want SVGs, and then you should sanitize them.' },
+  { q: 'Is there a CVE or GitHub advisory for these fixes?', a: 'Not when we wrote this. The fixes are in the 13.45.0 and 12.75.0 release notes and their pull requests. Check the laravel/framework security advisories page for updates.' },
+  { q: 'Why is JobAttempted memoryUsage null in my tests?', a: 'It is only set by a real worker (`queue:work` or `queue:listen`). The `sync` queue fires `JobAttempted` without it.' },
+  { q: 'Does this change Inertia prefetching?', a: 'No. `<Link prefetch>` in Inertia uses its own XHR requests. The `Request::prefetch()` fix is for browser prefetches and prerenders through the Speculation Rules API.' },
+]} />
+
+## Next steps
+
+- [Upload files from Vue to Laravel with Inertia](/laravel-vue-file-upload)
+- [Laravel 13.44: FormRequest model(), lockForNoKeyUpdate() and slow transaction alerts](/laravel-13-44-form-request-model-no-key-lock)
+- [Laravel 13.43: security fixes, JsonSchema::rules() and Reverb 1.14](/laravel-13-43-security-fixes-jsonschema-rules)
+- [Deploy a Laravel + Vue app](/deploy-laravel-vue)
+
+## Sources
+
+- [laravel/framework v13.45.0 release](https://github.com/laravel/framework/releases/tag/v13.45.0), [v13.44.1...v13.45.0 compare](https://github.com/laravel/framework/compare/v13.44.1...v13.45.0) and [v12.75.0 release](https://github.com/laravel/framework/releases/tag/v12.75.0)
+- Security PRs: [#62716](https://github.com/laravel/framework/pull/62716), [#62715](https://github.com/laravel/framework/pull/62715), [#62718](https://github.com/laravel/framework/pull/62718), [#62717](https://github.com/laravel/framework/pull/62717), [#62702](https://github.com/laravel/framework/pull/62702) (reverting [#60726](https://github.com/laravel/framework/pull/60726)), [#62628](https://github.com/laravel/framework/pull/62628)
+- Feature PRs: [#62605](https://github.com/laravel/framework/pull/62605), [#62678](https://github.com/laravel/framework/pull/62678), [#62626](https://github.com/laravel/framework/pull/62626), [#62677](https://github.com/laravel/framework/pull/62677), [#62665](https://github.com/laravel/framework/pull/62665), [#62669](https://github.com/laravel/framework/pull/62669), [#62647](https://github.com/laravel/framework/pull/62647)
+- Fix PRs: [#62701](https://github.com/laravel/framework/pull/62701), [#62704](https://github.com/laravel/framework/pull/62704), [#62703](https://github.com/laravel/framework/pull/62703), [#62656](https://github.com/laravel/framework/pull/62656), [#62631](https://github.com/laravel/framework/pull/62631), [#62666](https://github.com/laravel/framework/pull/62666), [#62612](https://github.com/laravel/framework/pull/62612), [#62673](https://github.com/laravel/framework/pull/62673), [#62654](https://github.com/laravel/framework/pull/62654), [#62684](https://github.com/laravel/framework/pull/62684), [#62710](https://github.com/laravel/framework/pull/62710), [#62709](https://github.com/laravel/framework/pull/62709), [#62646](https://github.com/laravel/framework/pull/62646), [#62645](https://github.com/laravel/framework/pull/62645)
+- Docs: [Configuring trusted hosts](https://laravel.com/framework/docs/13.x/requests#configuring-trusted-hosts), [Configuring trusted proxies](https://laravel.com/framework/docs/13.x/requests#configuring-trusted-proxies), [File validation](https://laravel.com/framework/docs/13.x/validation#validating-files)
+- [WHATWG URL Standard](https://url.spec.whatwg.org/) and [Chrome: Prerender pages](https://developer.chrome.com/docs/web-platform/prerender-pages)
