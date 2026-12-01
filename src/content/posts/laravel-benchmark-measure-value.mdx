@@ -1,0 +1,220 @@
+---
+id: 217
+title: "Laravel Benchmark::measure() and value() for Vue queries"
+excerpt: "Time an Inertia query with Benchmark::measure(), or keep the result with value(). Watch iterations: 0, callable arrays, and discarded returns. 9 tests."
+date: 2026-12-01T09:40:00Z
+snippet: "[$count, $ms] = Benchmark::value(fn () => User::count());"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+You change an Eloquent query that feeds an Inertia dashboard and you want to know, in milliseconds, whether the new version is actually faster. You reach for `microtime(true)`, lose the return value, and forget to divide by 1,000. Laravel already has `Benchmark` for this.
+
+<TLDR
+  audience="Laravel + Vue developers timing Inertia queries, API calls and prop builders"
+  learn={['Benchmark::measure() returns average milliseconds and discards the callback result', 'Benchmark::value() returns a tuple of the result and the duration, for logs and Server-Timing', 'Named scenarios, iteration counts, and why dd() is only for local debugging', 'Why iterations: 0 runs the callback twice', 'Why a classic callable array is two benchmarkables, not one callable']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 · SQLite (9 tests, 56 assertions)"
+>
+
+- `Benchmark::measure()` times a `Closure`, or an array of named closures, and returns milliseconds (a float, or an array of floats). It **discards** whatever the callback returns. It landed in Laravel 9.32.
+- `Benchmark::value()` arrived in Laravel 10.20. It runs the callback **once** and returns `[$result, $milliseconds]`. That is the one to use when you still need the query result for a Vue prop.
+- Pass `iterations: 10` to `measure()` (or `dd()`) to average several runs. `value()` has no iterations argument; a second parameter is ignored.
+- `iterations: 0` does **not** mean "run zero times". `Collection::range(1, 0)` uses PHP's `range(1, 0)`, which is `[1, 0]`, so the callback runs **twice**. `iterations: -1` runs three times.
+- `measure([$object, 'method'])` is not a classic PHP callable here. It is two benchmarkables: the object, then the string `'method'`.
+
+</TLDR>
+
+## Time it, or time it and keep the result
+
+`Benchmark::measure()` and `Benchmark::dd()` arrived in Laravel 9.32.0, added by Taylor Otwell in [commit b4293d7](https://github.com/laravel/framework/commit/b4293d7c18b08b363ac0af64ec04fb1d559b4698) and shipped on 27 September 2022 ([PR #44297](https://github.com/laravel/framework/pull/44297) formatted the `dd()` output). `Benchmark::value()` was added by Tim MacDonald in [PR #48077](https://github.com/laravel/framework/pull/48077) and shipped in Laravel 10.20.0 on 22 August 2023.
+
+`measure()` is the comparison tool. It returns only time, in milliseconds, using `hrtime(true)`. A single `Closure` gives you a float. An array gives you an array of averages, with your keys kept:
+
+```php title="app/Console/Commands/ComparePostQueries.php"
+use App\Models\Post;
+use Illuminate\Support\Benchmark;
+
+Benchmark::measure(fn () => Post::count()); // 0.42
+
+Benchmark::measure([
+    'count' => fn () => Post::count(),
+    'all then count' => fn () => Post::all()->count(),
+], iterations: 10);
+// ['count' => 0.41, 'all then count' => 18.7]
+```
+
+`dd()` is the same thing, then `dd()` of a string like `0.410ms`. Use it in tinker or a throwaway route. Do not leave it in a controller that serves Vue.
+
+`value()` is the one you keep in the app. It runs the callback once and gives you the result **and** the duration:
+
+```php title="app/Http/Controllers/DashboardController.php"
+[$count, $ms] = Benchmark::value(fn () => Post::query()->count());
+
+if ($ms > 100) {
+    logger()->warning('dashboard posts count was slow', ['ms' => $ms]);
+}
+```
+
+That is the pattern Tim described when the method was added: log a slow external call, or put the milliseconds on a `Server-Timing` header.
+
+<Diagram name="laravel-benchmark-measure-value" alt="You want the time of a Vue-bound query. If you only need to compare two approaches, measure() returns average milliseconds and discards the callback return value. If you also need the query result, value() returns a tuple of the result and the duration, so you can pass the rows to Vue and put the milliseconds on a Server-Timing header or a log. Do not assign the result of measure() to an Inertia prop." caption="measure() is for comparing. value() is for timing work you still need." />
+
+## Do not assign measure() to your Vue prop
+
+This is the first trap, and it is sitting in the method name. `measure()` sounds like it might wrap the work. It does not. The callback runs, its return value is thrown away, and you get a float:
+
+```php
+$posts = Benchmark::measure(fn () => Post::query()->latest()->limit(20)->get());
+// $posts is 12.4, not a Collection
+```
+
+Your Inertia page then tries to iterate a number. Use `value()` when the result has to go to Vue:
+
+<CodeCompare before="measure() keeps only the time" after="value() keeps both">
+
+```php title="app/Http/Controllers/DashboardController.php"
+$posts = Benchmark::measure(fn () => Post::query()->latest()->limit(20)->get());
+
+return Inertia::render('Dashboard/Index', [
+    'posts' => $posts, // a float, not the rows
+]);
+```
+
+```php title="app/Http/Controllers/DashboardController.php"
+[$posts, $ms] = Benchmark::value(fn () => Post::query()->latest()->limit(20)->get());
+
+return Inertia::render('Dashboard/Index', [
+    'posts' => $posts,
+    'queryMs' => $ms,
+])->toResponse(request())->header(
+    'Server-Timing',
+    'db;desc="latest posts";dur='.number_format($ms, 3),
+);
+```
+
+</CodeCompare>
+
+A one-item array is still an array: `Benchmark::measure([fn () => Post::count()])` returns `[0 => 0.42]`, not `0.42`. The float only comes back when you pass a single `Closure`, not an array.
+
+<Callout type="gotcha" title="value() has no iterations">
+
+`measure($callback, iterations: 10)` averages ten runs. `value()` always runs once. A second argument is accepted by PHP and then ignored, so `Benchmark::value(fn () => Post::count(), 10)` still hits the database once. If you need an average, use `measure()`. If you need the rows, use `value()`.
+
+</Callout>
+
+## iterations: 0 runs twice
+
+`measure()` builds its loop with `Collection::range(1, $iterations)`, which is PHP's `range()`. `range(1, 10)` is fine. `range(1, 0)` is `[1, 0]`. `range(1, -1)` is `[1, 0, -1]`.
+
+```php
+$runs = 0;
+Benchmark::measure(function () use (&$runs) {
+    $runs++;
+}, 0);
+
+// $runs is 2, not 0
+```
+
+In our lab, `iterations: 0` ran the callback twice, and `iterations: -1` ran it three times. There is no "skip this" value. If you compute the iteration count from input, clamp it to `max(1, $n)` before you call `measure()`.
+
+Each iteration also starts with `gc_collect_cycles()`. That is useful when you are comparing allocations, and it is why a no-op callback is not a clean `0.000`. For a query that takes tens of milliseconds, the GC pause is in the noise. For a one-liner you are trying to shave microseconds off, it is part of the measurement.
+
+## A callable array is two benchmarks
+
+`measure()` is typed `Closure|array`. The array is "a list of things to time", not "a PHP callable". `value()` is typed `callable`, so the two helpers disagree on what an array means.
+
+```php
+$worker = new ReportBuilder;
+
+Benchmark::value([$worker, 'build']); // works: calls $worker->build()
+
+Benchmark::measure([$worker, 'build']);
+// Tries to invoke $worker, then a function named build().
+// Error: Object of type ReportBuilder is not callable
+// or, if $worker is invokable: Call to undefined function build()
+```
+
+Pass a `Closure`: `fn () => $worker->build()`. An invokable object also fails `measure()` with a `TypeError` (`Closure|array` only) and works with `value()`.
+
+Exceptions are not caught. If the callback throws, you get the exception and no duration. There is no `finally` timing.
+
+`measure()` is also **sequential**. It times one callback after another in the same process. It is not [Concurrency::run()](/laravel-concurrency-run-parallel-dashboard), which boots a child process per closure. We already used `Benchmark::measure()` in that article to show when process startup is slower than doing the work in sequence.
+
+| Goal | Helper |
+| --- | --- |
+| Compare two queries, average of 10 runs | `Benchmark::measure([...], iterations: 10)` |
+| Time a query and keep the rows for Vue | `Benchmark::value(fn () => $query->get())` |
+| Dump a formatted `0.410ms` and stop | `Benchmark::dd(...)` in tinker, never in production |
+| Run two slow tasks at the same time | `Concurrency::run([...])`, then measure if you need to |
+
+## An Inertia dashboard
+
+We rendered a `Dashboard/Index` page from a real `count()` on SQLite. `value()` gave us `3` and a float duration. The HTTP response carried a `Server-Timing` header, so the timing shows up in the browser's network panel next to the Inertia document request:
+
+```php title="app/Http/Controllers/DashboardController.php"
+[$count, $ms] = Benchmark::value(fn () => DB::table('posts')->count());
+
+return Inertia::render('Dashboard/Index', [
+    'count' => $count,
+    'queryMs' => $ms,
+])->toResponse(request())->header(
+    'Server-Timing',
+    'db;desc="posts count";dur='.number_format($ms, 3),
+);
+```
+
+`Inertia\Response` has no `withHeaders()` method. Convert it with `toResponse(request())`, then add the header on the Symfony response. Or set `Server-Timing` in middleware if you measure more than one section.
+
+<TryIt title="Try it yourself">
+
+```php
+use Illuminate\Support\Benchmark;
+
+$runs = 0;
+
+$average = Benchmark::measure(function () use (&$runs) {
+    $runs++;
+    usleep(10_000);
+}, 0);
+
+[$hello, $ms] = Benchmark::value(fn () => 'hello');
+
+dump($runs, $average, $hello, $ms);
+```
+
+`$runs` will be `2`. `$hello` will be `'hello'`. `$average` and `$ms` are floats in milliseconds. Swap `0` for `5` and watch `$runs` become `5`.
+
+</TryIt>
+
+## Recap
+
+- `measure()` returns average milliseconds and discards the callback result. A single `Closure` gives a float; an array of closures gives an array of floats.
+- `value()` returns `[$result, $milliseconds]` from one run. Use it when the result has to become an Inertia prop, a log, or a `Server-Timing` header.
+- `iterations: 0` runs twice, and `iterations: -1` runs three times, because of PHP's `range()`. `value()` has no iterations argument.
+- `measure([$object, 'method'])` is two benchmarkables, not one callable. Wrap it in a `Closure`, or use `value()`.
+- `dd()` is for local debugging. `measure()` is sequential; it does not replace `Concurrency::run()`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Which Laravel version added these helpers?', a: 'Benchmark::measure() and Benchmark::dd() arrived in Laravel 9.32.0 (27 September 2022). Benchmark::value() arrived in Laravel 10.20.0 (22 August 2023, PR #48077). We tested on Laravel 13.44.1.' },
+  { q: 'Why is my Inertia prop a float instead of the query result?', a: 'You assigned Benchmark::measure() to the prop. measure() throws the callback result away and returns milliseconds. Use Benchmark::value() and destructure [$rows, $ms].' },
+  { q: 'Why did iterations: 0 still run the callback?', a: 'measure() uses Collection::range(1, $iterations), which is PHP range(). range(1, 0) is [1, 0], so the callback runs twice. Clamp the count to at least 1.' },
+  { q: 'Can I pass [$this, \'method\'] to measure()?', a: 'Not the way you expect. measure() treats that array as two things to time: the object, then the string method. You will get "not callable" or "Call to undefined function method()". Wrap it in a Closure, or use value(), which does accept a classic callable.' },
+  { q: 'Is Benchmark the same as Concurrency::run()?', a: 'No. measure() times callbacks one after another in the current process. Concurrency::run() starts a child PHP process per closure. Use Benchmark to decide whether the concurrent path is actually faster.' },
+]} />
+
+## Next steps
+
+- [Concurrency::run() for parallel dashboard work](/laravel-concurrency-run-parallel-dashboard), where we used `Benchmark::measure()` to compare sequential and process timings
+- [Http::pool() for concurrent outgoing HTTP](/laravel-http-pool-concurrent-requests), when the slow thing is an API, not a query
+- [Laravel 13 docs: Benchmarking](https://laravel.com/docs/13.x/helpers#benchmarking)
+
+## Sources
+
+- [Laravel 13 docs: Benchmarking](https://laravel.com/docs/13.x/helpers#benchmarking)
+- [laravel/framework v9.32.0](https://github.com/laravel/framework/releases/tag/v9.32.0)
+- [laravel/framework commit b4293d7: add Benchmark](https://github.com/laravel/framework/commit/b4293d7c18b08b363ac0af64ec04fb1d559b4698)
+- [laravel/framework PR #44297: format Benchmark::dd()](https://github.com/laravel/framework/pull/44297)
+- [laravel/framework PR #48077: Benchmark::value() (10.20.0)](https://github.com/laravel/framework/pull/48077)
+- [laravel/framework v10.20.0](https://github.com/laravel/framework/releases/tag/v10.20.0)
+- [Source: Illuminate\Support\Benchmark](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Support/Benchmark.php)
