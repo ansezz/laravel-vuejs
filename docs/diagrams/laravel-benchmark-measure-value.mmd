@@ -1,0 +1,6 @@
+flowchart TD
+  A["You want the time of a Vue-bound query"] --> B{"Need the query result too?"}
+  B -- "No, just compare two approaches" --> C["measure: average milliseconds. The return value is discarded."]
+  B -- "Yes, log it or send Server-Timing" --> D["value: a tuple of the result and the duration"]
+  C --> E["Do not assign the result of measure to your Inertia prop"]
+  D --> F["Pass the rows to Vue. Put the milliseconds on Server-Timing or a log."]
