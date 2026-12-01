@@ -1,0 +1,8 @@
+flowchart TD
+  A["You want a named HTTP client for a Vue API"] --> B{"Do you need to chain, or use a pool or batch?"}
+  B -- "No: just Http::crm then get" --> C["Http::macro is enough. It lives on the factory."]
+  B -- "Yes: timeout then crm, or pool as crm" --> D["PendingRequest::macro. It lives on each pending request."]
+  C --> E["Http::crm works. Http::timeout then crm throws. A pool call throws."]
+  D --> F["Http::crm, Http::timeout then crm, and pool as crm all work."]
+  E --> G["Same macro name on both classes: the factory wins for Http::crm, PendingRequest wins after a chain."]
+  F --> G
