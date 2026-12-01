@@ -1,0 +1,277 @@
+---
+id: 223
+title: "Laravel Rust, Converse and Agent Kit: what launched on 1 December"
+seoTitle: "Laravel Rust, Converse and Agent Kit, launched 1 Dec"
+excerpt: "On 1 December 2026 Laravel shipped Laravel Rust in beta, Converse for Slack, Telegram, GitHub and Vue chat, Agent Kit, and Laravel Cloud for more frameworks."
+date: 2026-12-01T20:45:00Z
+snippet: "composer require laravel/converse && php artisan converse:install"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, release, tooling]
+---
+On 1 December 2026 at 10am PT, Laravel held the event it had billed as a "new era of Laravel". What actually shipped is on the official blog: **Laravel Rust** in beta, **Laravel Converse** and **Agent Kit** for PHP, and **Laravel Cloud** opening to Rails, Django, Go, Rust and a list of other frameworks. Laravel PHP is not going away. This post is a sourced walkthrough of what that means if you already ship Vue and Inertia apps.
+
+<TLDR
+  audience="Laravel + Vue developers who want a straight account of the 1 December 2026 launch, especially the PHP pieces you can install today"
+  learn={['What Laravel Rust is (and is not), and that Laravel PHP stays fully maintained', 'How Converse puts one agent on Slack, Telegram, GitHub and a Vue chat page', 'What Agent Kit is for, and what else Cloud announced', 'The versions we actually installed and ran']}
+  tested="Laravel 13.45.0 · PHP 8.4 · laravel/converse 1.0.2 · laravel/ai 1.4.3 · inertia-laravel 3.8.0 (Vue starter kit, dev-main) · @laravel/converse-vue 1.0.0. We ran converse:install, php artisan migrate, converse:list, converse:chat with Assistant::fake(), five PHPUnit tests (guest redirect, chat Inertia props, 401 on the web endpoint, faked terminal reply twice: Artisan::call and $this->artisan()) and a Vue + TypeScript build of a useChat page (vue-tsc clean). Laravel Rust, Agent Kit and Cloud features were read from the official posts and docs, not run."
+>
+
+- **Laravel PHP stays.** Taylor Otwell's letter is explicit: it is not entering maintenance mode, weekly releases continue, and today's PHP releases are Converse and Agent Kit.
+- **Converse** is the piece most Vue apps will reach for: `composer require laravel/converse`, `php artisan converse:install`, and you get a `/chat` Inertia page plus Slack, Telegram and GitHub when you're ready. It needs PHP 8.4+ and Laravel 13.38+.
+- **Agent Kit** is a slim starter (`composer create-project laravel/agent-kit`) with the AI SDK, Converse, MCP and Boost already wired. It has no web frontend and no auth; for a chat page, start from a Vue starter kit and add Converse.
+- **Laravel Rust** is a new open-source framework in beta (about six to eight weeks of feedback before they call it stable). It is not a port of your PHP app. Official numbers on Laravel Cloud: 1,774 rps vs 97 for the same app in PHP, with a median cold build of about three minutes vs 27 seconds.
+
+</TLDR>
+
+## What shipped, and when
+
+The posts went up on laravel.com/blog between 18:02 and 18:46 UTC on **1 December 2026**, just after the 10am PT event. These are the ones that matter:
+
+| Post | Published (UTC) | What it announces |
+|---|---|---|
+| [Laravel Rust and Laravel Cloud for every framework](https://laravel.com/blog/laravel-rust-and-laravel-cloud-for-every-framework) | 18:46 | The overview: Rust in beta, Cloud for more frameworks, Agent Kit, Converse, Cloud MCP, Issues, domains |
+| [A letter to the Laravel community](https://laravel.com/blog/a-letter-to-the-laravel-community) | 18:35 | Taylor on why Rust, and a clear promise that Laravel PHP is not going away |
+| [Introducing Laravel for Rust](https://laravel.com/blog/introducing-laravel-for-rust) | 18:15 | What's in the Rust beta |
+| [Laravel Rust benchmark](https://laravel.com/blog/laravel-rust-benchmark) | 18:40 | How they measured the 18× figure |
+| [Introducing Laravel Converse and Agent Kit](https://laravel.com/blog/introducing-laravel-converse-and-agent-kit) | 18:07 | The PHP agent tools |
+| [Introducing Laravel Cloud Model Gateway](https://laravel.com/blog/introducing-laravel-cloud-model-gateway) | 18:17 | One key for many models (early access / coming soon, see below) |
+| [Ruby on Rails on Laravel Cloud](https://laravel.com/blog/ruby-on-rails-on-laravel-cloud) / [Wait, Laravel does Rails?](https://laravel.com/blog/wait-laravel-does-rails) | 18:02 | Cloud's Rails support, from the Rails side |
+
+GitHub tags from the same day: [laravel/rust v0.1.2](https://github.com/laravel/rust/releases/tag/v0.1.2) (18:00 UTC), [laravel/converse v1.0.2](https://github.com/laravel/converse/releases/tag/v1.0.2) (15:19 UTC) and [laravel/agent-kit v13.0.0](https://github.com/laravel/agent-kit/releases/tag/v13.0.0) (19:46 UTC).
+
+## Laravel PHP is not going away
+
+Before the new toys, the question every PHP app owner will have. From [Taylor's letter](https://laravel.com/blog/a-letter-to-the-laravel-community):
+
+> Laravel PHP is not going anywhere, and it is not entering maintenance mode. […] Weekly releases will continue, new conveniences and features will keep shipping, and as we break new ground with Laravel Rust, we will keep bringing ambitious new capabilities to Laravel PHP as well. Both frameworks will be developed in parallel.
+
+The "new conveniences" that shipped today are Converse and Agent Kit. The weekly framework release also went out: [Laravel 13.45](/laravel-13-45-svg-xss-redirects-trusted-proxies), with security fixes you should take this week.
+
+## Converse: one bot, Slack, Telegram, GitHub and a Vue page
+
+[Laravel Converse](https://github.com/laravel/converse) is an open-source package. You write the bot once. It handles each platform's webhooks, threads and message formats, and stores every conversation in your database.
+
+It requires **PHP 8.4 or higher** and **Laravel 13.38 or higher** (`illuminate/* ^13.38.0`, `laravel/ai ^1.4.2`). We installed **1.0.2** on a current Vue starter kit running Laravel 13.45.0:
+
+```shell
+composer require laravel/converse
+php artisan converse:install
+```
+
+The installer publishes `config/converse.php`, `routes/bot.php` and the migrations, generates `app/Ai/Agents/Assistant.php` with the AI SDK's `RemembersConversations` trait, and asks whether you want a web chat. Answer yes (or let `--no-interaction` do it) and it registers the `assistant` bot on the `web` connection, publishes a chat page and components, and adds `/chat` and `/chat/new` routes. You can skip the page with `--without-web`.
+
+What landed in our lab:
+
+```php title="routes/bot.php"
+use App\Ai\Agents\Assistant;
+use Laravel\Converse\Facades\Converse;
+
+Converse::agent('assistant', Assistant::class)
+    ->connections([
+        'web',
+        // 'slack',
+        // 'telegram',
+    ]);
+```
+
+```php title="routes/web.php"
+Route::get('chat', function (Request $request) {
+    return Inertia::render('Chat', [
+        'chat' => Converse::chat('assistant', new: $request->session()->has('new_conversation')),
+    ]);
+})->middleware(['auth', 'verified'])->name('chat');
+```
+
+`Converse::chat` is protected: without a signed-in user it throws, and the page route in the starter is behind `auth` and `verified`. In our test, a guest hitting `/chat` was sent to `/login`, and `POST /converse/assistant/web` returned 401. The signed-in Inertia payload looked like this:
+
+```json
+{
+  "threadId": "01a23364-…",
+  "endpoint": "/converse/assistant/web",
+  "streamEndpoint": "/converse/assistant/web/:thread/stream",
+  "capabilities": { "streaming": true, "approvals": true, "retry": true }
+}
+```
+
+<Callout type="gotcha" title="you need a queue worker">
+
+Converse processes Slack, Telegram, GitHub and web turns on your queue. Bots only reply while a worker is running. Set `CONVERSE_QUEUE_CONNECTION` and `CONVERSE_QUEUE_NAME` if you want them off the default queue, and keep `retry_after` higher than `CONVERSE_TURN_TIMEOUT` (60 seconds by default). The `sync` driver runs the turn after the HTTP response, which does not work under `php artisan serve`.
+
+</Callout>
+
+You can talk to the bot before you connect Slack:
+
+```shell
+php artisan converse:chat assistant "Where is my order?"
+```
+
+We faked the agent and got the canned reply back, with the prompt recorded:
+
+```php title="tests/Feature/ConverseWebChatTest.php"
+use App\Ai\Agents\Assistant;
+
+public function test_terminal_chat_with_a_faked_agent(): void
+{
+    Assistant::fake(['Hi! Your order ships tomorrow.']);
+
+    $this->artisan('converse:chat', [
+        'bot' => 'assistant',
+        'prompt' => 'Where is my order?',
+    ])->assertSuccessful()
+      ->expectsOutputToContain('Hi! Your order ships tomorrow.');
+
+    Assistant::assertPrompted(fn ($prompt) => str_contains($prompt->prompt, 'Where is my order?'));
+}
+```
+
+When you're ready, `php artisan converse:setup` walks through Slack, Telegram or GitHub and writes the tokens to `.env`. Each bot receives webhooks at `{APP_URL}/converse/{bot}/{connection}`. A bot only accepts webhooks for connections registered on it; anything else, including a platform's verification request, is a 404, so register the connection first.
+
+Agents can pause on tools that [need approval](https://laravel.com/framework/docs/13.x/ai-sdk#human-tool-approval). On Slack or Telegram, Converse sends a card with Approve and Reject; on the web page, the Vue package renders the same decision. Only the person who started the turn can answer, and pending approvals on chat platforms expire after an hour by default.
+
+### A Vue chat of your own, with useChat
+
+The installer can scaffold `resources/js/pages/Chat.vue` and some components under `resources/js/components/converse`. If you want the markup yourself, the hook is `useChat` from `@laravel/converse-vue` (1.0.0, peer dependency Vue 3.5+):
+
+```vue title="resources/js/pages/SupportChat.vue"
+<script setup lang="ts">
+import { useChat, renderStreamingMarkdown, type ChatPayload } from '@laravel/converse-vue';
+import { ref } from 'vue';
+
+const props = defineProps<{ chat: ChatPayload }>();
+
+const { messages, status, send, cancel, waitingSeconds } = useChat(() => props.chat);
+const draft = ref('');
+
+async function submit() {
+    const text = draft.value.trim();
+
+    if (text === '') {
+        return;
+    }
+
+    draft.value = '';
+    await send(text);
+}
+</script>
+
+<template>
+    <section class="flex h-[calc(100dvh-4rem)] flex-col gap-4 p-4">
+        <ol class="flex-1 space-y-4 overflow-y-auto">
+            <li v-for="message in messages" :key="message.key">
+                <div class="prose dark:prose-invert" v-html="renderStreamingMarkdown(message.content)" />
+            </li>
+        </ol>
+
+        <p v-if="waitingSeconds !== null">Sending again in {{ waitingSeconds }}s.</p>
+
+        <form class="flex gap-2" @submit.prevent="submit">
+            <input v-model="draft" class="flex-1 rounded-md border px-3 py-2" />
+            <button v-if="status === 'streaming'" type="button" @click="cancel()">Stop</button>
+            <button v-else type="submit">Send</button>
+        </form>
+    </section>
+</template>
+```
+
+A few details from the [web chat docs](https://laravel.com/framework/docs/13.x/converse#web-chat) that will save you a debug session:
+
+- Key messages by `message.key`, not `message.id`. The `id` changes to the database id when the turn finishes; `key` does not, so Vue won't remount the bubbling reply.
+- `renderStreamingMarkdown` is for streaming Markdown that may still be incomplete (an unclosed link, for example). It escapes unsafe input. Don't pipe raw model output into `v-html`.
+- Mid-turn messages queue in the browser by default (`queue="interrupt"` stops the current turn instead). A reload discards the queue, because it only lives in memory.
+- `Converse::chat` loads the newest 50 messages as an Inertia scroll prop. Spread `infiniteScrollProps` onto Inertia's `<InfiniteScroll>` to load older ones.
+- Web turns run on the queue, where `auth()->user()` is `null`. Pass `$participant` into your agent from the `Converse::agent` closure instead.
+- Default limits: 10 turns per minute per user per bot, 30 per minute per IP for guests, 3 concurrent turns. Exceeding them returns `429` and `errorCode: 'rate_limited'`; `Chat` re-queues and waits. There is also a stream limiter (`converse-stream`, 10 follows per minute).
+
+This page compiled cleanly with `vue-tsc` and Vite in the lab. We did not drive a live model through the browser (no API key in the box), so treat the Vue snippet as typed and built, not end-to-end clicked.
+
+## Agent Kit: a new agent, not a new frontend
+
+[Agent Kit](https://github.com/laravel/agent-kit) is a slim Laravel starter with the AI SDK, Converse, MCP and Boost already wired:
+
+```shell
+composer create-project laravel/agent-kit my-agent
+```
+
+You get `app/Ai/Agents`, `routes/bot.php`, Pest evals under `tests/Evals`, and `config/mcp.php`. Add a tool with `make:tool`, chat with `converse:chat`, deploy anywhere you can run Laravel and a queue worker (Laravel Cloud is the path they walk through in the post).
+
+It does **not** ship a web frontend or authentication. If your users should chat on your own pages, start from a Vue (or React) starter kit and add Converse, which is what we did above. Agent Kit is for a bot that lives in Slack, Telegram or GitHub, or for an agent you talk to in the terminal.
+
+## Laravel Rust, in brief
+
+[Laravel Rust](https://github.com/laravel/rust) is an open-source web framework that brings Laravel's conventions to Rust. It is not a port of a PHP app, and it is not a way to compile your existing Laravel 13 project. Taylor designed the APIs for Rust. The official docs list routing, an ORM, queues, auth, Inertia for React, Vue and Svelte, broadcasting, mail, workflows and testing helpers. New apps are created with the Laravel CLI (`curl -fsSL https://laravel.com/install.sh | sh`, then `laravel new`, and pick Rust, or pass `--rust`).
+
+The headline numbers are from Laravel's own [benchmark post](https://laravel.com/blog/laravel-rust-benchmark), run on Laravel Cloud. Take them as theirs, not ours:
+
+- Best 10-second window, no HTTP failures: **1,774 requests/second** for Laravel Rust, **97** for Laravel PHP (about 18×).
+- At a steady 50 rps: about **4% CPU** vs **52%**.
+- Scale-to-zero restore: median **154 ms** vs **712 ms**.
+- The catch is build time: a cold build on Cloud took a median of about **three minutes**, vs **27 seconds** for Laravel PHP.
+
+They plan to call it stable after about six to eight weeks of feedback. We did not install or run it for this post.
+
+<Callout type="heads-up" title="if you just want to keep shipping PHP">
+
+You can ignore Laravel Rust and still be on the supported path. The letter and the overview both say Laravel PHP is fully maintained. Today's PHP work is Converse, Agent Kit, and the usual weekly framework release.
+
+</Callout>
+
+## What else landed on Laravel Cloud
+
+From the [overview post](https://laravel.com/blog/laravel-rust-and-laravel-cloud-for-every-framework), with no extra cost called out for the new runtimes:
+
+- **More frameworks.** Laravel Cloud now runs Laravel, Symfony, Rails, Django, FastAPI, Flask, Express, NestJS, Hono, Next.js, Nuxt, TanStack Start, Go and Rust apps. It detects the framework and fills in build and start commands. Managed queues are for Laravel, Symfony, Rails and Laravel Rust; other languages use worker clusters.
+- **Cloud MCP.** Coding agents can create apps, add a database, deploy, or read a failed build log. In Claude Code: `claude mcp add --transport http laravel-cloud https://cloud.laravel.com/mcp`. You pick read and write, read only, or no access per organization.
+- **Issues (beta).** Groups errors from Laravel 9 through 13, no SDK to install, on by default for new apps. Copy an issue as markdown, or let an agent read it through Cloud MCP.
+- **Domains and DNS.** Buy a domain or bring one you own; Cloud writes DNS and issues TLS. Growth plans include one free first-year domain on `.online`, `.site`, `.tech` or `.link`.
+- **Model Gateway.** One key for Anthropic, OpenAI and other models, with a per-key budget. The overview post says it is **coming soon** and asks you to register interest in the Cloud app. A separate post the same day ([Introducing Laravel Cloud Model Gateway](https://laravel.com/blog/introducing-laravel-cloud-model-gateway)) describes **early access**, a wallet with optional auto top-up, and support in the Laravel AI SDK **1.5 and later**. We have not used it. If you need it, follow the post, not a third-hand summary.
+
+## Upgrade and install notes
+
+- **Converse:** PHP 8.4+, Laravel 13.38+. `composer require laravel/converse` then `php artisan converse:install`. Add your AI provider key (`OPENAI_API_KEY` by default). Run a queue worker. For a Vue chat, install `@laravel/converse-vue` (the installer can do this unless you pass `--without-node`).
+- **Agent Kit:** PHP 8.4+, `composer create-project laravel/agent-kit my-agent`. No auth, no frontend.
+- **Laravel Rust:** new CLI, new project, new language. Read the [Rust docs](https://laravel.com/rust/docs) if that's the path you want. Nothing in your existing PHP app has to change.
+- **Framework:** take [13.45.0](/laravel-13-45-svg-xss-redirects-trusted-proxies) (or 12.75.0) this week for the SVG, redirect and proxy fixes. Unrelated to the event, same day.
+
+<TryIt title="Install Converse and talk to the bot in 2 minutes">
+
+```shell
+composer require laravel/converse
+php artisan converse:install --without-node
+php artisan migrate
+php artisan converse:list
+```
+
+`converse:list` should show an `assistant` bot on the `web` and `terminal` connections. Then, with the agent faked as in the test above, `php artisan converse:chat assistant "Where is my order?"` prints the canned reply and exits. Connect Slack later with `php artisan converse:setup`.
+
+</TryIt>
+
+## Recap
+
+- 1 December 2026 was a real launch day: Laravel Rust (beta), Converse, Agent Kit, and Laravel Cloud for more frameworks.
+- Laravel PHP is not in maintenance mode. Weekly releases continue.
+- For a Vue app, start with Converse: one agent, a `/chat` page, and Slack, Telegram or GitHub when you need them. Agent Kit is the Slack-first starter without a frontend.
+- Laravel Rust is a new framework, not a compiler for your current app. Official Cloud benchmarks put it around 18× Laravel PHP on a read-only ramp, with much longer builds.
+- We ran Converse 1.0.2 on Laravel 13.45.0 with a Vue starter kit. We did not run Rust, Agent Kit or Cloud.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Do I have to rewrite my Laravel + Vue app in Rust?', a: 'No. Laravel Rust is a new framework for new (or greenfield) Rust apps. Your Laravel 13 + Inertia + Vue app stays on Laravel PHP, which the letter says remains fully maintained.' },
+  { q: 'Can I add a chat page to the Vue starter kit I already have?', a: 'Yes. That is what Converse is for. Install it, let converse:install scaffold /chat, or wire useChat yourself as in the snippet above. Agent Kit is the wrong starting point if you need a frontend and auth.' },
+  { q: 'Does Converse work on Laravel 12?', a: 'Not according to the package constraints we installed: illuminate/* ^13.38.0 and PHP ^8.4. Stay on 13, or wait for a 12.x policy if one appears.' },
+  { q: 'Is Model Gateway available today?', a: 'The overview post says coming soon; a same-day post describes early access and AI SDK 1.5+. We have not used it. Check the Cloud dashboard and that post for the current status.' },
+  { q: 'Where do the 18× numbers come from?', a: 'Laravel\'s own benchmark post, on Laravel Cloud, with a ramping read-only k6 workload. We did not reproduce them. The same post is honest about the build-time cost.' },
+]} />
+
+## Next steps
+
+- [Laravel 13.45: SVG upload XSS, backslash redirects and spoofed IPs fixed](/laravel-13-45-svg-xss-redirects-trusted-proxies)
+- [Laravel AI SDK: stream a reply to Vue](/laravel-ai-sdk-vue)
+- [Laravel Boost 2.11: Testbench support and sharper rules](/laravel-boost-2-11-testbench-rules)
+- [Laravel MCP server for a Vue app](/laravel-mcp-server-vue)
+
+## Sources
+
+- [Laravel Rust and Laravel Cloud for every framework](https://laravel.com/blog/laravel-rust-and-laravel-cloud-for-every-framework), [A letter to the Laravel community](https://laravel.com/blog/a-letter-to-the-laravel-community), [Introducing Laravel for Rust](https://laravel.com/blog/introducing-laravel-for-rust), [Laravel Rust benchmark](https://laravel.com/blog/laravel-rust-benchmark), [Introducing Laravel Converse and Agent Kit](https://laravel.com/blog/introducing-laravel-converse-and-agent-kit), [Introducing Laravel Cloud Model Gateway](https://laravel.com/blog/introducing-laravel-cloud-model-gateway)
+- Docs: [Converse](https://laravel.com/framework/docs/13.x/converse), [Agent Kit](https://laravel.com/framework/docs/13.x/agent-kit), [AI: Getting Started](https://laravel.com/framework/docs/13.x/ai-getting-started), [Laravel Rust](https://laravel.com/rust/docs)
+- Repos: [laravel/converse v1.0.2](https://github.com/laravel/converse/releases/tag/v1.0.2), [laravel/agent-kit v13.0.0](https://github.com/laravel/agent-kit/releases/tag/v13.0.0), [laravel/rust v0.1.2](https://github.com/laravel/rust/releases/tag/v0.1.2)
