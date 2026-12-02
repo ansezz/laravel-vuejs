@@ -1,0 +1,518 @@
+---
+id: 226
+title: "Laravel AI SDK 1.5: Open Responses and the Laravel Cloud gateway"
+seoTitle: "Laravel AI SDK 1.5: Open Responses + Cloud Gateway"
+excerpt: "Laravel AI SDK 1.5 adds an open-responses driver for vLLM, Ollama or LM Studio and a laravel-cloud provider: one gateway key for Claude, GPT and more. Tested."
+date: 2026-12-02T20:30:00Z
+snippet: "agent()->prompt('Hello', provider: Lab::LaravelCloud, model: 'openai/gpt-5-5');"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, release, upgrade]
+---
+Your app talks to Claude for chat, GPT for one report and a self-hosted model for the private stuff. That's three keys, three `.env` names and three dashboards to watch. Laravel AI SDK 1.5 shipped today with two new providers that cut that down: **`laravel-cloud`** (one key, many models) and **`open-responses`** (any server that speaks the Open Responses spec, including the one under your desk).
+
+<TLDR
+  audience="Laravel 13 developers using laravel/ai agents, or planning to run models locally or through Laravel Cloud"
+  learn={['How the new `open-responses` driver talks to vLLM, Ollama, LM Studio or Hugging Face', 'How the `laravel-cloud` provider routes Claude and every other model through one gateway key', 'Three gotchas we hit in tests: provider options keys, `model:` with failover, and which errors fail over', 'A Vue + Inertia model picker that uses one key for four models']}
+  tested="Laravel 13.45 · laravel/ai 1.5.0 · Pest 4.7 · PHP 8.4 · Inertia 3.9 · Vue 3.5"
+>
+
+- **1.5.0** (Dec 2, 2026) adds two text providers. No breaking changes and no upgrade guide entry: `composer require laravel/ai:^1.5` and add two config blocks.
+- **`open-responses`**: point `OPEN_RESPONSES_URL` at a server's `/v1`. The key is optional, history is sent in full (`store: false`) unless you opt in with `'store' => true`.
+- **`laravel-cloud`**: one `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY`. `anthropic/...` and `claude-...` models go to the gateway's Messages endpoint, everything else to its Open Responses endpoint. Defaults: Claude Sonnet 5, Haiku 4.5 (cheapest), Opus 5.5 (smartest).
+- Both are text only: no embeddings or images, and provider file IDs throw. The Laravel Cloud Model Gateway itself is in early access.
+
+</TLDR>
+
+## What's in 1.5
+
+| Change | PR | Why you care |
+|---|---|---|
+| **`open-responses` driver** | [#1257](https://github.com/laravel/ai/pull/1257) | Self-hosted or third-party models through the `/responses` API, with tools, streaming and structured output |
+| **`laravel-cloud` provider** | [#1282](https://github.com/laravel/ai/pull/1282) | One gateway key for Claude, GPT, Mistral and more, with per-key budgets in Laravel Cloud |
+
+Both PRs come from the Laravel team ([Pushpak Chhajed](https://github.com/pushpak1300)). Laravel announced the gateway on Dec 1 in [Introducing Laravel Cloud Model Gateway](https://laravel.com/blog/introducing-laravel-cloud-model-gateway), which says "Laravel's AI SDK 1.5 and later supports the Model Gateway as a provider out of the box". Today's release is that support.
+
+We tested everything below in a Laravel 13.45 app with `laravel/ai` 1.5.0: 24 Pest tests with `Http::fake()` (no API key charged), plus one real HTTP call to a small local mock of an Open Responses server. We don't have a gateway key yet (early access), so the Cloud side is checked against the SDK's code and our faked responses, not the live gateway.
+
+## Open Responses: one driver for local and hosted servers
+
+[Open Responses](https://www.openresponses.org/specification) is an open spec based on the `/responses` API shape. The PR names vLLM, Ollama, LM Studio, Hugging Face and OpenRouter as servers that implement it. Until now your options were the `openai` driver (built for OpenAI itself) or `openai-compatible` (Chat Completions).
+
+`open-responses` is the `/responses` twin of `openai-compatible`. Three differences from the `openai` driver matter:
+
+- It sends the **full conversation history** on every step (`store: false`) by default, so it works on servers that don't store responses.
+- The **API key is optional**. No key, no `Authorization` header.
+- OpenAI-only hosted tools and model heuristics are left out: unsupported provider tools are skipped and `ToolSearch` is unwrapped into plain function tools.
+
+### Configure it
+
+The published `config/ai.php` in 1.5 already has the block. Add a default model, or pass `model:` on every call:
+
+```php title="config/ai.php"
+'open-responses' => [
+    'driver' => 'open-responses',
+    'url' => env('OPEN_RESPONSES_URL'),
+    'key' => env('OPEN_RESPONSES_API_KEY'),
+    'models' => [ // [!code ++]
+        'text' => [ // [!code ++]
+            'default' => env('OPEN_RESPONSES_MODEL', 'gpt-oss:20b'), // [!code ++]
+        ], // [!code ++]
+    ], // [!code ++]
+],
+```
+
+```bash title=".env"
+OPEN_RESPONSES_URL=http://localhost:11434/v1
+OPEN_RESPONSES_MODEL=gpt-oss:20b
+# OPEN_RESPONSES_API_KEY=   # leave empty for a local server
+```
+
+The URL is the base: the SDK posts to `{url}/responses` and trims a trailing slash. The port and model above are an example for a local Ollama. Use whatever your server documents.
+
+`cheapest` and `smartest` fall back to `default` when you leave them out, so `#[UseCheapestModel]` still works.
+
+### Prompt and stream
+
+Use `Lab::OpenResponses` or the string `'open-responses'` anywhere a text provider goes:
+
+```php title="routes/console.php"
+use Laravel\Ai\Enums\Lab;
+
+use function Laravel\Ai\agent;
+
+Artisan::command('ai:ping', function () {
+    $response = agent(instructions: 'Be brief.')
+        ->prompt('Explain PHP fibers in one sentence.', provider: Lab::OpenResponses);
+
+    $this->info($response->text);
+});
+```
+
+We ran that command against a tiny local mock server. The request it sent is a good picture of the driver:
+
+```json title="POST http://127.0.0.1:8089/v1/responses"
+{
+    "model": "gpt-oss:20b",
+    "input": [
+        { "type": "message", "role": "system", "content": "Be brief." },
+        { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Explain PHP fibers in one sentence." }] }
+    ],
+    "store": false
+}
+```
+
+No `Authorization` header (no key set), instructions sent as a `system` message, every item typed as `message`, `store: false`. Streaming works the same as with any provider: `agent()->stream(...)` yields `TextDelta`, `ReasoningDelta`, `ToolCall` and `StreamEnd` events, and you can return the stream from a route for your Vue page.
+
+### Tool loops: stateless by default, stateful if you ask
+
+In a multi-step tool loop, the driver re-sends the whole history (messages, `function_call` and `function_call_output` items) on each step. If your server stores responses, switch to server-side continuation:
+
+<CodeCompare before="Default (stateless)" after="Opt in (stored)">
+
+```php title="config/ai.php"
+'open-responses' => [
+    'driver' => 'open-responses',
+    'url' => env('OPEN_RESPONSES_URL'),
+    'key' => env('OPEN_RESPONSES_API_KEY'),
+    'models' => ['text' => ['default' => 'gpt-oss:20b']],
+],
+// step 2 body: { "store": false, "input": [ ...full history ] }
+```
+
+```php title="config/ai.php"
+'open-responses' => [
+    'driver' => 'open-responses',
+    'url' => env('OPEN_RESPONSES_URL'),
+    'key' => env('OPEN_RESPONSES_API_KEY'),
+    'store' => true,
+    'models' => ['text' => ['default' => 'gpt-oss:20b']],
+],
+// step 2 body: { "store": true, "previous_response_id": "resp_..." }
+```
+
+</CodeCompare>
+
+We asserted both in tests: no `previous_response_id` by default, `previous_response_id` equal to the first response's ID with `'store' => true`.
+
+### Several servers, one driver
+
+Register as many named providers as you like with `'driver' => 'open-responses'`, for example a GPU box running vLLM next to a laptop running Ollama:
+
+```php title="config/ai.php"
+'vllm' => [
+    'driver' => 'open-responses',
+    'url' => env('VLLM_URL'), // e.g. http://gpu-box:8000/v1
+    'key' => env('VLLM_API_KEY'),
+    'models' => ['text' => ['default' => 'openai/gpt-oss-120b']],
+],
+```
+
+Provider options resolve by the **configured name**, so each server gets its own. Here is the agent from our tests:
+
+```php title="app/Ai/Agents/LocalAssistant.php" {21-22}
+<?php
+
+namespace App\Ai\Agents;
+
+use Laravel\Ai\Contracts\Agent;
+use Laravel\Ai\Contracts\HasProviderOptions;
+use Laravel\Ai\Enums\Lab;
+use Laravel\Ai\Promptable;
+use Stringable;
+
+class LocalAssistant implements Agent, HasProviderOptions
+{
+    use Promptable;
+
+    public function instructions(): Stringable|string
+    {
+        return 'You are a concise assistant for Laravel developers.';
+    }
+
+    public function providerOptions(Lab|string $provider): array
+    {
+        // Configured names that match a Lab case ('open-responses') arrive as the enum.
+        $name = $provider instanceof Lab ? $provider->value : $provider;
+
+        return match ($name) {
+            'vllm' => ['reasoning' => ['effort' => 'high']],
+            'open-responses' => ['top_logprobs' => 2],
+            default => [],
+        };
+    }
+}
+```
+
+<Callout type="gotcha" title="'open-responses' arrives as an enum">
+
+The SDK turns a provider name into a `Lab` case when one exists. Your `vllm` provider arrives as the string `'vllm'`, but the built-in `open-responses` provider arrives as `Lab::OpenResponses`. A bare `'open-responses' =>` arm in `match` never fires (we have a test that proves it), and the PR description's example has that arm. Normalise with `$provider->value` first, or match on `Lab::OpenResponses`.
+
+</Callout>
+
+## Laravel Cloud gateway: one key, many models
+
+The `laravel-cloud` provider talks to the Laravel Cloud Model Gateway. Per the [announcement](https://laravel.com/blog/introducing-laravel-cloud-model-gateway), you mint a key, use any model, and set a budget per key that resets every billing cycle. The gateway is billed from a dedicated wallet, and a key can be limited to Cloud only.
+
+### Get a key
+
+Attach the gateway to your Cloud environment and Cloud injects the variable. Locally, the Cloud CLI command from the announcement mints a key and writes it to your `.env`:
+
+```bash
+cloud model-gateway-key:create --save-env
+```
+
+The 1.5 config already has the provider block:
+
+```php title="config/ai.php"
+'laravel-cloud' => [
+    'driver' => 'laravel-cloud',
+    'key' => env('LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY'),
+    'url' => env('LARAVEL_CLOUD_MODEL_GATEWAY_URL', 'https://gateway.laravel.cloud'),
+],
+```
+
+### Before and after
+
+<CodeCompare before="1.4: a key per provider" after="1.5: one gateway key">
+
+```php title="app/Http/Controllers/ReportController.php"
+use Laravel\Ai\Enums\Lab;
+
+// ANTHROPIC_API_KEY, OPENAI_API_KEY, MISTRAL_API_KEY in .env
+agent()->prompt($text, provider: Lab::Anthropic);
+agent()->prompt($text, provider: Lab::OpenAI);
+agent()->prompt($text, provider: Lab::Mistral);
+```
+
+```php title="app/Http/Controllers/ReportController.php"
+use Laravel\Ai\Enums\Lab;
+
+// LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY in .env
+agent()->prompt($text, provider: Lab::LaravelCloud); // anthropic/claude-sonnet-5
+agent()->prompt($text, provider: Lab::LaravelCloud, model: 'openai/gpt-5-5');
+agent()->prompt($text, provider: 'laravel-cloud', model: 'mistral/mistral-large-3');
+```
+
+</CodeCompare>
+
+Model IDs are `vendor/model`. The model names above come from the PR, the announcement and the SDK defaults; check the gateway's catalog for what your key can use.
+
+### How a request is routed
+
+<Diagram name="ai-sdk-laravel-cloud-gateway-routing" alt="An agent prompts the laravel-cloud provider with one gateway key. If the model ID starts with anthropic/ or claude-, the request goes to the gateway's /v1/anthropic/v1/messages endpoint with the anthropic/ prefix stripped, using the Anthropic and laravel-cloud provider options. Any other model goes to /v1/openai/v1/responses as a stateless Open Responses request, using the open-responses and laravel-cloud options. Both return an AgentResponse whose meta model is the ID you asked for." caption="The model ID picks the endpoint. Your code doesn't change." />
+
+What we checked in tests:
+
+- `anthropic/claude-sonnet-5` is sent as `"model": "claude-sonnet-5"` to `/v1/anthropic/v1/messages` with `Authorization: Bearer <key>`. `$response->meta->model` reads `anthropic/claude-sonnet-5`, not the upstream ID the gateway answers with (in the SDK's tests, a Bedrock ARN).
+- `mistral/mistral-large-3` goes to `/v1/openai/v1/responses` with `store: false`. Setting `'store' => true` on `laravel-cloud` doesn't change that: the gateway doesn't store responses.
+- A `url` that already ends in `/v1/openai/v1` or `/v1/anthropic` is cut back to the gateway root.
+- Remote documents (`Document::fromUrl()`) are downloaded and inlined as `file_data` for non-Claude models.
+
+Conversations can switch models. When a remembered turn came from the other endpoint, the SDK replays its text and tool calls and drops the endpoint-specific state (reasoning blocks and the like).
+
+### Provider options per route
+
+Each route merges the options for its own lab with the `laravel-cloud` options, and `laravel-cloud` wins:
+
+```php title="app/Ai/Agents/ReleaseNotesWriter.php"
+<?php
+
+namespace App\Ai\Agents;
+
+use Laravel\Ai\Attributes\Provider;
+use Laravel\Ai\Contracts\Agent;
+use Laravel\Ai\Contracts\HasProviderOptions;
+use Laravel\Ai\Enums\Lab;
+use Laravel\Ai\Promptable;
+use Stringable;
+
+#[Provider([Lab::LaravelCloud, Lab::Anthropic])]
+class ReleaseNotesWriter implements Agent, HasProviderOptions
+{
+    use Promptable;
+
+    public function instructions(): Stringable|string
+    {
+        return 'Turn a list of merged pull requests into short release notes.';
+    }
+
+    public function providerOptions(Lab|string $provider): array
+    {
+        return match ($provider) {
+            Lab::Anthropic => ['top_k' => 5], // Claude via the gateway, and the direct fallback
+            Lab::LaravelCloud => ['metadata' => ['user_id' => 'release-notes']], // both gateway routes
+            default => [],
+        };
+    }
+}
+```
+
+On a Claude model the gateway request gets `top_k: 5` and the metadata. On `openai/gpt-5-5` it gets only the metadata, because `Lab::OpenResponses` returns nothing here. The `laravel-cloud` provider also reads `version` and `anthropic_beta` from its config for the `anthropic-version` and `anthropic-beta` headers on the Messages route.
+
+### Errors and failover
+
+The gateway's errors map to the SDK's typed exceptions. From the SDK source and tests:
+
+| Gateway answer | Exception | Fails over? |
+|---|---|---|
+| 401, 403 (e.g. `organization_disabled`, `network_not_allowed`) | `InvalidApiKeyException` | No |
+| 429 `rate_limited` **without** `Retry-After` (failed-auth lockout) | `InvalidApiKeyException` | No |
+| 429 **with** `Retry-After` | `RateLimitedException` | Yes |
+| 500, 502, 503, 504, 520, 522, 524, 529 | `ProviderOverloadedException` | Yes |
+
+So `#[Provider([Lab::LaravelCloud, Lab::Anthropic])]` falls back to Anthropic when the gateway is overloaded (we tested a 529), but a bad or blocked key throws straight away (we tested a 401 and asserted Anthropic was never called). That's usually what you want: a broken key is a config bug, not an outage.
+
+<Callout type="heads-up" title="what we couldn't check">
+
+The announcement says a key whose budget runs out "simply rejects additional requests until the next cycle starts". Neither the post nor the SDK says which status code that is, so we don't know yet whether it fails over. The same goes for a Cloud-only key used on your laptop: `network_not_allowed` sounds like it, but we haven't seen it from the live gateway. Test this with your own key before you rely on failover for budget limits.
+
+</Callout>
+
+### Model picker in Vue, one key
+
+One key for many models makes a model picker cheap to build. The controller keeps an allow-list, so a user can't send any model ID they like:
+
+```php title="app/Http/Controllers/AskController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+use Inertia\Inertia;
+use Inertia\Response;
+use Laravel\Ai\Enums\Lab;
+
+use function Laravel\Ai\agent;
+
+class AskController
+{
+    /** Models this app allows through the gateway. */
+    public const MODELS = [
+        'anthropic/claude-sonnet-5' => 'Claude Sonnet 5',
+        'anthropic/claude-haiku-4-5' => 'Claude Haiku 4.5',
+        'openai/gpt-5-5' => 'GPT-5.5',
+        'mistral/mistral-large-3' => 'Mistral Large 3',
+    ];
+
+    public function show(): Response
+    {
+        return Inertia::render('ask/Index', [
+            'models' => self::MODELS,
+            'reply' => session('reply'),
+            'answeredBy' => session('answeredBy'),
+        ]);
+    }
+
+    public function store(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'question' => ['required', 'string', 'max:2000'],
+            'model' => ['required', Rule::in(array_keys(self::MODELS))],
+        ]);
+
+        $response = agent(instructions: 'Answer in three sentences or fewer.')
+            ->prompt($validated['question'], provider: Lab::LaravelCloud, model: $validated['model']);
+
+        return to_route('ask')->with([
+            'reply' => $response->text,
+            'answeredBy' => $response->meta->model,
+        ]);
+    }
+}
+```
+
+```vue title="resources/js/pages/ask/Index.vue"
+<script setup lang="ts">
+import { useForm } from '@inertiajs/vue3';
+
+const props = defineProps<{
+    models: Record<string, string>;
+    reply: string | null;
+    answeredBy: string | null;
+}>();
+
+const form = useForm({
+    question: '',
+    model: Object.keys(props.models)[0],
+});
+
+const ask = () => form.post('/ask', { preserveScroll: true });
+</script>
+
+<template>
+    <form class="space-y-3" @submit.prevent="ask">
+        <select v-model="form.model">
+            <option v-for="(label, id) in models" :key="id" :value="id">{{ label }}</option>
+        </select>
+
+        <textarea v-model="form.question" rows="3" placeholder="Ask anything about your app" />
+        <p v-if="form.errors.model">{{ form.errors.model }}</p>
+
+        <button type="submit" :disabled="form.processing">Ask</button>
+    </form>
+
+    <article v-if="reply" class="mt-6">
+        <p>{{ reply }}</p>
+        <small>Answered by {{ answeredBy }}</small>
+    </article>
+</template>
+```
+
+`vue-tsc` is clean on this page, and the feature test posts `openai/gpt-5-5`, checks the request hit the gateway's Responses endpoint and that an unlisted model fails validation. Add your auth middleware and a rate limiter before you ship it: every click spends from the same wallet.
+
+## Gotcha: `model:` is ignored with a failover list
+
+This one isn't new in 1.5, but the gateway makes it easy to trip over. When an agent has a failover list (`#[Provider([...])]` or `provider: [...]`), each provider uses **its default model** and a `model:` argument is ignored. We sent `model: 'openai/gpt-5-5'` to `ReleaseNotesWriter` and the gateway got Claude Sonnet 5.
+
+<CodeCompare before="Ignored" after="Keyed by provider">
+
+```php title="app/Console/Commands/WriteReleaseNotes.php"
+(new ReleaseNotesWriter)->prompt($prs, model: 'openai/gpt-5-5'); // sends claude-sonnet-5
+```
+
+```php title="app/Console/Commands/WriteReleaseNotes.php"
+use Laravel\Ai\Enums\Lab;
+
+(new ReleaseNotesWriter)->prompt($prs, provider: [
+    Lab::LaravelCloud->value => 'openai/gpt-5-5',
+    Lab::Anthropic->value => 'claude-sonnet-5',
+]);
+```
+
+</CodeCompare>
+
+## What neither provider does
+
+- **Text only.** Both are text providers: prompts, streaming, tools, structured output (with or without `#[Strict]`). No embeddings, images, audio, transcription or reranking. Keep your existing providers for those.
+- **No provider file IDs.** `ProviderImage` and `ProviderDocument` (files you uploaded with `Files::put()` to another provider) throw an `InvalidArgumentException`. Attach the file contents instead.
+- **No docs page yet.** At the time of writing (Dec 2, 20:30 UTC) the AI SDK docs don't mention either provider, and `UPGRADE.md` has no 1.5 section. The PRs and the code are the reference for now.
+
+## Upgrade notes
+
+```bash
+composer require laravel/ai:^1.5
+composer show laravel/ai | grep versions   # versions : * v1.5.0
+```
+
+<Steps>
+
+1. **Update.** 1.5 is a minor release with no breaking changes. We ran our existing 1.2 to 1.4 lab tests on 1.5.0 and they still pass (one Inertia page test was already failing on a missing Vite build).
+2. **Copy the two new config blocks.** If you published `config/ai.php` earlier, it won't have `laravel-cloud` or `open-responses`. Copy them from above or from `vendor/laravel/ai/config/ai.php`.
+3. **Set the env vars you need.** `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY` (and optionally `LARAVEL_CLOUD_MODEL_GATEWAY_URL`), or `OPEN_RESPONSES_URL` plus an optional `OPEN_RESPONSES_API_KEY`.
+4. **Give `open-responses` a default model** (`models.text.default`) or pass `model:` on every call. Without one it throws "requires a default text model".
+5. **Check `providerOptions()` match arms** for `'open-responses'` (see the gotcha above).
+6. **Decide what should fail over.** Overloads and `Retry-After` rate limits fail over; key errors don't.
+
+</Steps>
+
+## Try it yourself
+
+<TryIt title="Prove the gateway routing in one test">
+
+```php title="tests/Feature/LaravelCloudRoutingTest.php"
+use Illuminate\Support\Facades\Http;
+use Laravel\Ai\Enums\Lab;
+
+use function Laravel\Ai\agent;
+
+test('claude and gpt take different gateway routes', function () {
+    config(['ai.providers.laravel-cloud.key' => 'test-key']);
+
+    Http::fake([
+        '*/v1/anthropic/v1/messages' => Http::response([
+            'id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude',
+            'content' => [['type' => 'text', 'text' => 'Hi from Claude']],
+            'stop_reason' => 'end_turn', 'usage' => ['input_tokens' => 1, 'output_tokens' => 1],
+        ]),
+        '*/v1/openai/v1/responses' => Http::response([
+            'id' => 'resp_1', 'status' => 'completed', 'model' => 'openai/gpt-5-5',
+            'output' => [['type' => 'message', 'role' => 'assistant', 'status' => 'completed',
+                'content' => [['type' => 'output_text', 'text' => 'Hi from GPT']]]],
+            'usage' => ['input_tokens' => 1, 'output_tokens' => 1],
+        ]),
+    ]);
+
+    expect(agent()->prompt('Hi', provider: Lab::LaravelCloud)->text)->toBe('Hi from Claude')
+        ->and(agent()->prompt('Hi', provider: Lab::LaravelCloud, model: 'openai/gpt-5-5')->text)->toBe('Hi from GPT');
+});
+```
+
+No key or wallet needed. Swap `openai/gpt-5-5` for `claude-haiku-4-5` and the second call moves to the Messages route.
+
+</TryIt>
+
+## Recap
+
+- `composer require laravel/ai:^1.5` adds `Lab::OpenResponses` and `Lab::LaravelCloud`, with no breaking changes.
+- `open-responses` needs a `url` and a default model; the key is optional and history is sent in full unless `'store' => true`.
+- `laravel-cloud` needs one key. Claude models go to the Messages endpoint, everything else to Open Responses, and `meta->model` keeps the ID you asked for.
+- Normalise `Lab|string` in `providerOptions()`, key failover lists by provider when you need a specific model, and expect key errors not to fail over.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'What is the Laravel Cloud Model Gateway?', a: 'A Laravel Cloud service, in early access since Dec 1, 2026, that gives you one key for many models, a wallet with optional auto top-up and a budget per key. Laravel AI SDK 1.5 adds the `laravel-cloud` provider for it.' },
+  { q: 'How do I use Ollama, vLLM or LM Studio with the Laravel AI SDK?', a: 'Since 1.5, set `OPEN_RESPONSES_URL` to the server base URL (for example `http://localhost:11434/v1`), add a default model to the `open-responses` provider and prompt with `provider: Lab::OpenResponses`. The `openai-compatible` driver still covers servers that only speak Chat Completions.' },
+  { q: 'Should I use open-responses or openai-compatible?', a: 'Use `open-responses` when the server implements the `/responses` endpoint, and `openai-compatible` when it only offers Chat Completions. Both accept a URL and an optional key.' },
+  { q: 'Can I generate embeddings or images through the Laravel Cloud gateway?', a: 'Not with the SDK 1.5 `laravel-cloud` provider: it is a text provider only. Keep a direct provider for embeddings, images and audio.' },
+  { q: 'Do I need Laravel Cloud to use the laravel-cloud provider?', a: 'You need a gateway key from Laravel Cloud. The app itself can run elsewhere unless you restrict the key to Cloud only, which Laravel Cloud lets you do.' },
+]} />
+
+## Next steps
+
+- [Laravel AI SDK in a Vue app: agents, streaming and tests](/laravel-ai-sdk-vue)
+- [Laravel Rust, Converse and Agent Kit: what launched on 1 December](/laravel-rust-converse-agent-kit)
+- [Laravel AI SDK 1.3: typed structured output and file limits](/laravel-ai-sdk-1-3-typed-structured-output-file-limits)
+- Laravel docs: [AI SDK failover](https://laravel.com/php/docs/13.x/ai-sdk#failover) and [provider options](https://laravel.com/php/docs/13.x/ai-sdk#provider-options)
+
+## Sources
+
+- [laravel/ai v1.5.0 release notes](https://github.com/laravel/ai/releases/tag/v1.5.0) (published Dec 2, 2026, 17:12 UTC) and [full changelog v1.4.3...v1.5.0](https://github.com/laravel/ai/compare/v1.4.3...v1.5.0)
+- [PR #1257: Add Open Responses provider driver](https://github.com/laravel/ai/pull/1257) ([`OpenResponsesGateway.php`](https://github.com/laravel/ai/blob/v1.5.0/src/Gateway/OpenResponses/OpenResponsesGateway.php), [`OpenResponsesProvider.php`](https://github.com/laravel/ai/blob/v1.5.0/src/Providers/OpenResponsesProvider.php))
+- [PR #1282: Add Laravel Cloud AI gateway provider](https://github.com/laravel/ai/pull/1282) ([`LaravelCloudGateway.php`](https://github.com/laravel/ai/blob/v1.5.0/src/Gateway/LaravelCloud/LaravelCloudGateway.php), [`HandlesLaravelCloudErrors.php`](https://github.com/laravel/ai/blob/v1.5.0/src/Gateway/LaravelCloud/Concerns/HandlesLaravelCloudErrors.php), [`LaravelCloudProvider.php`](https://github.com/laravel/ai/blob/v1.5.0/src/Providers/LaravelCloudProvider.php))
+- [Published `config/ai.php` at v1.5.0](https://github.com/laravel/ai/blob/v1.5.0/config/ai.php)
+- Laravel blog: [Introducing Laravel Cloud Model Gateway](https://laravel.com/blog/introducing-laravel-cloud-model-gateway) (Dec 1, 2026)
+- [Open Responses specification](https://www.openresponses.org/specification)
+- Laravel docs: [AI SDK](https://laravel.com/php/docs/13.x/ai-sdk), [OpenAI-compatible providers](https://laravel.com/php/docs/13.x/ai-sdk#openai-compatible-providers), [Failover](https://laravel.com/php/docs/13.x/ai-sdk#failover)
