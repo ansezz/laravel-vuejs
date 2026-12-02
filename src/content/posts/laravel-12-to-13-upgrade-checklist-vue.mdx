@@ -1,0 +1,363 @@
+---
+id: 225
+title: "Laravel 12 to 13 upgrade checklist for Inertia + Vue apps"
+excerpt: "The official guide says 10 minutes. We ran the same 44 probe tests on Laravel 12.75 and 13.44 to see which changes hit an Inertia + Vue app, and which are noise."
+date: 2026-12-02T10:45:00Z
+snippet: "$middleware->preventRequestForgery(except: ['stripe/*'])"
+categories: [laravel, vuejs]
+tags: [laravel, inertia, vuejs, upgrade]
+---
+The Laravel 13 upgrade guide lists 29 changes and promises about ten minutes. Most of them are about custom cache stores and obscure contracts. A handful can quietly break a Vue app: a webhook that starts answering 419, a cached collection that comes back as `__PHP_Incomplete_Class`, a catch-all route that changes owner. Laravel 12 is also in security-only mode since 13 August 2026, so "later" has a date on it.
+
+So we did not just read the guide. We wrote one Pest file with 44 probes, ran it on a Laravel 12.75.0 app and on a Laravel 13.44.1 app, and kept the items where the two answers differ.
+
+<TLDR
+  audience="Laravel + Vue developers with an Inertia app on Laravel 12 who want the upgrade done in one afternoon"
+  learn={['Which three changes can break a Vue app without a single failing test', 'Which two hardening switches you can flip on Laravel 12 today, before you bump anything', 'Which scary-looking items turned out to be no-ops']}
+  tested="Laravel 12.75.0 and 13.44.1 · PHP 8.4 · Pest · inertia-laravel 3.x (44 probe tests, 86 assertions on 13.44.1 and 84 on 12.75.0)"
+>
+
+- Laravel 13 needs **PHP 8.3** (12 allowed 8.2). `inertia-laravel` 3.x accepts Laravel 11.35, 12 and 13, so you can move Inertia first and the framework second.
+- **CSRF is the one that bites.** `VerifyCsrfToken` is now a deprecated child of `PreventRequestForgery`. A route that excludes the old name still runs the new middleware and answers **419**. And tests will not tell you, because the check is skipped while the app environment is `testing`.
+- **Cached objects**: with `'serializable_classes' => false` an Eloquent collection comes back as `__PHP_Incomplete_Class`. The option already works on Laravel 12.53+, so you can find these bugs before the upgrade. Cache arrays, not models.
+- **Sessions**: `'serialization' => 'json'` logs everyone out if you copy it from the new skeleton. Keep `php` during the upgrade, switch later on purpose.
+- Everything else in the guide behaved as documented and is low risk for a typical Inertia app. The table near the end lists what we measured.
+
+</TLDR>
+
+## The plan
+
+<Steps>
+
+1. **On Laravel 12 first:** turn on cache object blocking, decide your session format, move webhook exclusions into `bootstrap/app.php`, grep for the renamed APIs.
+2. **Bump the packages** and PHP.
+3. **Fix request forgery protection**, then prove it with a test that really runs the middleware.
+4. **Audit cached payloads** that feed Inertia props.
+5. **Sync config files by hand**, not by copying the skeleton over yours.
+6. **Skim the database, queue and routing items** and keep only the ones your app touches.
+7. **Run a canary test file** on both versions.
+
+</Steps>
+
+<Diagram name="laravel-12-to-13-upgrade-checklist-vue" alt="The upgrade in three phases. Phase one, still on Laravel 12.75: set serializable classes to false and fix what breaks, keep the session serialization on php, move CSRF exclusions into bootstrap app, grep for renamed APIs. Phase two, the bump: PHP 8.3, composer update, rename VerifyCsrfToken exclusions to PreventRequestForgery. Phase three, the audit: run the probe tests on 13, sync config by hand, then switch sessions to json on purpose." caption="Do the reversible hardening on 12, bump, then audit." />
+
+## What we ran
+
+The probe file is one Pest file with version-aware expectations: each test asserts the Laravel 12 answer on 12 and the Laravel 13 answer on 13. If either side changes under you, a test goes red.
+
+| App | Framework | Tests | Assertions | Result |
+|---|---|---|---|---|
+| Scratch app on the Laravel 12 skeleton | 12.75.0 | 44 | 84 | Pass |
+| Shared lab | 13.44.1 | 44 | 86 | Pass |
+
+A few items cannot be proven in a unit test: MySQL grammar was compiled without a server (the SQL string is checked, not executed), and the fatal-error probe runs a second PHP process. Where a result below comes from the official guide and not from our run, we say so.
+
+## Step 1: do this on Laravel 12 first
+
+Two of the hardening changes are not tied to the new major. You can ship them today and upgrade with less on your plate.
+
+### Block cached objects
+
+`serializable_classes` landed in Laravel **12.53.0** ([PR #58911](https://github.com/laravel/framework/pull/58911), merged 18 February 2026, released 24 February). The 13 skeleton ships it as `false`. On 12.75.0 the same key gave the same result in our file-store probe, so add it now and watch what breaks:
+
+```php title="config/cache.php"
+'serializable_classes' => false,
+```
+
+If a cached Eloquent collection starts failing, you found the bug a month before the upgrade instead of on launch day. Step 4 has the fix.
+
+### Decide your session format
+
+`session.serialization` has been readable since Laravel 12.0.0. If the key is missing, the framework falls back to `php`; we measured `null` in the config of a 12 app and the `php` behaviour. Leave it alone during the upgrade (step 5 explains why).
+
+### Move webhook exclusions where both versions read them
+
+`withoutMiddleware([VerifyCsrfToken::class])` on a route is the exclusion that breaks (step 3). The `bootstrap/app.php` helper works on 12 and, as a deprecated alias, on 13:
+
+```php title="bootstrap/app.php"
+->withMiddleware(function (Middleware $middleware): void {
+    $middleware->validateCsrfTokens(except: ['webhooks/*']);
+})
+```
+
+In the lab, both `validateCsrfTokens(except: [...])` and the new `preventRequestForgery(except: [...])` let the URL through on 13.44.1. On 12 only the old name exists. Use the old one now, and rename it after the bump.
+
+### Grep for what is about to change
+
+```bash
+rg -n "VerifyCsrfToken|ValidateCsrfToken|array_first|array_last|exceptionOccurred|QueueBusy|pagination::(default|simple-default)" app routes bootstrap config tests resources
+```
+
+## Step 2: bump the packages
+
+The guide lists these dependency changes:
+
+| Package | Target |
+|---|---|
+| `laravel/framework` | `^13.0` |
+| `laravel/tinker` | `^3.0` |
+| `laravel/boost` | `^2.0` |
+| `phpunit/phpunit` | `^12.0` |
+| `pestphp/pest` | `^4.0` |
+
+The framework's own `composer.json` moved from `"php": "^8.2"` to `"php": "^8.3"`; we read that from the vendor folder of each app. If production still runs PHP 8.2, that is your first task, not the framework.
+
+`inertiajs/inertia-laravel` 3.x requires `laravel/framework: ^11.35|^12.0|^13.0` in its `composer.json`. Our scratch Laravel 12.75 app ran Inertia 3 fine, and the lab runs it on 13.44. If you are still on Inertia 2, do [that upgrade](/upgrade-inertia-2-to-3) in its own PR before this one. Two small PRs beat one big one.
+
+<Callout type="tip" title="Let Boost do the dull part">
+
+The guide says that with Laravel Boost `^2.0` installed on a Laravel 12 app, the `/upgrade-laravel-v13` slash command walks your AI assistant through the upgrade. Treat it as a first pass. The steps below are what you check afterwards. See [Laravel Boost for Vue](/laravel-boost-vue) for the setup.
+
+</Callout>
+
+## Step 3: request forgery protection
+
+This is the only item the guide rates **High** for behaviour. Laravel 13 renames the CSRF middleware to `PreventRequestForgery` and adds a first check on the browser's `Sec-Fetch-Site` header. `VerifyCsrfToken` and `ValidateCsrfToken` stay as deprecated children.
+
+Here is what each request did in our probes, with a CSRF-protected `web` route and no token unless stated:
+
+| Request | Laravel 12.75.0 | Laravel 13.44.1 |
+|---|---|---|
+| POST, no token, no header | 419 | 419 |
+| POST with `Sec-Fetch-Site: same-origin`, no token | 419 | **200** |
+| POST with `Sec-Fetch-Site: same-site`, no token | 419 | 419 (200 after `allowSameSite()`) |
+| POST cross-site with a valid token | 200 | 200 |
+| Route using `withoutMiddleware([VerifyCsrfToken::class])` | 200 | **419** |
+| Route using `withoutMiddleware([PreventRequestForgery::class])` | 419 (class does not exist) | 200 |
+| `originOnly` mode, cross-site, valid token | n/a | **403** |
+
+### Why the old exclusion stops working
+
+`Router::resolveMiddleware()` drops a middleware when it is a *subclass* of an excluded class. In 13, `VerifyCsrfToken` extends `PreventRequestForgery`. Excluding the parent also removes the child. Excluding the child leaves the parent running. So the webhook route that Stripe, a payment provider or your own cron hits goes from open to 419, and nothing in your test suite notices.
+
+```php title="routes/web.php"
+use Illuminate\Foundation\Http\Middleware\PreventRequestForgery;
+
+Route::post('/webhooks/payments', PaymentWebhookController::class)
+    ->withoutMiddleware([PreventRequestForgery::class]);
+```
+
+Better still, as the docs suggest, put webhook routes outside the `web` group so they never meet the middleware at all.
+
+<Callout type="gotcha" title="Your tests skip CSRF, so they cannot catch this">
+
+The middleware returns early when the app is running unit tests: a console process with the `testing` environment. Our first probe confirmed it: a POST with no token returned 200 under `testing`. To test the real thing, swap the environment inside the test:
+
+```php
+it('rejects a form POST with no token', function () {
+    $this->app->instance('env', 'production');
+
+    $this->post('/profile')->assertStatus(419);
+});
+```
+
+Add one such test per webhook URL that must stay open, and one for a normal form that must stay closed.
+
+</Callout>
+
+### What changes for a Vue front end
+
+An Inertia form in a browser sends `Sec-Fetch-Site: same-origin` on its own, so on 13 a normal in-app request passes the first check without a token. The old token path remains as a fallback: the docs say the header is only sent over secure connections, and older browsers skip it. We measured two side effects you should know about:
+
+- With the default settings, the `XSRF-TOKEN` cookie that Axios reads is still set on `web` responses. With `originOnly: true` it is not.
+- `originOnly: true` answers a failed check with **403**, not 419. If your app has a "page expired, reload" handler keyed on 419, it will never fire in that mode. Handle both, or leave origin-only mode off until you have.
+
+```php title="bootstrap/app.php"
+->withMiddleware(function (Middleware $middleware): void {
+    $middleware->preventRequestForgery(
+        except: ['webhooks/*'],
+        allowSameSite: false, // true only if a sibling subdomain posts to you
+    );
+})
+```
+
+If you use [Sanctum for a Vue SPA](/laravel-sanctum-vue-spa), the cookie handshake is unchanged; re-run your login test with the production-environment trick above.
+
+## Step 4: cache payloads that feed Inertia props
+
+With `serializable_classes` set to `false`, PHP's `unserialize()` is told to build no objects. Anything that was an object comes back as `__PHP_Incomplete_Class`. We probed an array store built with serialization on, and the real file store through the cache facade:
+
+| `serializable_classes` | A plain object | `User::get()` (Eloquent collection) |
+|---|---|---|
+| `false` | `__PHP_Incomplete_Class` | `__PHP_Incomplete_Class` |
+| `[Collection::class]` | n/a | Collection is real, each model is `__PHP_Incomplete_Class` |
+| `[Collection::class, User::class]` | n/a | Works |
+| `[Cart::class]` | Works | n/a |
+| `true` | Works | not run |
+| Key missing (`null`) | Works | not run |
+
+Arrays and scalars survived every setting. The default `array` cache store in tests has `serialize` set to `false`, so a test suite on that store never unserializes anything and stays green while production breaks.
+
+The file store on 12.75.0 and on 13.44.1 returned `__PHP_Incomplete_Class` for a cached object once the key was `false`. An *absent* key means `null`, and `null` keeps the old behaviour, so an old `config/cache.php` without the key is unaffected until you add it.
+
+For Vue props the clean fix is to cache what you send anyway: plain arrays.
+
+```php title="app/Http/Controllers/DashboardController.php"
+$stats = Cache::remember('dashboard-stats', 300, fn () => [
+    'users' => User::count(),
+    'recent' => User::latest()->take(5)->get(['id', 'name'])->toArray(),
+]);
+
+return Inertia::render('Dashboard', ['stats' => $stats]);
+```
+
+In the lab, an Inertia route with exactly this code rendered `stats.users` and the first recent user on both versions, with the lock on and the second request served from the file cache. If you really do cache a model or collection, list *both* the collection class and the model class, as the third column shows. `true` restores the old allow-everything behaviour, which is also what the option was meant to stop. Use it as a bridge, not a destination.
+
+## Step 5: sync the config files by hand
+
+Do not copy the 13 skeleton's `config/` folder over yours. We compared the Laravel 12.75 skeleton with a fresh Laravel 13.45 one. The differences that matter:
+
+| File | What changed | Does it matter? |
+|---|---|---|
+| `config/session.php` | New `'serialization' => 'json'` | **Yes**: all sessions die |
+| `config/cache.php` | New `'serializable_classes' => false` | **Yes**: see step 4 |
+| `config/logging.php` | `days` renamed `max_files`; new `monthly` channel | Minor, see below |
+| `app/Models/User.php` | `#[Fillable]` and `#[Hidden]` attributes instead of properties | No |
+| `bootstrap/app.php` | `shouldRenderJsonWhen(...)` added | Optional |
+| `composer.json` | PHP `^8.3`, tinker `^3.0`, new `dev` script | Per step 2 |
+| New files | `.npmrc` (`ignore-scripts=true`), `AGENTS.md`, `CLAUDE.md` | Optional |
+
+### Sessions: the one that logs everyone out
+
+We stored the same object with `php` and `json` serialization. `php` gave back the object; `json` gave back `['items' => 2, 'label' => 'cart']`, a plain array. And a session written by the `php` handler could not be read by the `json` one: the key we stored (`user_id`) came back `null`. That is the "everyone is logged out" effect the guide warns about.
+
+If your sessions hold only scalars and arrays, the switch is safe once you accept one forced re-login, and it is the better setting. Choose a quiet hour, change the value, announce nothing, move on.
+
+### Cache prefixes and cookie names
+
+Only apps *without* their own `prefix` or `cookie` lines are affected, because values in your config file beat the framework's fallbacks. We evaluated the framework's fallback files for two app names:
+
+| Setting | App name | Laravel 12.75.0 | Laravel 13.44.1 |
+|---|---|---|---|
+| Cache prefix | `My Vue App` | `my_vue_app_cache_` | `my-vue-app-cache-` |
+| Redis prefix | `My Vue App` | `my_vue_app_database_` | `my-vue-app-database-` |
+| Session cookie | `My Vue App` | `my_vue_app_session` | `my_vue_app_session` |
+| Session cookie | `MyVueApp` | `myvueapp_session` | `my_vue_app_session` |
+
+Two honest notes. The cache and Redis rows match the guide. The session cookie row does not quite: the guide's example shows a hyphenated `-session` name, but the 13.44.1 fallback file we ran builds it with `Str::snake()` and an underscore, so only CamelCase app names change. Either way, pin `CACHE_PREFIX`, `REDIS_PREFIX` and `SESSION_COOKIE` in `.env` and the question goes away.
+
+### Logging
+
+On 13, the daily channel reads `max_files` first and falls back to `days`. In our probe `days => 3` kept 3 files on both versions; `max_files => 5` kept 5 on 13 and was ignored on 12 (it kept the default of 7). No action needed, unless you rename the key on 12 and expect it to work.
+
+## Step 6: the database, queue and routing items
+
+Most of these are rated Low, and for good reason. Here is how each one behaved, so you can skip the ones your app never touches.
+
+### Global scopes inside a nested where
+
+```php
+User::query()
+    ->where(fn ($q) => $q->withoutGlobalScope('active'))
+    ->pluck('name');
+```
+
+With an `active` global scope and one active and one inactive user, Laravel 12.75 returned `['Ada']`. Laravel 13.44.1 returned `['Ada', 'Ghost']`: the scope removal inside the closure now applies to the whole query. If you meant that, great. If it was dead code that happened to do nothing, it now returns rows it used to hide. Calling `withoutGlobalScope('active')` on the outer builder gave `['Ada', 'Ghost']` on both versions.
+
+### Jobs with models
+
+A job holding a collection of Eloquent models, serialized and restored: with `with('posts')` the relation was **not** loaded after restoring on 12.75 and **was** loaded on 13.44.1. That is a free win for most queue code. It only hurts if a job relied on the relation being absent.
+
+### MySQL, in two lines
+
+- A joined `DELETE` with `orderBy` and `limit` compiled to SQL *without* those clauses on 12.75 and *with* them on 13.44.1. The guide warns that MySQL, and MariaDB before 11.8.1, may refuse that syntax, so a delete that used to run unbounded can now throw. We checked the compiled SQL, not a live server.
+- `upsert()` with an empty `uniqueBy` array throws `InvalidArgumentException` on 13 before any SQL runs. On 12 the call went on to the connection.
+
+### Routing and the container
+
+- A domain route registered **after** a catch-all (`/{any}`) now wins for a matching host: `acme.example.test/dashboard` answered `tenant:acme` on 13 and `catch-all` on 12. Check multi-tenant apps.
+- `app()->call(fn (?Carbon $date = null) => $date)` returns `null` on 13 and a `Carbon` instance on 12.
+
+### Events and listeners
+
+| 12.x | 13.x |
+|---|---|
+| `JobAttempted::$exceptionOccurred` (bool) | `JobAttempted::$exception` (`?Throwable`) |
+| `QueueBusy::$connection` | `QueueBusy::$connectionName` |
+
+Both renames reproduced exactly. Monitoring code that logs queue health is the usual victim.
+
+### Models
+
+- Creating a model while it boots (for example `(new static)->getTable()` inside `boot()`) throws `LogicException` on 13 and worked on 12.
+- A custom `MorphPivot` subclass now infers a **plural** table: `gu13_tagging` became `gu13_taggings`. Set `$table` if you relied on the singular.
+
+### The small stuff
+
+| Item | Laravel 12.75.0 | Laravel 13.44.1 |
+|---|---|---|
+| `Js::from('café')` in a Blade root view | `'caf\u00e9'` | `'café'` |
+| Default password reset mail subject | Reset Password Notification | Reset your password |
+| Bootstrap pagination views | `pagination::default` | `pagination::bootstrap-3` |
+| `Str::createUuidsUsing()` in a test | survives into the next test | reset between tests |
+
+If you render pagination in Vue, the pagination row is irrelevant to you. If a test asserts the old reset subject, it fails with a clear message.
+
+### The `array_first()` trap
+
+Laravel 13 depends on `symfony/polyfill-php85`, which defines global `array_first()` and `array_last()` on PHP below 8.5. We declared our own `array_first()` in a helper file loaded after Composer's autoloader and got `Cannot redeclare function array_first()`. Our Laravel 12.75 scratch app already had the same polyfill installed, so the fatal reproduced there too: it comes from your lockfile, not the major version. Rename your helper, or use `Arr::first()`, which accepts a callback.
+
+## What looked scary and was not
+
+| Item | What we saw |
+|---|---|
+| `$fillable` and `$hidden` properties | Still work on 13. The attributes are optional. |
+| `validateCsrfTokens(except: [...])` | Still works on 13 as a deprecated alias |
+| Old `config/cache.php` with no `serializable_classes` | Same behaviour as before |
+| Old `config/session.php` with no `serialization` key | Still `php` serialization |
+| A published `prefix` or `cookie` in your config | Wins over the new fallbacks (the guide's own wording; we did not re-run this one) |
+| `days` in the `daily` log channel | Still honoured |
+
+## Try it yourself
+
+<TryIt title="Find your webhook bug in two minutes">
+
+Add this to a Pest file, point it at one of your real webhook URLs, and run it on 12 and then on 13:
+
+```php
+it('keeps the payment webhook open', function () {
+    $this->app->instance('env', 'production'); // CSRF is skipped while env is "testing"
+
+    $this->postJson('/webhooks/payments', ['type' => 'ping'])
+        ->assertSuccessful();
+});
+```
+
+Green on 12 and red with a 419 on 13 means your exclusion still names `VerifyCsrfToken`.
+
+</TryIt>
+
+## Recap
+
+- Laravel 12 is security-only until 24 February 2027. Plan the upgrade now, and move Inertia first.
+- Flip `serializable_classes` to `false` on 12.53 or later and fix what breaks before you bump.
+- Webhook exclusions must name `PreventRequestForgery` on 13, and your tests only see the problem if they run the middleware for real.
+- Keep `'serialization' => 'php'` until you are ready for a forced re-login.
+- The rest of the guide is a short audit of your own code: grep first, then read only the rows that match.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Why does my Stripe or payment webhook return 419 after upgrading to Laravel 13?', a: 'The route probably uses withoutMiddleware with VerifyCsrfToken. In Laravel 13 that class is a deprecated child of PreventRequestForgery, and the router only removes subclasses of an excluded class, so the parent middleware still runs. Exclude PreventRequestForgery, add the URL to preventRequestForgery(except: [...]) in bootstrap/app.php, or move the route outside the web group.' },
+  { q: 'Why do my feature tests pass if CSRF is broken?', a: 'The CSRF middleware returns early while the app runs unit tests under the testing environment. Set the environment to production inside the test, with $this->app->instance(\'env\', \'production\'), to make it run for real.' },
+  { q: 'Why is my cached Eloquent collection a __PHP_Incomplete_Class?', a: 'The 13 skeleton sets serializable_classes to false, so PHP is told to build no objects when it reads the cache. List the collection class and the model class, or cache arrays (toArray) instead. The option works since Laravel 12.53.0, so you can test it before upgrading.' },
+  { q: 'Will upgrading to Laravel 13 log my users out?', a: 'Not by itself. Sessions only break if you set session.serialization to json while old php-serialized sessions exist. Keep php during the upgrade and switch later, in a quiet hour.' },
+  { q: 'Do I need PHP 8.3 for Laravel 13?', a: 'Yes. The framework package requires PHP ^8.3, and the supported range is 8.3 to 8.5. Laravel 12 supports 8.2 to 8.5.' },
+]} />
+
+## Next steps
+
+- [Upgrade a Laravel 13 + Vue app from Inertia 2 to Inertia 3](/upgrade-inertia-2-to-3), which you can do first
+- [Sanctum for a Vue SPA](/laravel-sanctum-vue-spa), if your login flow depends on the CSRF cookie
+- [Model::shouldBeStrict()](/laravel-model-should-be-strict), to catch silent Eloquent surprises after the bump
+- [Laravel Boost for Vue](/laravel-boost-vue), for the guided upgrade prompts
+
+## Sources
+
+- [Laravel 13 upgrade guide](https://laravel.com/docs/13.x/upgrade)
+- [Laravel 13 release notes and support policy](https://laravel.com/docs/13.x/releases)
+- [Laravel 13 docs: CSRF protection](https://laravel.com/docs/13.x/csrf)
+- [PR #58911: serializable classes value on caches (merged 18 February 2026, Laravel 12.53.0)](https://github.com/laravel/framework/pull/58911)
+- [Source: PreventRequestForgery](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Foundation/Http/Middleware/PreventRequestForgery.php)
+- [Source: Router::resolveMiddleware](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Routing/Router.php)
+- [laravel/laravel: 12.x to 13.x comparison](https://github.com/laravel/laravel/compare/12.x...13.x)

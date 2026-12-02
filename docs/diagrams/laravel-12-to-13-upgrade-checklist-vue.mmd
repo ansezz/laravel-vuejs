@@ -1,0 +1,14 @@
+flowchart TD
+  A["Phase 1: still on Laravel 12.75"] --> B["Set serializable classes to false and fix what breaks"]
+  A --> C["Keep session serialization on php"]
+  A --> D["Move CSRF exclusions into bootstrap app with validateCsrfTokens"]
+  A --> E["Grep for renamed APIs"]
+  B --> F["Phase 2: the bump"]
+  C --> F
+  D --> F
+  E --> F
+  F --> G["PHP 8.3 and composer update"]
+  G --> H["Rename VerifyCsrfToken exclusions to PreventRequestForgery"]
+  H --> I["Phase 3: the audit"]
+  I --> J["Run the probe tests on 13 with env set to production"]
+  J --> K["Sync config by hand, then switch sessions to json on purpose"]
