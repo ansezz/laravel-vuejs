@@ -1,0 +1,16 @@
+flowchart LR
+  A["`**prompt() on laravel-cloud**
+  one gateway key`"] --> B{"`**Model ID starts with
+  anthropic/ or claude-?**`"}
+  B -- "yes" --> C["`**Messages route**
+  /v1/anthropic/v1/messages
+  prefix stripped
+  anthropic + laravel-cloud options`"]
+  B -- "no" --> D["`**Open Responses route**
+  /v1/openai/v1/responses
+  always store: false
+  open-responses + laravel-cloud options`"]
+  C --> E["`**AgentResponse**
+  meta model = the ID
+  you asked for`"]
+  D --> E
