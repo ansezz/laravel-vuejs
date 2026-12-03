@@ -1,0 +1,233 @@
+---
+id: 229
+title: "Laravel whenCounted() and whenAggregated() for Vue props"
+excerpt: "One API resource for the list and the detail page: the count or sum key appears only when the controller asked for it. Naming rules, a null-sum trap, and query counts."
+date: 2026-12-03T16:10:00Z
+snippet: "'orders_count' => $this->whenCounted('orders')"
+categories: [laravel, vuejs]
+tags: [laravel, php, inertia, vuejs]
+---
+Your customers list shows "12 orders" next to each name. The detail page does not need that number, and you do not want to compute it there. So the resource says `'orders_count' => $this->orders_count`, and the detail page quietly ships `orders_count: null`. Your Vue badge renders "null orders". The usual fix is `$this->orders->count()`, which fixes the label and adds one query per row.
+
+Laravel's resource has three small methods for exactly this, and one of them has a trap.
+
+<TLDR
+  audience="Laravel + Vue developers sending Eloquent resources to Inertia list and detail pages"
+  learn={['whenCounted(), whenAggregated() and whenExistsLoaded() leave the key out of the JSON when the controller did not ask for the number', 'How withCount(), withSum() and withExists() names map to the resource call', 'Why a sum over no rows is null, and why the callback you pass never runs for it', 'Why a default of 0 on a missing count is a lie']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 (21 tests, 82 assertions)"
+>
+
+- `'orders_count' => $this->whenCounted('orders')` writes the key only when the model has an `orders_count` attribute. No `withCount('orders')`, no key. In the lab the detail page's JSON had no `orders_count` at all, and the list page had it.
+- `whenAggregated('orders', 'total', 'sum')` reads `orders_sum_total`. `whenExistsLoaded('orders')` reads `orders_exists`, a boolean from `withExists()`. `whenAggregated` arrived in Laravel 10.14.0 ([PR #47417](https://github.com/laravel/framework/pull/47417)); `whenExistsLoaded` and a named `default:` arrived in 11.20.0.
+- A sum over zero rows is `null`, not `0`. The key stays, and a callback passed to `whenAggregated()` is **not called** for `null`. Use `whenHas()` with a callback if you want `0`.
+- Passing a default (`whenCounted('orders', null, 0)`) sends `0` for a count nobody loaded. That is "unknown" dressed up as "none".
+- Reading `$this->orders->count()` in the resource ran 4 queries for 3 customers. `withCount()` plus `whenCounted()` ran 1.
+
+</TLDR>
+
+## Missing, not null
+
+Resources have a special value called `MissingValue`. When a resource field evaluates to it, the key is removed from the output. That is how `whenLoaded('orders')` works, and `whenCounted()`, `whenAggregated()` and `whenExistsLoaded()` are the same idea for the columns that `withCount()`, `withSum()` and `withExists()` add.
+
+| Helper | Looks for | Added by | Since |
+|---|---|---|---|
+| `whenLoaded('orders')` | the loaded relation | `with('orders')` | long ago |
+| `whenCounted('orders')` | `orders_count` | `withCount('orders')` | long ago |
+| `whenAggregated('orders', 'total', 'sum')` | `orders_sum_total` | `withSum('orders', 'total')` | 10.14.0 |
+| `whenExistsLoaded('orders')` | `orders_exists` | `withExists('orders')` | 11.20.0 |
+| `whenHas('revenue')` | any raw attribute | `withSum('orders as revenue', 'total')` | 9.x |
+
+Each one checks the model's attributes, not the database. That is why they cost nothing when the number is not there.
+
+## One resource, two pages
+
+```php title="app/Http/Resources/CustomerResource.php"
+class CustomerResource extends JsonResource
+{
+    public function toArray(Request $request): array
+    {
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'orders_count' => $this->whenCounted('orders'),
+            'orders_sum_total' => $this->whenAggregated('orders', 'total', 'sum'),
+            'has_orders' => $this->whenExistsLoaded('orders'),
+        ];
+    }
+}
+```
+
+The list controller asks for the numbers. The detail controller does not:
+
+```php title="app/Http/Controllers/CustomerController.php"
+public function index()
+{
+    return Inertia::render('Customers/Index', [
+        'customers' => CustomerResource::collection(
+            Customer::query()
+                ->withCount('orders')
+                ->withSum('orders', 'total')
+                ->orderBy('name')
+                ->paginate(20)
+        ),
+    ]);
+}
+
+public function show(Customer $customer)
+{
+    return Inertia::render('Customers/Show', [
+        'customer' => new CustomerResource($customer),
+    ]);
+}
+```
+
+In the lab, the list page's first customer arrived with `orders_count: 3`, and a customer with no orders came back with `orders_count: 0`. The detail page's props had `name` and no `orders_count` or `orders_sum_total` at all. The raw JSON (an API route using the same resource) had no key either, so it is not just an Inertia effect. A paginator works the same way: the lab's `customers.meta.total` and per-row counts were both right.
+
+A detail page that does want the count can add it after the fact. `$customer->loadCount('orders')` made the key appear on the same resource, with no change to the resource.
+
+On the Vue side the missing key becomes an optional property:
+
+```vue title="resources/js/Pages/Customers/Index.vue"
+<script setup lang="ts">
+type Customer = {
+  id: number
+  name: string
+  orders_count?: number
+  orders_sum_total?: number | null
+}
+
+defineProps<{ customers: { data: Customer[] } }>()
+</script>
+
+<template>
+  <li v-for="c in customers.data" :key="c.id">
+    {{ c.name }}
+    <span v-if="c.orders_count !== undefined">{{ c.orders_count }} orders</span>
+  </li>
+</template>
+```
+
+The `?` is the honest type. A resource that always sends the key would let you drop it, and then your detail page needs a separate type.
+
+## How the names line up
+
+The helpers rebuild the attribute name from the arguments. In the lab:
+
+| Eloquent call | Attribute on the model | Resource call |
+|---|---|---|
+| `withCount('orders')` | `orders_count` | `whenCounted('orders')` |
+| `withCount('recentOrders')` | `recent_orders_count` | `whenCounted('recentOrders')` |
+| `withSum('orders', 'total')` | `orders_sum_total` | `whenAggregated('orders', 'total', 'sum')` |
+| `withMax` / `withAvg` / `withMin` | `orders_max_total`, `orders_avg_total`, `orders_min_total` | `whenAggregated('orders', 'total', 'max')` and so on |
+| `withExists('orders')` | `orders_exists` | `whenExistsLoaded('orders')` |
+| `withCount(['orders as paid_orders_count' => ...])` | `paid_orders_count` | `whenCounted('paidOrders')` |
+| `withSum('orders as revenue', 'total')` | `revenue` | `whenHas('revenue')` |
+
+A camelCase relation is snake-cased for you. A constrained count with an alias that ends in `_count` can still be read with `whenCounted()`, as long as the alias is the snake-case relation name plus `_count`. For any other alias (the `revenue` row) `whenAggregated()` will not find it, so reach for `whenHas()`.
+
+<Callout type="tip" title="Detail page needs it later? loadCount()">
+
+`$customer->loadCount('orders')` adds the attribute to an existing model, and the same resource starts sending the key. Same for `loadSum()` and `loadExists()`. You do not need a second resource class.
+
+</Callout>
+
+## The null-sum trap
+
+Say a customer has no orders. `withSum('orders', 'total')` gives `orders_sum_total` of `null`, because SQL's `SUM` over zero rows is `NULL`. The resource keeps the key and sends `null`:
+
+```json
+{ "id": 3, "name": "Linus", "orders_sum_total": null }
+```
+
+The natural fix is a callback that casts it:
+
+```php
+'orders_sum_total' => $this->whenAggregated('orders', 'total', 'sum', fn ($sum) => (float) $sum),
+```
+
+In the lab, for a customer with orders this returned `60.5`. For the customer with none, the callback was never called, and the value stayed `null`. The method returns early when the aggregate is `null`, before it looks at your callback. `whenCounted()` and `whenExistsLoaded()` do the same.
+
+If you want a `0` and still want the key to disappear when nobody asked for the sum, use `whenHas()`, which has no null check:
+
+```php
+'orders_sum_total' => $this->whenHas('orders_sum_total', fn ($sum) => (float) ($sum ?? 0)),
+```
+
+The lab gave `0.0` for the customer with no orders, and no key at all when `withSum()` was never called. You can also leave the `null` alone and write `c.orders_sum_total ?? 0` in Vue. Either is fine.
+
+<Callout type="gotcha" title="A default of 0 says no orders when you mean did not look">
+
+`whenCounted('orders', null, 0)` and the named form `whenCounted('orders', default: 0)` both sent `orders_count: 0` for a customer who has three orders but was loaded without `withCount()`. On a detail page that shows "0 orders" for a customer with orders, that is worse than showing nothing. Leave the default off, and let the key disappear.
+
+</Callout>
+
+## It also saves queries
+
+The alternative everyone writes first is `$this->orders->count()`. It is correct, and it loads the whole relation for every row.
+
+| Resource code | Queries for 3 customers |
+|---|---|
+| `withCount('orders')` and `whenCounted('orders')` | 1 |
+| `$this->orders->count()` | 4 |
+
+With `Model::preventLazyLoading()` on (see [Model::shouldBeStrict()](/laravel-model-should-be-strict)), the second version throws `LazyLoadingViolationException`. The `whenCounted()` version did not. The same query-count win holds for `whenAggregated()`: the sum is part of the first query, not a new one per row.
+
+<Diagram
+  name="laravel-resource-whencounted-whenaggregated-vue"
+  alt="A decision flow for a number on an Inertia resource. If the page does not need it, leave the key out with whenCounted, whenAggregated or whenExistsLoaded and the controller skips withCount. If the list page needs it, call withCount, withSum or withExists in the controller query and the same resource sends the key. If a detail page needs it later, call loadCount on the model. For a sum over no rows the value is null and the callback is skipped; use whenHas for a zero. A default of zero on a missing count would say no orders when the count was never loaded."
+  caption="The controller decides which numbers exist. The resource only reports them."
+/>
+
+## Try it yourself
+
+<TryIt title="Watch a key appear and disappear">
+
+```php
+use App\Http\Resources\CustomerResource;
+use App\Models\Customer;
+
+$plain = (new CustomerResource(Customer::first()))->resolve();
+// keys: id, name
+
+$counted = (new CustomerResource(Customer::withCount('orders')->first()))->resolve();
+// keys: id, name, orders_count
+
+$empty = (new CustomerResource(Customer::withSum('orders', 'total')->doesntHave('orders')->first()))->resolve();
+// orders_sum_total is null, and the key is there
+```
+
+</TryIt>
+
+## Recap
+
+- Use `whenCounted()`, `whenAggregated()` and `whenExistsLoaded()` so one resource serves both the list and the detail page.
+- The controller decides which numbers exist with `withCount()`, `withSum()` and `withExists()`, or adds them later with `loadCount()`.
+- A sum over no rows is `null`, and your callback does not run for it. `whenHas()` can turn it into `0`.
+- Do not pass a default of `0`: it says "none" when it means "not loaded".
+- Type the property as optional in Vue.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'What does whenCounted() return when the count was not loaded?', a: 'It returns a MissingValue, so the key is removed from the resource output. It only checks whether the model has a relation_count attribute, so it never runs a query.' },
+  { q: 'Why is my sum null instead of 0?', a: 'SQL SUM over zero rows is NULL, and withSum() puts that on the model. whenAggregated() returns early for null, so a callback you pass is not called. Use whenHas() with a callback that coalesces, or handle null in your Vue component.' },
+  { q: 'How do I read a custom alias such as revenue?', a: 'whenAggregated() rebuilds the name relation_aggregate_column, so it will not find an alias. Use whenHas(\'revenue\') instead.' },
+  { q: 'Which Laravel version has whenAggregated() and whenExistsLoaded()?', a: 'whenAggregated() arrived in Laravel 10.14.0 and whenExistsLoaded() with the named default parameter in 11.20.0. Both work on Laravel 13.' },
+  { q: 'Can the detail page add a count after the model is loaded?', a: 'Yes. Call loadCount(\'orders\') (or loadSum / loadExists) on the model and the same resource starts sending the key.' },
+]} />
+
+## Next steps
+
+- [Laravel API resources for a Vue client](/laravel-api-resources-vue), the basics of resources and the data envelope
+- [Eager loading with limit() per parent](/laravel-eager-load-limit-per-parent), for the rows themselves, not just the counts
+- [Model::shouldBeStrict()](/laravel-model-should-be-strict), to make a lazy count throw in development
+- [Laravel resources: conditional attributes](https://laravel.com/docs/13.x/eloquent-resources#conditional-attributes), the official reference
+
+## Sources
+
+- [Laravel 13 docs: conditional attributes](https://laravel.com/docs/13.x/eloquent-resources#conditional-attributes)
+- [Laravel 13 docs: aggregating related models](https://laravel.com/docs/13.x/eloquent-relationships#aggregating-related-models)
+- [PR #47417: whenAggregated() (merged 16 June 2023, Laravel 10.14.0)](https://github.com/laravel/framework/pull/47417)
+- [PR #51342: named default parameter (Laravel 11.20.0)](https://github.com/laravel/framework/pull/51342)
+- [PR #52295: whenExistsLoaded() (Laravel 11.20.0)](https://github.com/laravel/framework/pull/52295)
+- [Source: ConditionallyLoadsAttributes](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Http/Resources/ConditionallyLoadsAttributes.php)

@@ -1,0 +1,9 @@
+flowchart TD
+  A["A number on a Vue page, such as orders count or a sum"] --> B{"Does this page need it?"}
+  B -- "No, the detail page" --> C["Controller skips withCount. The resource uses whenCounted and the key is left out."]
+  B -- "Yes, the list page" --> D["Controller calls withCount, withSum or withExists. The same resource sends the key."]
+  B -- "Later, on demand" --> E["Call loadCount on the model. The key appears."]
+  D --> F{"Sum over no rows?"}
+  F -- "Yes" --> G["Value is null and the callback is skipped. Use whenHas for a zero."]
+  F -- "No" --> H["Value is sent as is."]
+  C --> I["A default of zero would say no orders when the count was never loaded."]
