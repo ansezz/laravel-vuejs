@@ -1,0 +1,10 @@
+flowchart TD
+  A["with comments, latest, limit 3"] --> B{"Is the parent a saved model?"}
+  B -- "Yes, lazy loading one post" --> C["Plain LIMIT 3 on that post's comments"]
+  B -- "No, eager loading many posts" --> D["groupLimit: one query for all posts"]
+  D --> E{"Database"}
+  E -- "Postgres, MariaDB, MySQL 8, SQLite 3.25+, SQL Server" --> F["row_number over partition by post_id, keep laravel_row up to 3"]
+  E -- "MySQL 5.7" --> G["User variable fallback, same result"]
+  E -- "SQLite older than 3.25" --> H["Limit silently dropped: every comment loads"]
+  F --> I["Up to 3 newest comments per post"]
+  G --> I

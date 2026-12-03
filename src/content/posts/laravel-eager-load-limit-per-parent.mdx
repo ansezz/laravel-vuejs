@@ -1,0 +1,266 @@
+---
+id: 228
+title: "Laravel eager loading with limit(): N rows per parent"
+seoTitle: "Laravel Eager Load limit() Per Parent (Laravel 11+)"
+excerpt: "with(['comments' => fn ($q) => $q->latest()->limit(3)]) gives every post its own 3 comments since Laravel 11. The SQL, the gotchas, and a Vue example."
+date: 2026-12-03T10:00:00Z
+snippet: "Post::with(['comments' => fn ($q) => $q->latest()->limit(3)])->get()"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+Your blog index shows the 3 newest comments under each post. You eager load them with `->limit(3)`, and most posts come back with no comments at all. So you drop the limit and hydrate 40,000 comments to show 30. Since Laravel 11, the first version just works.
+
+<TLDR
+  audience="Laravel + Vue developers who show 'the latest N' children under each row: comments, orders, activity, photos"
+  learn={['How limit() inside an eager load became per parent in Laravel 11', 'The row_number() window query Laravel runs, per database', 'A paginated Inertia page with 3 comments per post in 3 queries', 'Gotchas: scopes that call limit(), withCount(), no orderBy, old SQLite']}
+  tested="Laravel 13.45.0 · PHP 8.4 · Pest 4.7 · SQLite 3.45 · inertia-laravel 3.5 (13 tests, 66 assertions)"
+>
+
+- `Post::with(['comments' => fn ($q) => $q->latest()->limit(3)])` loads up to 3 newest comments **per post** in one extra query. It used to cap the whole query at 3. The change shipped in Laravel 11.0 ([PR #49695](https://github.com/laravel/framework/pull/49695)).
+- Laravel wraps the eager query in `row_number() over (partition by post_id order by ...)` and keeps rows where `laravel_row <= 3`. `offset()` works too.
+- It works for `hasMany`, `hasOne`, `belongsToMany`, `hasManyThrough` and `morphMany`, in `with()`, `load()` and in a limit baked into the relation.
+- Call `limit()` on the relation. A local scope that calls `limit()` runs on the plain builder and caps the total again. `withCount()` and `has()` ignore the limit.
+
+</TLDR>
+
+## What it is and why most people miss it
+
+Before Laravel 11, an eager load was one `where post_id in (...)` query with your constraints on top. A `limit(3)` capped that whole query, so all 3 rows went to whichever posts sorted first. People added a package, wrote raw SQL, or gave up and loaded everything.
+
+Jonas Staudenmeir's eager-limit package fixed this years ago with window functions. Taylor merged it into core for Laravel 11 in January 2024 ([PR #49695](https://github.com/laravel/framework/pull/49695)), and 11.0 shipped in March 2024. The relationship docs still don't mention it. No new method, no docs section, so most people never noticed that `limit()` changed meaning.
+
+How does Laravel know you are eager loading? `HasOneOrMany::limit()` checks `$this->parent->exists`. Lazy loading starts from a saved post, so you get a plain `LIMIT 3`. Eager loading builds the relation on an empty model, so you get a group limit:
+
+```php title="vendor/laravel/framework/src/Illuminate/Database/Eloquent/Relations/HasOneOrMany.php"
+public function limit($value)
+{
+    if ($this->parent->exists) {
+        $this->query->limit($value);
+    } else {
+        $this->query->groupLimit($value, $this->getExistenceCompareKey());
+    }
+
+    return $this;
+}
+```
+
+## The usual way vs a per-parent limit
+
+Here is the same eager load, run as one global-limit query (what Laravel 10 produced) and as the Laravel 11+ group limit. The lab has 4 posts: A with 5 comments, B with 2, C with none, D with 4.
+
+<CodeCompare before="One global LIMIT (Laravel 10 behaviour)" after="Group limit (Laravel 11+)">
+
+```php title="One IN query, one LIMIT"
+Comment::whereIn('post_id', [$a, $b, $d])
+    ->latest()
+    ->limit(3)
+    ->get();
+
+// select * from "comments" where "post_id" in (1, 2, 4)
+//   order by "created_at" desc limit 3
+// D4, D3, D2: post D got all 3, A and B got none
+```
+
+```php title="app/Http/Controllers/PostController.php"
+Post::with(['comments' => fn ($q) => $q->latest()->limit(3)])
+    ->get();
+
+// select * from (
+//   select *, row_number() over (partition by "comments"."post_id"
+//     order by "created_at" desc) as "laravel_row"
+//   from "comments" where "comments"."post_id" in (1, 2, 3, 4)
+// ) as "laravel_table" where "laravel_row" <= 3 order by "laravel_row"
+// A: A5 A4 A3 · B: B2 B1 · C: none · D: D4 D3 D2
+```
+
+</CodeCompare>
+
+The SQL on the right is copied from the lab's query log. Two queries in total: one for posts, one for comments.
+
+| | Global `LIMIT 3` | Load everything | Group limit (11+) |
+|---|---|---|---|
+| Queries | 2 | 2 | 2 |
+| Comments per post | wrong (0 for most posts) | all of them | up to 3, newest first |
+| Comments hydrated (4 posts, 511 comments) | 3 | 511 | 11 |
+| Extra code | none | `->take(3)` in PHP | none |
+
+That 511 vs 11 is a lab number: we added 500 comments to post C and counted hydrated models with a `Comment::retrieved()` listener.
+
+You can also bake the limit into the relation. Then it is per parent when eager loaded and a plain `LIMIT 3` when lazy loaded. The lab checked both SQL shapes:
+
+```php title="app/Models/Post.php"
+public function latestComments(): HasMany
+{
+    return $this->hasMany(Comment::class)->latest()->limit(3);
+}
+
+Post::with('latestComments')->get();   // row_number() window, 3 per post
+$post->latestComments;                 // select ... limit 3
+```
+
+<Callout type="tip" title="One row per parent? latestOfMany() is still the cleanest">
+
+`hasOne(Comment::class)->latest()` eager loads **every** comment and keeps one per post. In the lab that hydrated 11 comments to show 3. Adding `->limit(1)` or switching to `latestOfMany()` both hydrated 3. Use `latestOfMany()` for "the latest one", because it also works in `whereRelation()` and `has()`. Use `limit(N)` when you need more than one. More in [latestOfMany()](/laravel-latestofmany-has-one-of-many).
+
+</Callout>
+
+## Real-world example: a Vue post list with 3 comments each
+
+A paginated index shows each post with its total comment count and the 3 newest comments. Select only the columns Vue needs, and keep `id` and `post_id` so Eloquent can match the children to their posts.
+
+```php title="app/Http/Controllers/PostController.php"
+use App\Models\Post;
+use Inertia\Inertia;
+
+class PostController
+{
+    public function index()
+    {
+        $posts = Post::query()
+            ->withCount('comments')
+            ->with(['comments' => fn ($q) => $q
+                ->select('id', 'post_id', 'body', 'created_at')
+                ->latest()
+                ->limit(3)])
+            ->latest('id')
+            ->paginate(10);
+
+        return Inertia::render('Posts/Index', [
+            'posts' => $posts->through(fn (Post $post) => [
+                'id' => $post->id,
+                'title' => $post->title,
+                'comments_count' => $post->comments_count,
+                'latest_comments' => $post->comments->map->only('id', 'body'),
+            ]),
+        ]);
+    }
+}
+```
+
+```vue title="resources/js/pages/Posts/Index.vue"
+<script setup lang="ts">
+import { Link } from '@inertiajs/vue3'
+
+type Comment = { id: number; body: string }
+type Post = { id: number; title: string; comments_count: number; latest_comments: Comment[] }
+
+defineProps<{
+  posts: { data: Post[]; links: { url: string | null; label: string; active: boolean }[] }
+}>()
+</script>
+
+<template>
+  <article v-for="post in posts.data" :key="post.id" class="post">
+    <h2>{{ post.title }}</h2>
+
+    <ul v-if="post.latest_comments.length">
+      <li v-for="comment in post.latest_comments" :key="comment.id">{{ comment.body }}</li>
+    </ul>
+    <p v-else>No comments yet.</p>
+
+    <Link v-if="post.comments_count > post.latest_comments.length" :href="`/posts/${post.id}#comments`">
+      See all {{ post.comments_count }} comments
+    </Link>
+  </article>
+</template>
+```
+
+The lab hit this route and asserted the Inertia props: 4 posts, post A with `comments_count` 5 and 3 comments starting at `A5`, post B with 2, post C with none, post D ending at `D2`. The page ran exactly 3 queries: the paginator count, the posts with their counts, and the windowed comments query.
+
+`load()` works the same way after pagination: `$page->load(['comments' => fn ($q) => $q->latest()->limit(1)])` gave each post on the page its own newest comment.
+
+<Diagram
+  name="laravel-eager-load-limit-per-parent"
+  alt="How Laravel handles limit 3 on a relation. If the parent is a saved model, which is lazy loading one post, it adds a plain LIMIT 3. If it is an eager load for many posts, it sets a group limit and runs one query. On Postgres, MariaDB, MySQL 8, SQLite 3.25 and later, and SQL Server, that query uses row_number over a partition by post_id and keeps rows up to 3. On MySQL 5.7 it uses a user-variable fallback with the same result. On SQLite older than 3.25 the limit is silently dropped and every comment loads. Both supported paths return up to 3 newest comments per post."
+  caption="Lazy loading gets LIMIT. Eager loading gets a window function."
+/>
+
+## Gotchas
+
+**Scopes that call `limit()` cap the total again.** A local scope receives the Eloquent builder, not the relation, so its `limit()` never reaches `HasOneOrMany::limit()`. In the lab, `with(['comments' => fn ($q) => $q->recent()])` with `scopeRecent()` calling `latest('id')->limit(3)` returned 3 comments in total, all on post D. Put the `limit()` in the closure or in the relation, not in a scope.
+
+<Callout type="gotcha" title="Always add an orderBy">
+
+The `order by` of your query becomes the `order by` inside `over (...)`. With `$q->limit(3)` and no order, the lab got 3 rows per post, but which 3 is up to the database. Use `latest()`, `orderBy()` or `orderByPivot()`, and add `id` as a tiebreaker if timestamps can repeat.
+
+</Callout>
+
+**`withCount()` and `has()` ignore the limit.** `Post::withCount('latestComments')` counted 5 for post A, not 3, and `Post::has('latestComments', '>=', 4)` matched A and D. Aggregates and existence checks merge your `where` clauses but not the limit. That is usually what you want for "See all 5 comments".
+
+**Other relation types work too.** `belongsToMany` with `orderByPivot('position')->limit(2)` kept 2 tags per post with the pivot intact. `morphMany` and `hasManyThrough` (2 newest comments per author, across their posts) passed the same test.
+
+**Your database decides the SQL.** We checked the compiled SQL for each grammar in Laravel 13.45:
+
+| Database | What runs |
+|---|---|
+| PostgreSQL, MariaDB, MySQL 8.0.11+ | `row_number() over (partition by ...)` |
+| SQL Server | the same window, with a dummy `order by (select 0)` when you set no order |
+| MySQL before 8.0.11 (5.7 is still supported in Laravel 13) | `@laravel_row` user-variable fallback, same rows |
+| SQLite 3.25+ | `row_number()` window |
+| SQLite before 3.25 | group limit removed: **no limit at all**, every child loads |
+
+Laravel 13 requires SQLite 3.26+, so the last row only bites old system SQLite builds in CI images. Check yours with `DB::connection()->getServerVersion()`.
+
+**It still reads every child row of the loaded parents.** The window has to number all comments of those posts before it can keep 3, so a post with 200,000 comments costs more than its 3 rows suggest. An index on `(post_id, created_at)` helps the database sort inside each partition. For huge fan-out, a `latestOfMany()` or a denormalised "last 3" column can be cheaper. Measure with `EXPLAIN` on your real database.
+
+## Try it yourself
+
+<TryIt title="See the window query in tinker">
+
+```php
+use App\Models\Post;
+use Illuminate\Support\Facades\DB;
+
+DB::enableQueryLog();
+
+Post::with(['comments' => fn ($q) => $q->latest()->limit(3)])->take(5)->get();
+
+DB::getQueryLog()[1]['query'];
+// select * from (select *, row_number() over (partition by ...
+```
+
+</TryIt>
+
+## How useful is this?
+
+| | Score |
+|---|---|
+| Time saved per use | ★★★★☆ Replaces a package, raw SQL or "load everything and slice" with one closure |
+| How often you'll reach for it | ★★★★☆ Latest comments, recent orders, last activity, top photos per row |
+| Risk if misused | ★★☆☆☆ No orderBy means random rows; a limit in a scope goes global |
+| **Overall** | **4 / 5**: a free fix you already have if you are on Laravel 11 or later |
+
+## Recap
+
+- Since Laravel 11, `limit()` and `offset()` inside an eager load apply **per parent**, through a `row_number()` window.
+- Lazy loading still gets a plain `LIMIT`, so a limit in the relation definition is safe both ways.
+- Always order the relation; put `limit()` on the relation, never inside a local scope.
+- `withCount()` and `has()` ignore the limit; MySQL 5.7 uses a variable fallback; SQLite before 3.25 drops the limit.
+- One row per parent? `latestOfMany()` is still the better tool.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Do I still need the eloquent-eager-limit package on Laravel 11 or later?', a: 'No. Its code was merged into Laravel 11 (PR #49695). Remove the HasEagerLimit trait and keep calling limit() on the relation.' },
+  { q: 'Why does my eager load with limit(3) return 3 comments in total?', a: 'Either you are on Laravel 10 or older, or the limit() runs inside a local scope or on the base query, which never reaches the relation limit() method. Call it directly on the relation in the with() closure.' },
+  { q: 'Can I paginate the children of each parent?', a: 'Yes, roughly: offset(3)->limit(3) inside the eager load gives rows 4 to 6 per parent. For a real per-post comment pager, load that post’s comments with paginate() on its own page.' },
+  { q: 'Does limit(1) on a hasOne replace latestOfMany()?', a: 'For eager loading, both hydrate one row per parent. latestOfMany() also works with whereRelation() and has(), so prefer it for the latest single row and use limit(N) when you need several.' },
+  { q: 'Is it slow on big tables?', a: 'The database numbers every child row of the loaded parents before filtering. Index (post_id, created_at) and check EXPLAIN. It is still far cheaper than hydrating every child in PHP.' },
+]} />
+
+## Next steps
+
+- [latestOfMany()](/laravel-latestofmany-has-one-of-many), for one latest row per parent that also works in `whereRelation()`
+- [withCount(), withSum() and withExists()](/laravel-withsum-withexists-aggregates), for the "See all 5 comments" number without loading rows
+- [Automatic eager loading](/laravel-automatic-eager-loading), which keeps limited relations per parent too
+- [Pagination with Laravel and Vue](/laravel-vue-pagination)
+
+## Sources
+
+- [PR #49695: Support eager loading with limit (Laravel 11, merged 15 January 2024)](https://github.com/laravel/framework/pull/49695)
+- [Laravel 13 docs: constraining eager loads](https://laravel.com/docs/13.x/eloquent-relationships#constraining-eager-loads)
+- [Laravel 13 docs: supported databases](https://laravel.com/docs/13.x/database#introduction)
+- [Source: HasOneOrMany::limit()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Eloquent/Relations/HasOneOrMany.php)
+- [Source: Grammar::compileGroupLimit()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Query/Grammars/Grammar.php)
+- [Source: MySqlGrammar legacy group limit](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Query/Grammars/MySqlGrammar.php)
+- [Source: SQLiteGrammar group limit version check](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Query/Grammars/SQLiteGrammar.php)
