@@ -1,0 +1,354 @@
+---
+id: 227
+title: "Laravel Go is in beta: what it is, and running it with Vue"
+seoTitle: "Laravel Go beta: what it is, and running it with Vue"
+excerpt: "Laravel Go shipped in beta on 2 December 2026: routing, models, queues and Inertia on Go's net/http. Here's how it maps to Laravel, and a working Vue page."
+date: 2026-12-03T08:45:00Z
+snippet: "laravel new example-app --go"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, release, tooling]
+---
+One day after [Laravel Rust](/laravel-rust-converse-agent-kit), Laravel shipped a second new framework: **Laravel Go**, in beta. If you write Laravel and Vue, the question is simple: is this a Laravel you'd recognise, and does your Vue frontend still fit? We cloned the starter, swapped React for Vue, and shipped a form with a deferred list to find out.
+
+<TLDR
+  audience="Laravel + Inertia + Vue developers who want a straight, tested look at Laravel Go before deciding whether it matters to them"
+  learn={['What Laravel Go is, and how it differs from Laravel Rust', 'How routes, validation, models, queues and Inertia map from Laravel PHP to Go', 'How to swap the React starter for Vue (with the exact files we changed)', 'What beta means here, and how it runs on Laravel Cloud']}
+  tested="Go 1.27.3 · go.laravel.com v0.1.1 · laravel/go starter v0.1.1 (commit 37f2331) · SQLite · Node 22.19 · Vue 3.5.47 · @inertiajs/vue3 3.11.0. We swapped the starter's React frontend for Vue, then ran go vet, five go tests (including AssertInertia against a .vue page and a validation redirect), vue-tsc, npm run build, the compiled binary with migrate, and a headless Chrome pass: validation error, submit, flash message, deferred list. We did not run the Laravel CLI installer, Postgres, Reverb or live props, or Laravel Cloud."
+>
+
+- **Laravel Go** is a new open-source, full-stack Go framework from Laravel, in **beta** since **2 December 2026** (starter [v0.1.0](https://github.com/laravel/go/releases/tag/v0.1.0), now [v0.1.1](https://github.com/laravel/go/releases/tag/v0.1.1)). It is built on Go's standard `net/http`, needs **Go 1.27+**, and is not a port of your PHP app.
+- The concepts carry over: `routes/web.go`, typed form structs with `Rules()`, generic models with `With` eager loading, migrations as Go functions, queued jobs, mail, broadcasting, workflows, and `go test` with `tests.New(t)`.
+- **Inertia is built in.** The starter ships React, but `inertia.Render` doesn't care. We swapped in `@inertiajs/vue3` with a handful of small file changes, and deferred props, the `<Form>` component, validation errors and flash data all worked.
+- **Beta means it:** releases before 1.0 may break APIs. Laravel PHP stays fully maintained, so nothing changes for your current app.
+
+</TLDR>
+
+## What shipped on 2 December
+
+Taylor Otwell's post [Introducing Laravel Go](https://laravel.com/blog/introducing-laravel-for-go) went up at **18:08 UTC on 2 December 2026**. Two repos carry the code:
+
+| Repo | What it is | Versions |
+|---|---|---|
+| [laravel/go](https://github.com/laravel/go) | The application starter (what `laravel new --go` downloads) | [v0.1.0](https://github.com/laravel/go/releases/tag/v0.1.0) on 2 Dec 17:55 UTC, [v0.1.1](https://github.com/laravel/go/releases/tag/v0.1.1) on 3 Dec 01:44 UTC |
+| [laravel/go-framework](https://github.com/laravel/go-framework) | The framework, imported as `go.laravel.com` | Tags `v0.1.0` and `v0.1.1` |
+
+Both are MIT licensed. Patch 0.1.1 requires `go.laravel.com v0.1.1`, switches the dev watcher from nodemon to [Air](https://github.com/air-verse/air) so a compile error no longer takes the dev server down ([#54](https://github.com/laravel/go/pull/54)), and fixes two code examples in the bundled agent skills ([#52](https://github.com/laravel/go/pull/52), [#53](https://github.com/laravel/go/pull/53)).
+
+## Laravel Go vs Laravel Rust (and PHP)
+
+The post is clear that Go is not a copy of the Rust syntax. It aims for the same capabilities "while embracing Go's philosophy of simplicity". Here is the trade-off as Laravel describes it:
+
+| | Laravel PHP | Laravel Rust | Laravel Go |
+|---|---|---|---|
+| Status | Stable, weekly releases | Beta (since 1 Dec) | Beta (since 2 Dec) |
+| Style | Expressive, dynamic | More "magic" syntax and macros | Plain, idiomatic Go |
+| Speed | Baseline | About 18× PHP in [Laravel's benchmark](https://laravel.com/blog/laravel-rust-benchmark) | "An order-of-magnitude jump" over PHP, close to Rust (no Go benchmark published yet) |
+| Build | No compile step | Slow (median ~3 min cold build on Cloud) | "Super fast" compiles, per the post |
+
+Laravel Go runs every request on its own goroutine, so a handler waiting on a slow query or an AI API call doesn't block anything else. Two more design choices stand out. Your app is a plain `http.Handler`, and `*web.Request` embeds the standard `*http.Request`, so ordinary Go handlers and middleware plug in. Dependencies are wired once in `services/services.go` and read with `services.From(ctx)`, instead of a dynamic container.
+
+<Callout type="heads-up" title="your PHP app is not on a clock">
+
+Laravel PHP is not going anywhere. [Taylor's letter](https://laravel.com/blog/a-letter-to-the-laravel-community) from 1 December says weekly releases continue and both new frameworks are developed in parallel. Laravel Go is for new Go services, not a migration target for your Laravel 13 app.
+
+</Callout>
+
+## How Laravel concepts map to Go
+
+If you know Laravel, you can read a Laravel Go app on day one. The names moved, the ideas didn't:
+
+| You know (Laravel 13) | In Laravel Go | Note |
+|---|---|---|
+| `routes/web.php`, `Route::get()` | `routes/web.go`, `route.Get()` | Named routes, groups, middleware, route model binding via `model.FromRoute[T]` |
+| Controllers | `handlers/` packages, `func(r *web.Request) *web.Response` | Inline closures work too |
+| Form requests | A struct plus a `Rules()` method, `r.Validate[T]()` | Fields referenced by pointer, so a typo fails to compile |
+| Eloquent models | Plain structs, `model.Query[T]()` | Relations via a `model:"has_many"` tag. No lazy loading: you `With()` what you need |
+| Migrations | Go functions in `database/migrations/` | Compiled into the binary, same fluent schema builder |
+| `ShouldQueue` jobs | A struct with `Handle(ctx context.Context) error` | `queue:"model"` stores only the ID, like `SerializesModels` |
+| `Inertia::render`, `Inertia::defer` | `inertia.Render`, `inertia.Defer` | Plus live props, polling, flash, SSR |
+| `php artisan` | `laravel <command>` or `./app <command>` | `migrate`, `route:list`, `make:job`, `queue:work` |
+| Pest / PHPUnit | `go test` with `tests.New(t)` | In-memory app, `AssertInertia`, `AssertProp`, `AssertDatabaseHas` |
+| Reverb | A Reverb server written in Go | `laravel reverb:start` locally, managed Reverb on Cloud |
+
+Go-only extras in the post: `task.Run` for concurrent work with cancellation, durable **workflows** that can `Sleep` for days on your queue workers, in-process ticks, and automatic OpenTelemetry tracing.
+
+## Before and after: storing a post
+
+Same feature, both frameworks. The Go version is the handler we ran in the lab:
+
+<CodeCompare before="Laravel 13 (PHP)" after="Laravel Go">
+
+```php title="app/Http/Controllers/PostController.php"
+public function store(StorePostRequest $request): RedirectResponse
+{
+    // StorePostRequest::rules(): ['title' => 'required|max:255|unique:posts', 'body' => 'required']
+    Post::create($request->validated());
+
+    return to_route('posts.index')->with('status', 'Post published.');
+}
+```
+
+```go title="handlers/posts/posts.go"
+type StorePost struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+func (f *StorePost) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Title, rule.Required, rule.Max(255), model.Unique[models.Post]()),
+		rule.Field(&f.Body, rule.Required),
+	)
+}
+
+func Store(r *web.Request) *web.Response {
+	form, err := r.Validate[StorePost]()
+	if err != nil {
+		return web.Fail(err) // back with errors for browsers, 422 JSON for APIs
+	}
+
+	post := models.Post{Title: form.Title, Body: form.Body}
+	if err := model.Create(r, &post); err != nil {
+		return web.Fail(err)
+	}
+
+	r.Session().Flash("status", "Post published.")
+
+	return web.RedirectRoute("posts.index")
+}
+```
+
+</CodeCompare>
+
+The Go side is longer, and every error is a value you handle. In exchange, `r.Validate[StorePost]()` binds and type-checks the payload, and `&f.Title` means a renamed field breaks the build, not production.
+
+## Inertia and Vue on Laravel Go
+
+This is the part Vue developers care about. The [Inertia guide](https://laravel.com/go/docs/inertia) says handlers can render "a React, Vue, or Svelte page component", and new apps come set up with React, TypeScript, Tailwind and Vite Plus. We found no Vue option in the installation docs as of 3 December, so we swapped it in by hand.
+
+<Diagram name="laravel-go-inertia-vue-request" alt="A Vue page built with Inertia 3 requests /posts. Go's net/http serves it on its own goroutine, passes it through the web middleware (session, CSRF, auth, Inertia) and into the posts.Index handler. The handler calls inertia.Render with a deferred posts prop and returns HTML containing the data-page JSON. The Vue page then makes a partial reload for posts, and the handler runs model.Query for Post against Postgres, MySQL, MariaDB or SQLite." caption="First visit returns the page shell; the deferred posts arrive in a partial reload." />
+
+### The handler: render a page with a deferred prop
+
+```go title="handlers/posts/posts.go"
+func Index(r *web.Request) *web.Response {
+	posts := model.Query[models.Post]().Latest("created_at").Limit(20)
+
+	return inertia.Render("Posts/Index", inertia.Props{
+		"posts": inertia.Defer(posts.Get),
+	})
+}
+```
+
+```go title="routes/web.go"
+route.Get("/posts", posts.Index).Name("posts.index")
+route.Post("/posts", posts.Store).Name("posts.store")
+```
+
+`inertia.Defer` takes the query's `Get` method as a value. The first visit returns the page without `posts`, and Inertia fetches it in a partial reload. We checked both responses with `curl`: the first lists `"deferredProps":{"default":["posts"]}`, the partial reload returns the rows.
+
+### Swap React for Vue in the starter
+
+```bash
+npm uninstall @inertiajs/react @vitejs/plugin-react react react-dom @types/react @types/react-dom
+npm install @inertiajs/vue3@^3.11.0 @inertiajs/vite@^3.11.0 vue @vitejs/plugin-vue
+npm install -D vue-tsc
+```
+
+```ts title="resources/js/app.ts"
+import '../css/app.css';
+import { createInertiaApp } from '@inertiajs/vue3';
+
+void createInertiaApp({
+    serverHead: true,
+    progress: {
+        color: '#F53003',
+    },
+});
+```
+
+```ts title="vite.config.ts"
+import vue from '@vitejs/plugin-vue'; // [!code ++]
+import react from '@vitejs/plugin-react'; // [!code --]
+
+// in plugins:
+laravel({
+    input: ['resources/css/app.css', 'resources/js/app.ts'], // [!code ++]
+    input: ['resources/css/app.css', 'resources/js/app.tsx'], // [!code --]
+}),
+inertia(),
+vue(), // [!code ++]
+react(), // [!code --]
+```
+
+The root view is a Go template, so this one is a diff:
+
+```diff title="resources/views/app.html"
+-        {{viteReactRefresh}}
+-        {{vite "resources/js/app.tsx" (print "resources/js/pages/" .Component ".tsx")}}
++        {{vite "resources/js/app.ts" (print "resources/js/pages/" .Component ".vue")}}
+         {{.Head}}
+```
+
+Then rename `resources/js/pages/*.tsx` to `.vue` (the starter has `Welcome` and `Error`), drop `"jsx": "react-jsx"` from `tsconfig.json`, include `resources/js/**/*.vue`, and add a `*.vue` module declaration. The starter's Welcome page uses a WebGPU terrain (`vgpu`); we replaced it with a plain Vue page and removed the `wgslVitePlugin()` from Vite.
+
+### The Vue page
+
+Nothing here knows the server is Go. It is a normal Inertia 3 page:
+
+```vue title="resources/js/pages/Posts/Index.vue"
+<script setup lang="ts">
+import { Deferred, Form, usePage } from '@inertiajs/vue3';
+import { computed } from 'vue';
+
+type Post = { id: number; title: string; body: string; created_at: string };
+
+defineProps<{ posts?: Post[] }>();
+
+const page = usePage<{ status: string | null }>();
+const status = computed(() => page.props.status);
+</script>
+
+<template>
+    <main class="mx-auto max-w-xl space-y-6 p-8">
+        <p v-if="status" class="rounded bg-emerald-50 p-3 text-emerald-800">{{ status }}</p>
+
+        <Form action="/posts" method="post" reset-on-success #default="{ errors, processing }" class="space-y-3">
+            <input name="title" placeholder="Title" class="w-full rounded border px-3 py-2" />
+            <p v-if="errors.title" class="text-sm text-red-600">{{ errors.title }}</p>
+
+            <textarea name="body" placeholder="Body" class="w-full rounded border px-3 py-2" />
+            <p v-if="errors.body" class="text-sm text-red-600">{{ errors.body }}</p>
+
+            <button type="submit" :disabled="processing">Publish</button>
+        </Form>
+
+        <Deferred data="posts">
+            <template #fallback>
+                <p>Loading posts…</p>
+            </template>
+
+            <article v-for="post in posts" :key="post.id" class="border-b py-3">
+                <h2 class="font-semibold">{{ post.title }}</h2>
+                <p>{{ post.body }}</p>
+            </article>
+        </Deferred>
+    </main>
+</template>
+```
+
+`status` comes from the starter's shared props (`bootstrap/app.go` shares `name` and the session's `status`). In headless Chrome, an empty submit showed "The title field is required", a valid submit redirected with "Post published.", and the deferred list rendered the new row. `vue-tsc` was clean, and the production build's main JS chunk was 200 KB (67 KB gzipped).
+
+<Callout type="tip" title="the Go test helpers understand .vue">
+
+`AssertInertia("Posts/Index")` also checks that a page file exists in `resources/js/pages`. The framework looks for `.tsx`, `.jsx`, `.ts`, `.js`, `.vue` and `.svelte`, so your Vue pages are checked too. The error message suggests `.tsx`; ignore that.
+
+</Callout>
+
+Live props work over Laravel Echo and need Inertia's client 3.11 or later. The docs show React (`@inertiajs/react/echo`); `@inertiajs/vue3` 3.11 ships an `./echo` export too. We did not wire Reverb, so treat that as untested.
+
+## Getting started
+
+From the [installation guide](https://laravel.com/go/docs/installation). You need Go 1.27+, Node.js and Git:
+
+<Steps>
+
+1. **Install the new Laravel CLI.** `curl -fsSL https://laravel.com/install.sh | sh` (PowerShell has its own one-liner). It installs to `~/.laravel/bin`. If Herd or the old Composer installer also gives you a `laravel` command, check `laravel --version` starts with "Laravel CLI".
+2. **Create the app.** `laravel new example-app --go`. It downloads the starter, writes `.env`, sets `APP_KEY`, installs frontend dependencies and compiles. The Go module is always called `app`.
+3. **Pick a database.** Postgres is the default (`DATABASE_URL=postgres://postgres@127.0.0.1/laravel`). For SQLite, swap `postgres.Driver` for `sqlite.Driver` in `bootstrap/app.go`, run `go mod tidy`, and set `DATABASE_URL=sqlite:storage/database.sqlite`. Then `laravel migrate`.
+4. **Run it.** `laravel dev` starts the app, a queue worker and Vite. Visit `http://127.0.0.1:8000`.
+5. **Ship a binary.** `npm run build && go build -o app . && ./app`. Health checks answer at `/up`.
+
+</Steps>
+
+We skipped the CLI and cloned [laravel/go](https://github.com/laravel/go) directly, which is the same starter. SQLite worked exactly as documented.
+
+<TryIt title="Prove the stack with go test in 2 minutes">
+
+Add this next to the starter's `tests/feature/welcome_test.go`, with the handler and Vue page above:
+
+```go title="tests/feature/posts_test.go"
+package feature_test
+
+import (
+	"net/url"
+	"testing"
+
+	"go.laravel.com/db"
+
+	"app/tests"
+)
+
+func TestAPostCanBePublished(t *testing.T) {
+	client := tests.New(t)
+
+	client.Post("/posts", url.Values{
+		"title": {"Hello from Go"},
+		"body":  {"Laravel conventions, compiled."},
+	}).AssertRedirect("/posts")
+
+	client.AssertDatabaseHas("posts", db.Values{"title": "Hello from Go"})
+}
+
+func TestATitleIsRequired(t *testing.T) {
+	client := tests.New(t)
+
+	client.From("/posts").Post("/posts", url.Values{"body": {"No title"}}).
+		AssertRedirectBackWithErrors("title")
+}
+```
+
+Run `go test ./...`. No server, no browser: `tests.New(t)` boots the app in memory and refreshes the database.
+
+</TryIt>
+
+## Laravel Cloud and deployment
+
+You can run the compiled binary on your own servers ([deployment guide](https://laravel.com/go/docs/deployment)) or on [Laravel Cloud](https://laravel.com/cloud/go). The Cloud page for Go says it reads `go.mod`, finds your `main` (even in `cmd/`), builds the binary with no Dockerfile, and wakes scale-to-zero apps in a median of 500 ms.
+
+For Laravel Go apps, the queues guide adds a `cloud` connection for Cloud's managed queues (`QUEUE_CONNECTION=cloud`), with failed jobs kept in the Cloud dashboard. That is more than a generic Go app gets: the 1 December [overview](https://laravel.com/blog/laravel-rust-and-laravel-cloud-for-every-framework) says other Go apps use worker clusters. Put `./app migrate --force` in your deploy commands.
+
+## Beta status and who should care
+
+<Callout type="gotcha" title="0.x means breaking changes are allowed">
+
+The docs open with: "Laravel for Go is currently in beta. Releases before 1.0 may include breaking changes to APIs and configuration." The upgrade guide promises that patch releases (like 0.1.1) never require changes, but a minor (0.2.0) may. `go get -u` jumps minors, so read the upgrade guide first.
+
+</Callout>
+
+- **Worth a look now:** teams that already run Go services and miss Laravel's batteries (auth, queues, mail, Inertia), and Laravel teams that need a fast, low-memory service next to their PHP app.
+- **Worth waiting for 1.0:** anything you can't afford to refactor when 0.2 lands.
+- **Not affected:** your Laravel 13 + Inertia + Vue app. Keep shipping it.
+
+Every new app also ships agent skills (`.agents/skills/`, `AGENTS.md`, `CLAUDE.md`) for routing, models, Inertia, queues and testing. Two of them were already corrected in 0.1.1, which tells you how young this is.
+
+## Recap
+
+- Laravel Go is a new full-stack Go framework from Laravel, in beta since 2 December 2026 (starter v0.1.1, `go.laravel.com` v0.1.1, Go 1.27+).
+- It maps Laravel's ideas onto idiomatic Go: routes, typed validation, generic models, migrations in the binary, jobs, workflows, `go test`.
+- Inertia is first-class. The starter is React, but Vue works after a small swap. We ran a `<Form>` plus deferred props end to end.
+- Laravel Cloud builds Go from `go.mod`, and Laravel Go apps get managed queues.
+- It is 0.x. Laravel PHP stays the stable, fully maintained path.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Can I use Vue instead of React with Laravel Go?', a: 'Yes. The Inertia guide says handlers render React, Vue or Svelte pages. The starter ships React, so you swap in @inertiajs/vue3 and @vitejs/plugin-vue, and change app.ts, vite.config.ts and the root view, as shown above. We ran it on v0.1.1.' },
+  { q: 'Is Laravel Go a replacement for Laravel PHP?', a: 'No. It is a separate framework for Go apps. Laravel PHP keeps its weekly releases, and nothing in your Laravel 13 app has to change.' },
+  { q: 'Should I pick Laravel Go or Laravel Rust?', a: 'Laravel says Go trades some Rust "magic" and a little raw speed for much faster compiles, less disk use and plain syntax. If your team writes Go, or you want quick local feedback loops, Go is the easier start. Both are beta.' },
+  { q: 'Does it need Postgres?', a: 'Postgres is the default, but SQLite, MySQL and MariaDB are supported. Swap the driver in bootstrap/app.go, run go mod tidy and change DATABASE_URL. We used SQLite.' },
+  { q: 'Is it production ready?', a: 'It is a 0.x beta, and minor versions may break APIs. It compiles to a single binary and has tracing and health checks built in, but plan for upgrades until 1.0.' },
+]} />
+
+## Next steps
+
+- [Laravel Rust, Converse and Agent Kit: what launched on 1 December](/laravel-rust-converse-agent-kit)
+- [Laravel AI SDK 1.5: Open Responses and the Laravel Cloud gateway](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway)
+- [Laravel Go documentation](https://laravel.com/go/docs)
+- [Inertia v3 docs (Vue adapter)](https://inertiajs.com/docs/v3)
+
+## Sources
+
+- Blog: [Introducing Laravel Go](https://laravel.com/blog/introducing-laravel-for-go) (2 Dec 2026, 18:08 UTC), [Laravel Rust and Laravel Cloud for every framework](https://laravel.com/blog/laravel-rust-and-laravel-cloud-for-every-framework), [A letter to the Laravel community](https://laravel.com/blog/a-letter-to-the-laravel-community), [Laravel Rust benchmark](https://laravel.com/blog/laravel-rust-benchmark)
+- Docs: [Installation](https://laravel.com/go/docs/installation), [Inertia](https://laravel.com/go/docs/inertia), [Validation](https://laravel.com/go/docs/validation), [Models](https://laravel.com/go/docs/models), [Queues](https://laravel.com/go/docs/queues), [Testing](https://laravel.com/go/docs/testing), [Deployment](https://laravel.com/go/docs/deployment), [Go on Laravel Cloud](https://laravel.com/cloud/go)
+- Repos: [laravel/go v0.1.1](https://github.com/laravel/go/releases/tag/v0.1.1) ([#52](https://github.com/laravel/go/pull/52), [#53](https://github.com/laravel/go/pull/53), [#54](https://github.com/laravel/go/pull/54)), [laravel/go v0.1.0](https://github.com/laravel/go/releases/tag/v0.1.0), [laravel/go-framework](https://github.com/laravel/go-framework)

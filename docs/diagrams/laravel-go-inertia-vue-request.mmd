@@ -1,0 +1,8 @@
+flowchart LR
+  Browser["Vue page (Inertia 3)"] -->|"GET /posts"| Go["net/http + goroutine per request"]
+  Go --> MW["web middleware: session, CSRF, auth, Inertia"]
+  MW --> Handler["handlers/posts.Index"]
+  Handler -->|"inertia.Render + inertia.Defer"| First["HTML with data-page JSON"]
+  First --> Browser
+  Browser -->|"partial reload: posts"| Go
+  Handler -->|"model.Query[Post]().Get"| DB[("Postgres, MySQL, MariaDB or SQLite")]
