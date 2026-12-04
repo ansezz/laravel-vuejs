@@ -124,7 +124,7 @@ public function test_terminal_chat_with_a_faked_agent(): void
 }
 ```
 
-When you're ready, `php artisan converse:setup` walks through Slack, Telegram or GitHub and writes the tokens to `.env`. Each bot receives webhooks at `{APP_URL}/converse/{bot}/{connection}`. A bot only accepts webhooks for connections registered on it; anything else, including a platform's verification request, is a 404, so register the connection first.
+When you're ready, `php artisan converse:setup` walks through Slack, Telegram or GitHub and writes the tokens to `.env`. Each bot receives webhooks at `{APP_URL}/converse/{bot}/{connection}`. A bot only accepts webhooks for connections registered on it; anything else, including a platform's verification request, is a 404, so register the connection first. **Update (Dec 4):** Converse 1.1.0 adds Microsoft Teams (`converse:setup teams`) and translatable approval messages; see [Laravel Converse 1.1: Microsoft Teams bots and translated messages](/laravel-converse-1-1-microsoft-teams-translations).
 
 Agents can pause on tools that [need approval](https://laravel.com/framework/docs/13.x/ai-sdk#human-tool-approval). On Slack or Telegram, Converse sends a card with Approve and Reject; on the web page, the Vue package renders the same decision. Only the person who started the turn can answer, and pending approvals on chat platforms expire after an hour by default.
 
