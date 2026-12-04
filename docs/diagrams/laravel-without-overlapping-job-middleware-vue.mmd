@@ -1,0 +1,11 @@
+flowchart TD
+  A["A queued job reaches the WithoutOverlapping middleware"] --> B{"Can it take the lock for class and key?"}
+  B -- "Yes" --> C["handle runs. The lock is released in a finally block."]
+  B -- "No, held by another job" --> D{"What did you configure?"}
+  D -- "Default releaseAfter 0" --> E["Released at once, one attempt spent. After tries it fails with MaxAttemptsExceeded."]
+  D -- "releaseAfter 30" --> F["Released for 30 seconds, then tries again."]
+  D -- "dontRelease" --> G["Job is deleted. No retry, no failure."]
+  C --> H{"Worker killed before the release?"}
+  H -- "No expireAfter" --> I["The key stays blocked forever."]
+  H -- "expireAfter 600" --> J["The lock expires and the next job runs."]
+  K["Lock store is array: each worker process has its own lock"] -.-> B
