@@ -1,0 +1,259 @@
+---
+id: 232
+title: "Laravel Cache::lock() owner token: 5 traps in a queued job"
+excerpt: "Take the lock in the request, release it in the job. owner(), restoreLock() and refresh() make it work, and five details break it. Measured on Laravel 13."
+date: 2026-12-04T22:45:00Z
+snippet: "Cache::restoreLock('index:rebuild', $this->owner)->refresh(30)"
+categories: [laravel, vuejs]
+tags: [laravel, php, inertia, vuejs]
+---
+A "Rebuild search index" button on an Inertia page queues a job that takes ten minutes. You want exactly one rebuild at a time, so the controller takes `Cache::lock('index:rebuild')`. Then you notice the lock is gone before the job has started, or it is still there an hour after the worker was killed, or the job releases a lock that a different request now owns.
+
+The lock has three methods for this exact case: `owner()`, `restoreLock()` and `refresh()`. Each has one detail that is easy to miss.
+
+<TLDR
+  audience="Laravel + Vue developers who start long queued work from an Inertia button and need exactly one run at a time"
+  learn={['How to take a lock in the request and release it in the queued job with owner() and restoreLock()', 'Why get() with a callback frees the lock before the job runs', 'How a short TTL plus refresh() per chunk heals a crashed job in 30 seconds instead of 5 minutes', 'Why refresh() with no argument on a restored lock makes it permanent or 24 hours long', 'What refresh() returning false is telling your job']}
+  tested="Laravel 13.44.1 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 · array, file and database cache stores (18 tests, 46 assertions)"
+>
+
+- Take the lock with `$lock = Cache::lock('index:rebuild', 300)` and `$lock->get()` **without a callback**. Pass `$lock->owner()` (a random 16-character string) to the job. In the job, `Cache::restoreLock('index:rebuild', $owner)` gives you back the same lock.
+- `get(fn () => Job::dispatch())` frees the lock when the closure returns. A double click queued **2** jobs that way, and **1** with the owner pattern.
+- A job that dies without releasing holds the lock for the whole TTL: still blocked at 299 seconds, free at 301. With `refresh(30)` per chunk the lock was free 30 seconds after the last heartbeat.
+- `restoreLock()` builds the lock with a TTL of `0`. A bare `refresh()` then made the lock **permanent** on the array and file stores (still locked a year later), and 86,400 seconds (24 hours) on the database store. Always pass the seconds.
+- `refresh()` returns `false` once the lock expired or someone else owns the key. Check it between chunks. `release()` from the old owner is a harmless `false` and does not touch the new owner's lock.
+
+</TLDR>
+
+## The setup: lock in the request, release in the job
+
+```vue title="resources/js/Pages/Search/Settings.vue"
+<script setup lang="ts">
+import { router } from '@inertiajs/vue3'
+import { ref } from 'vue'
+
+const processing = ref(false)
+
+function rebuild() {
+  router.post('/search/rebuild', {}, {
+    onStart: () => (processing.value = true),
+    onFinish: () => (processing.value = false),
+  })
+}
+</script>
+
+<template>
+  <button :disabled="processing" @click="rebuild">Rebuild index</button>
+</template>
+```
+
+The button only disables itself until the response arrives. The controller is what stops the second rebuild, and it has to keep the lock after it returns:
+
+```php title="app/Http/Controllers/SearchRebuildController.php"
+public function store()
+{
+    $lock = Cache::lock('index:rebuild', 300);
+
+    if (! $lock->get()) {
+        return back()->with('error', 'A rebuild is already running');
+    }
+
+    RebuildSearchIndex::dispatch($lock->owner());
+
+    return back()->with('status', 'Rebuild started');
+}
+```
+
+```php title="app/Jobs/RebuildSearchIndex.php"
+class RebuildSearchIndex implements ShouldQueue
+{
+    use Dispatchable, InteractsWithQueue, Queueable;
+
+    public $tries = 1;
+
+    public function __construct(public string $owner) {}
+
+    public function handle(): void
+    {
+        $lock = Cache::restoreLock('index:rebuild', $this->owner);
+
+        try {
+            foreach (range(1, 3) as $chunk) {
+                if (! $lock->refresh(30)) {
+                    return; // we lost the lock: stop, do not carry on
+                }
+
+                // index one chunk
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+}
+```
+
+That is the finished version. Here is why each line is shaped that way.
+
+## Trap 1: get() with a callback lets go too early
+
+The shorter way to write the controller is `Cache::lock('index:rebuild', 300)->get(fn () => RebuildSearchIndex::dispatch())`. It looks right, and `get()` with a callback is the right tool for work that finishes inside the closure.
+
+Here the closure only **queues** the job. `get()` releases the lock in a `finally` the moment the closure returns, which is before any worker has seen the job. In the lab the lock was held inside the closure, free right after it, and the job was sitting in the `jobs` table.
+
+We posted twice to each version of the route:
+
+| Controller | Jobs queued after a double click |
+|---|---|
+| `get(fn () => dispatch())` | 2 |
+| `get()` plus `owner()` passed to the job | 1 (the second click got the "already running" error) |
+
+<Callout type="gotcha" title="Callbacks are for work that ends in the closure">
+
+`get($callback)` and `block($seconds, $callback)` both release when the callback finishes. If the work continues in a queue job, take the lock without a callback and let the job release it.
+
+</Callout>
+
+## Trap 2: the owner token is the only way back
+
+Every lock instance generates a random owner when you create it. That token is what `release()` and `refresh()` check, and it is what you hand to the job.
+
+- `$lock->owner()` returned a random 16-character string in the lab.
+- `Cache::restoreLock('index:rebuild', $owner)` came back as the same lock: `isOwnedByCurrentProcess()` was `true` and `release()` returned `true`.
+- A fresh `Cache::lock('index:rebuild')` in the job is a different owner. Its `release()` returned `false` and the lock stayed. So did a restored lock with a wrong token.
+- `forceRelease()` ignores the owner. It worked, which is exactly why you keep it for an admin "clear stuck lock" action and never call it from the job.
+- Letting the `$lock` variable go out of scope releases nothing. There is no destructor. After the controller returned, the lock was still held.
+
+The token also has to cross a process boundary, because the worker is another process. We held a lock in the test process and released it from a second PHP process using only the token:
+
+| Cache store | Second process `restoreLock()->release()` | Lock afterwards |
+|---|---|---|
+| `file` | `RELEASED` | free |
+| `array` | `NOT RELEASED` | still held |
+
+The `array` store lives inside one PHP process, so the worker never sees the lock. That is the same trap as the [WithoutOverlapping post](/laravel-without-overlapping-job-middleware-vue) found. Use a shared store: `database`, `redis`, `memcached`, `dynamodb`, or `file` on a single server.
+
+## Trap 3: a dead job holds the lock for its whole TTL
+
+The job above can be killed: an out-of-memory kill, a deploy that restarts workers, a server that disappears. The `finally` never runs. The lock then lasts until its TTL ends.
+
+With a 300 second lock and nothing refreshing it, the key was still held at 299 seconds and free at 301. For a button, that is five minutes of "A rebuild is already running" for a job that no longer exists.
+
+`refresh()` fixes the trade-off. Use a short TTL and extend it from inside the job, once per chunk:
+
+| Time | What happened | Can another request take the lock? |
+|---|---|---|
+| 0 s | Lock taken with a 30 second TTL | no |
+| 20 s | Job calls `refresh(30)`, returns `true` | no |
+| 40 s | Job is dead, no more heartbeats | no |
+| 51 s | 30 seconds after the last heartbeat | **yes** |
+
+A healthy job keeps pushing the expiry out. A dead one stops, and the lock expires 30 seconds after its last chunk. Choose the TTL as "longest chunk plus a margin", not "whole job".
+
+<Callout type="tip" title="The test environment can hide this">
+
+`isLocked()` on the `array` store was `true` a minute after a 30 second lock expired. The `file` store said `false`. If a test asserts expiry, probe with `get()` and release it again (it returns `true` when the key is free), instead of reading `isLocked()`.
+
+</Callout>
+
+## Trap 4: a restored lock has a TTL of 0
+
+`restoreLock($name, $owner)` is `lock($name, 0, $owner)`. The TTL on the restored object is zero. That does not matter for `release()`, but `refresh()` with no argument uses it:
+
+```php
+Cache::restoreLock('index:rebuild', $owner)->refresh(); // seconds = 0
+```
+
+On a 30 second lock we called that and moved the clock forward one year:
+
+| Cache store | After a bare `refresh()` |
+|---|---|
+| `array` | still locked after a year |
+| `file` | still locked after a year |
+| `database` | `expiration` moved from now plus 30 s to now plus **86,400 s** |
+
+Zero means "no expiry" in the array and file stores, and the database store swaps it for its 24 hour default. The Redis lock script in the framework does the same as the first two: for 0 it calls `persist` and the key stops expiring. We did not run Redis, so for that driver this is from reading the source.
+
+So a heartbeat written as `$lock->refresh()` quietly turns your crash-safe lock into a lock that nobody removes. Always write `refresh(30)`:
+
+```php
+$lock->refresh(30);
+```
+
+The same call with an explicit number behaved as expected: on the array store, `refresh(30)` and 31 seconds later the lock was free.
+
+## Trap 5: refresh() returning false is a message
+
+`refresh()` does not throw. It returns `false` when:
+
+- the lock expired (a slow chunk, a paused worker, a long GC pause), or
+- another owner took the key after it expired.
+
+In both cases it also does **not** bring the lock back. We expired a lock and called `refresh(30)` with the old owner: `false`, and the key was free for anyone else.
+
+The job in the example checks the result and stops, because carrying on means two rebuilds are writing at once. In the lab chunk 1 took 45 seconds, another request took the key, and chunk 2's `refresh(30)` returned `false`. The job did chunk 1 only and left through its `finally`. That `release()` returned `false` and left the new owner's lock exactly as it was, so a late job cannot unlock a newer one.
+
+If the job throws, the same `finally` releases the lock. In the lab a job that failed at chunk 2 left one row in `failed_jobs` and a free lock.
+
+<Diagram
+  name="laravel-cache-lock-owner-refresh-queued-job-vue"
+  alt="A flow for a lock taken in a request and released in a queued job. The controller takes Cache::lock with a TTL and calls get without a callback; if it fails, the user sees an already running message. If it succeeds, the owner token is passed to the job. The job calls restoreLock with the token and refresh with explicit seconds before every chunk. If refresh returns false the job stops. A finally block calls release, which only succeeds for the owner. If the worker dies, nothing refreshes, and the lock expires one TTL after the last heartbeat. Using get with a callback, or refresh with no argument, are the two mistakes that lose or keep the lock by accident."
+  caption="Take it without a callback, pass the token, heartbeat with seconds, stop when refresh says false."
+/>
+
+## Try it yourself
+
+<TryIt title="Watch a bare refresh() make the lock permanent">
+
+Use the `file` store, which works from `php artisan tinker` without extra setup. In tinker:
+
+```php
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
+
+$store = Cache::store('file');
+$lock = $store->lock('demo', 30);
+$lock->get();
+
+$store->restoreLock('demo', $lock->owner())->refresh();
+
+Carbon::setTestNow(now()->addYear());
+
+$probe = $store->lock('demo', 30);
+var_dump($probe->get()); // false: still locked a year later
+```
+
+Now call `refresh(30)` instead and run it again: after the clock moves, `$probe->get()` returns `true`. On the `database` store a bare `refresh()` expires after 24 hours, so move the clock one year and you would see `true` there too. Clear the demo lock with `$store->lock('demo')->forceRelease()` afterwards.
+
+</TryIt>
+
+## Recap
+
+- Take the lock **without** a callback in the request, and pass `$lock->owner()` to the job.
+- Release it in the job with `Cache::restoreLock($name, $owner)->release()`, inside a `finally`.
+- Use a short TTL and call `refresh($seconds)` between chunks. Always pass the seconds.
+- Treat `false` from `refresh()` as "you lost the lock": stop working.
+- Make sure the worker and the web process share the cache store. `array` is per process.
+- Keep `forceRelease()` for the admin who has to clear a stuck lock.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'How do I release a Laravel lock from a queued job?', a: 'Take the lock in the request with get() and no callback, pass $lock->owner() to the job, and call Cache::restoreLock($name, $owner)->release() in the job. A new Cache::lock() object has a different owner and cannot release it.' },
+  { q: 'Why is my lock released before the queued job starts?', a: 'You probably dispatched the job inside get($callback) or block($seconds, $callback). Those release the lock when the callback returns. Use get() without a callback and release from the job.' },
+  { q: 'What does Cache::lock()->refresh() do?', a: 'It extends the expiry of a lock you own and returns true. It returns false if the lock expired or belongs to someone else, and it does not take the lock back. Pass the number of seconds.' },
+  { q: 'Why does refresh() with no argument make my lock permanent?', a: 'restoreLock() builds the lock with a TTL of 0, and refresh() with no argument uses it. In the array and file stores 0 means no expiry, and the database store uses its 24 hour default. Call refresh(30) with an explicit number.' },
+  { q: 'Which cache stores can I use for a lock shared with queue workers?', a: 'Any store with atomic locks that both processes can reach: database, redis, memcached, dynamodb, or file on one server. The array store is per process, so a worker cannot see or release the lock.' },
+]} />
+
+## Next steps
+
+- [WithoutOverlapping job middleware](/laravel-without-overlapping-job-middleware-vue), when the job itself should take the lock
+- [Cache::withoutOverlapping() and funnel()](/laravel-cache-withoutoverlapping-funnel), locks around a block of code
+- [Unique jobs until processing](/laravel-unique-jobs-until-processing), dropping a duplicate at dispatch time
+- [Queued jobs from a Vue form](/laravel-vue-queued-job), the basic dispatch flow
+
+## Sources
+
+- [Laravel 13 docs: managing locks across processes](https://laravel.com/docs/13.x/cache#managing-locks-across-processes)
+- [Laravel 13 docs: atomic locks](https://laravel.com/docs/13.x/cache#atomic-locks)
+- [Source: Illuminate\Cache\Lock](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Cache/Lock.php)
