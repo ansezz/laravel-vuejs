@@ -1,0 +1,15 @@
+flowchart TD
+  A["User clicks Rebuild index"] --> B["Controller: Cache::lock with a TTL, then get with no callback"]
+  B --> C{"Lock acquired?"}
+  C -- "No" --> D["Flash: a rebuild is already running"]
+  C -- "Yes" --> E["Dispatch the job with the owner token"]
+  E --> F["Job: restoreLock with the token"]
+  F --> G["Before each chunk: refresh with explicit seconds"]
+  G --> H{"refresh returned true?"}
+  H -- "No, expired or taken" --> I["Stop. finally calls release, which does nothing for a new owner."]
+  H -- "Yes" --> J["Index one chunk, then repeat"]
+  J --> G
+  J --> K["Done: finally calls release and the key is free"]
+  E -.-> L["Worker killed: no heartbeat, the key frees one TTL after the last refresh"]
+  M["get with a callback frees the lock before the job runs"] -.-> B
+  N["refresh with no argument on a restored lock: TTL 0 means permanent"] -.-> G
