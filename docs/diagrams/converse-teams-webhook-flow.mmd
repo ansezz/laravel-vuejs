@@ -1,0 +1,7 @@
+flowchart LR
+  Teams["Teams chat or channel"] -->|"POST /converse/{bot}/teams + Bearer JWT"| Verify["TeamsDriver::verify: Bot Framework keys, aud, tenant, serviceUrl"]
+  Verify -->|"invalid"| NotFound["404"]
+  Verify -->|"valid"| Queue["HandleInboundEvent on your queue"]
+  Queue --> Agent["Your AI SDK agent or handler"]
+  Agent -->|"Entra client credentials token"| Connector["Bot Connector REST: serviceUrl/v3/conversations/.../activities"]
+  Connector --> Teams

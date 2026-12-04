@@ -1,0 +1,460 @@
+---
+id: 231
+title: "Laravel Converse 1.1: Microsoft Teams bots and translated messages"
+seoTitle: "Laravel Converse 1.1: Teams driver + translations"
+excerpt: "Converse 1.1 adds a Microsoft Teams driver (no SDK, verified webhooks, Adaptive Cards) and puts approval and account messages through __(). Tested."
+date: 2026-12-04T20:45:00Z
+snippet: "Converse::agent('support', SupportAgent::class)->connection('teams');"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, release, upgrade]
+---
+Your bot answers on Slack and in your Vue chat page, but half the company lives in Microsoft Teams. And every approval card still says **Approve** and **Reject** in English, even when the rest of your app speaks French. Laravel Converse 1.1 shipped today and fixes both: a **`teams` driver** and **translatable** approval, account and failure messages.
+
+<TLDR
+  audience="Laravel 13 developers running Converse 1.0 bots, or planning a Teams bot next to a Vue + Inertia chat page"
+  learn={['How the new `teams` driver verifies webhooks and replies through the Bot Connector API, with no SDK', 'How to register a Teams bot with `converse:setup teams` and three env vars', 'How to translate approval cards with `lang/*.json`, and the two strings that stay English', 'How to give the scaffolded Vue approval card the same translations']}
+  tested="Laravel 13.45.0 · PHP 8.4 · laravel/converse 1.1.0 · laravel/ai 1.5.0 · inertia-laravel 3.8.0 · Vue 3.5 (Vue starter kit, dev-main). 10 new PHPUnit tests with Http::fake() and a locally signed JWT: outgoing Markdown, signed and unsigned webhooks, channel mentions, approve and reject through Adaptive Cards in French, string fallbacks, the Try-it test and the translated Vue labels (vue-tsc + vite build clean). No real Teams tenant: the setup command and Microsoft's side were read from the PR and source, not run."
+>
+
+- **Converse 1.1.0** (Dec 4, 2026) adds a `teams` driver: personal chats, group chats and channel reply chains. It needs `TEAMS_CLIENT_ID`, `TEAMS_CLIENT_SECRET` and an optional `TEAMS_TENANT_ID` (empty = multi-tenant), and adds no Composer dependency.
+- Webhooks must carry a Bot Framework JWT for your bot and tenant. Anything else gets a **404**, the same as an unregistered connection.
+- Approval cards, approval notices, account-link replies and the turn failure message now go through `__()`. Add the English text as keys in `lang/fr.json` (or any locale) and you're done.
+- **Upgrade note:** 1.1.0 requires `laravel/ai` **^1.5**. The npm packages (`@laravel/converse-vue` and friends) stay at 1.0.0. **Agent Kit 13.1.0/13.1.1** only adds the Teams config to the starter.
+
+</TLDR>
+
+This follows our [launch-day walkthrough of Converse and Agent Kit](/laravel-rust-converse-agent-kit), where we set up the web chat in a Vue starter kit. We upgraded that same app to 1.1.0 for this post.
+
+## What's in Converse 1.1
+
+| Change | PR | Why you care |
+|---|---|---|
+| **Microsoft Teams driver** | [#97](https://github.com/laravel/converse/pull/97) | One more platform for the same bot: DMs, group chats, channel threads, Adaptive Cards, tool approvals |
+| **Translatable messages** | [#95](https://github.com/laravel/converse/pull/95) | Approval cards and system replies follow your app locale through `lang/*.json` |
+| **npm publish on release** | [#93](https://github.com/laravel/converse/pull/93) | CI chore: the JS packages publish when a release is cut. No new npm version this time |
+| **Dependency bump** | [374b3be](https://github.com/laravel/converse/commit/374b3be9fb6ca260a4521cae8fab4ab361401342) | `laravel/ai` constraint goes from `^1.4.2` to `^1.5.0` |
+
+Agent Kit followed within ten minutes: [v13.1.0](https://github.com/laravel/agent-kit/releases/tag/v13.1.0) adds Teams support and [v13.1.1](https://github.com/laravel/agent-kit/releases/tag/v13.1.1) fixes missing `teams` references. Between `v13.0.0` and `v13.1.1` the kit changes four files: `.env.example`, `README.md`, `config/converse.php` and `routes/bot.php`. No app code changed.
+
+## The Teams driver: one bot, one more platform
+
+The driver is new code in Converse, not a wrapper. The PR explains why: Microsoft's Bot Framework SDKs are archived and the supported Teams SDKs are JavaScript, .NET and Python only. So the driver implements Microsoft's documented HTTP protocol ([Connect an agent to Teams without an SDK](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/connect-agent-without-sdk)) and adds no dependency.
+
+<Diagram name="converse-teams-webhook-flow" alt="A Teams chat or channel posts an activity to /converse/{bot}/teams with a bearer JWT. TeamsDriver::verify checks the signing key, audience, tenant and serviceUrl; an invalid request gets a 404. A valid one is queued as HandleInboundEvent, your agent or handler runs, and the reply goes back through the Bot Connector REST API using a Microsoft Entra client credentials token." caption="A Teams turn in Converse 1.1" />
+
+### Register the bot on the teams connection
+
+Same shape as Slack or Telegram. Add the connection to the bot you already have:
+
+<CodeCompare before="Converse 1.0" after="Converse 1.1">
+
+```php title="routes/bot.php"
+use App\Ai\Agents\Assistant;
+use Laravel\Converse\Facades\Converse;
+
+Converse::agent('assistant', Assistant::class)
+    ->connections([
+        'web',
+        'slack',
+    ]);
+```
+
+```php title="routes/bot.php"
+use App\Ai\Agents\Assistant;
+use Laravel\Converse\Facades\Converse;
+
+Converse::agent('assistant', Assistant::class)
+    ->connections([
+        'web',
+        'slack',
+        'teams', // [!code ++]
+    ]);
+```
+
+</CodeCompare>
+
+The webhook URL follows the usual pattern, `{APP_URL}/converse/{bot}/{connection}`, so this bot listens on `/converse/assistant/teams`. Register the connection **before** you configure Teams. Until then the endpoint is a 404.
+
+### Credentials: three env vars and one command
+
+```bash title=".env"
+TEAMS_CLIENT_ID=      # the bot ID from the Teams Developer Portal
+TEAMS_CLIENT_SECRET=  # a client secret value (not its ID)
+TEAMS_TENANT_ID=      # your Entra tenant, or empty for a multi-tenant bot
+```
+
+`php artisan converse:setup teams` does the paperwork. Microsoft has no public API to set a Teams bot's messaging endpoint, so the command shows you the webhook URL to paste into the [Teams Developer Portal](https://dev.teams.microsoft.com/bots). It then asks for the bot ID, client secret and tenant ID, checks them by requesting a token from Microsoft Entra, and writes them to `.env`.
+
+<Steps>
+
+1. **Create the bot.** In the Developer Portal, open *Bot management* and create a new bot.
+2. **Point it at your app.** Under *Configure*, choose *HTTPS endpoint* and enter the URL the command printed.
+3. **Add a secret.** Under *Client secrets*, add one and copy its value.
+4. **Run the command.** Paste the IDs and secret. A rejected secret loops back with "Microsoft Entra rejected these credentials."
+5. **Preview it.** Add the bot to an app under *Apps → App features → Bot* and choose *Preview in Teams*.
+
+</Steps>
+
+Those steps are the prompts in the setup command's source. We didn't run it against a real tenant, so expect Microsoft's screens to have their own opinions about naming.
+
+### How a webhook is verified
+
+Every request needs a bearer token. The driver checks that it is:
+
+- **RS256-signed** by a key from the Bot Framework OpenID metadata, endorsed for the `msteams` channel.
+- Issued by `https://api.botframework.com`, with your bot ID as the audience, and within its lifetime (5 minutes of clock skew allowed).
+- For the same `serviceUrl` as the activity. The PR author found that real Teams tokens spell the claim `serviceurl` in lowercase, unlike Microsoft's docs, so the driver matches it case-insensitively.
+- From **your tenant** (unless the tenant ID is empty).
+
+Signing keys are cached for an hour and refetched (at most every five minutes) when a token names an unknown key, so Microsoft's key rotation doesn't break your bot.
+
+We proved the happy path and two failures in the lab with a locally generated RSA key and faked OpenID endpoints:
+
+```php title="tests/Feature/ConverseTeamsTest.php"
+public function test_unsigned_webhooks_get_a_404(): void
+{
+    Converse::agent('assistant', Assistant::class)->connection('teams');
+
+    $this->postJson('/converse/assistant/teams', $this->payload('personal_message'))
+        ->assertNotFound();
+
+    $this->postJson('/converse/assistant/teams', $this->payload('personal_message'), [
+        'Authorization' => 'Bearer '.$this->token(['aud' => 'someone-else']),
+    ])->assertNotFound();
+}
+
+public function test_a_signed_direct_message_is_answered_through_the_queue(): void
+{
+    Assistant::fake(['Your order ships tomorrow.']);
+    Converse::agent('assistant', Assistant::class)->connection('teams');
+
+    $this->postJson('/converse/assistant/teams', $this->payload('personal_message'), [
+        'Authorization' => 'Bearer '.$this->token(),
+    ])->assertNoContent();
+
+    $reply = collect($this->activities())->firstWhere('type', 'message');
+
+    $this->assertSame('https://smba.trafficmanager.net/amer/v3/conversations/a%3A1personal-conversation/activities', $reply['url']);
+    $this->assertSame('Your order ships tomorrow.', $reply['text']);
+}
+```
+
+<Callout type="gotcha" title="A failed check is a 404, not a 401">
+
+Converse answers a bad signature the same way it answers a bot that isn't registered on `teams`. If Teams says your bot is unreachable, check the tenant ID and the bot ID before you go hunting for a routing bug.
+
+</Callout>
+
+### How replies go out
+
+Replies use the Bot Connector REST API with a **client credentials** token from Microsoft Entra (`https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token`, scope `https://api.botframework.com/.default`). With no tenant ID, the driver uses `botframework.com` as the tenant. The token is cached and refreshed once on a `401`.
+
+Each conversation remembers the `serviceUrl` its last activity came from (cached for 30 days), and replies go there. In our test a DM from `https://smba.trafficmanager.net/amer/` got its reply on that host. A message sent with no known `serviceUrl` falls back to the global `https://smba.trafficmanager.net/teams/`.
+
+The driver sends Markdown with `textFormat: markdown` and plain strings as `plain`:
+
+```php title="tests/Feature/ConverseTeamsTest.php"
+Converse::connection('teams')->sendMessage(
+    new Thread('teams', '19:general@thread.tacv2', '1699999999999'),
+    Markdown::make('**Shipped**'),
+);
+
+// POST https://smba.trafficmanager.net/teams/v3/conversations/19%3Ageneral%40thread.tacv2%3Bmessageid%3D1699999999999/activities
+// Authorization: Bearer <entra token>
+// { "type": "message", "textFormat": "markdown", "text": "**Shipped**" }
+```
+
+### Chats, channels and mentions
+
+| Teams conversation | Converse sees | Reply goes to |
+|---|---|---|
+| Personal chat (`conversationType: personal`) | A direct message | The same chat |
+| Group chat | A channel | The same chat |
+| Channel reply chain (`19:...;messageid=...`) | A thread under that channel | The same reply chain |
+
+The bot's own `<at>` mention is removed from the text and marks the message as a mention. Other mentions become `@Name`. In our channel test, `<at>Converse</at> what is &quot;due&quot; for <at>Sam</at>?` reached the agent as `what is "due" for @Sam?`.
+
+### Cards and tool approvals
+
+Converse cards render as **Adaptive Cards** (version 1.5): TextBlock, FactSet, Table, CodeBlock, Image, ActionSet and Input.ChoiceSet. Buttons are `Action.Submit`, which Teams delivers as a normal message activity. That's why tool approvals work through the same queued pipeline as every other platform.
+
+For anything the portable card can't express, send a native Adaptive Card with `withRaw`:
+
+```php title="app/Bots/ReleaseNotes.php"
+use Laravel\Converse\Cards\Card;
+use Laravel\Converse\Cards\Text;
+
+Card::make('Release notes')
+    ->withChildren(Text::make('Version 2.0 has shipped.'))
+    ->withRaw('teams', [
+        'type' => 'AdaptiveCard',
+        'version' => '1.5',
+        'body' => [['type' => 'TextBlock', 'text' => '**Version 2.0** has shipped.', 'wrap' => true]],
+    ]);
+```
+
+Slack, Telegram and the web chat keep rendering the standard card.
+
+### What Teams can't do (yet)
+
+The driver supports three optional capabilities. Here's how it compares to Slack, from Converse's own capability test:
+
+| Capability | Slack | Teams |
+|---|---|---|
+| `EditMessage` / `DeleteMessage` | Yes | Yes |
+| `UpdateStatus` (typing indicator) | Yes | Yes |
+| `AddReaction` / `RemoveReaction` | Yes | No |
+| `SendEphemeralMessage` | Yes | No |
+| `ListMessages` (history) | Yes | No |
+| `SendAttachment` / `DownloadAttachment` | Yes | No |
+| `OpenDirectMessage`, `FindUser`, `GetChannel` | Yes | No |
+
+The PR says Teams bots can't add reactions or send ephemeral messages, and history needs Graph permissions, so those are left out. Converse throws `UnsupportedCapabilityException` when you call an unsupported one, so guard shared bot code:
+
+```php title="In a handler"
+use Laravel\Converse\Enums\Capability;
+use Laravel\Converse\Enums\Emoji;
+
+if ($message->thread()->supports(Capability::AddReaction)) {
+    $message->addReaction(Emoji::Eyes);
+}
+```
+
+## Translated approval, account and failure messages
+
+Before 1.1, these strings were hardcoded in English inside the drivers, `Approval`, `AgentRunner`, `ConcurrencyManager` and `AccountLinker`. They now go through `__()`, so any JSON translation file in `lang/` can replace them. Without a translation, `__()` returns the key and everything stays English.
+
+<CodeCompare before="Converse 1.0" after="Converse 1.1">
+
+```php title="vendor/laravel/converse/src/Drivers/Concerns/RendersApprovalCards.php"
+Button::make(Approval::APPROVE_ACTION)->withLabel('Approve')->withValue($approval->token())->primary(),
+Button::make(Approval::REJECT_ACTION)->withLabel('Reject')->withValue($approval->token())->danger(),
+```
+
+```php title="vendor/laravel/converse/src/Drivers/Concerns/RendersApprovalCards.php"
+Button::make(Approval::APPROVE_ACTION)->withLabel(__('Approve'))->withValue($approval->token())->primary(),
+Button::make(Approval::REJECT_ACTION)->withLabel(__('Reject'))->withValue($approval->token())->danger(),
+```
+
+</CodeCompare>
+
+### The keys you can translate
+
+| Key (English text) | Where it shows |
+|---|---|
+| `Approval required` | Approval card title and Teams `summary` |
+| `Approve`, `Reject`, `Tool`, `Reason` | Approval card buttons and fields |
+| `Approved tool request`, `Rejected tool request`, `Resolved tool request` | The card after someone answers |
+| `That tool request was rejected, so it was not run.` | Notice after a rejection (see the gotcha below) |
+| `That tool request is too large to review here, so it was not run.` | Arguments too big for the platform's card |
+| `Only the person who asked can answer this approval request.` | Someone else clicked the button |
+| `This approval request is invalid or has expired.` | Stale or forged approval |
+| `Your account is connected.`, `That link code is invalid or has expired. Please request a new one.`, `This chat account is already connected to a different account. Disconnect it before connecting another.` | Account linking replies |
+| `Something went wrong while handling that message.` | A turn that gave up |
+
+### Add a locale
+
+```json title="lang/fr.json"
+{
+    "Approval required": "Validation requise",
+    "Approve": "Valider",
+    "Reject": "Refuser",
+    "Tool": "Outil",
+    "Rejected tool request": "Action refusée",
+    "That tool request was rejected, so it was not run.": "Action refusée, rien n'a été exécuté.",
+    "Your account is connected.": "Votre compte est connecté.",
+    "Something went wrong while handling that message.": "Un problème est survenu avec ce message."
+}
+```
+
+No `lang/` folder yet? `php artisan lang:publish` creates it, or just create `lang/fr.json` yourself. In our lab, with the locale set to `fr`, the Teams approval card came out like this:
+
+```json title="Adaptive Card sent to Teams (trimmed)"
+{
+    "summary": "Validation requise",
+    "body": [
+        { "type": "TextBlock", "text": "Validation requise" },
+        { "type": "FactSet", "facts": [{ "title": "Outil", "value": "deleteDeployment" }, { "title": "id", "value": "42" }] },
+        { "type": "ActionSet", "actions": [
+            { "type": "Action.Submit", "title": "Valider", "style": "positive" },
+            { "type": "Action.Submit", "title": "Refuser", "style": "destructive" }
+        ] }
+    ]
+}
+```
+
+Clicking *Refuser* edited the card to "Action refusée" and posted "Action refusée, rien n'a été exécuté." Switching the locale to `de` (no file) brought back the English text.
+
+<Callout type="heads-up" title="Which locale wins?">
+
+Converse has no locale handling of its own in 1.1.0: it calls `__()`, which uses the app locale when the turn runs. Platform turns run on your queue worker, so that's normally `APP_LOCALE`, not the language of the person in the chat. For one-language bots, set `APP_LOCALE`. For per-user languages you'd need to set the locale yourself before the turn. We haven't tried that yet.
+
+</Callout>
+
+### Two things that stay English
+
+- **Text replies to an approval.** Users can still answer by typing `yes`, `ok`, `approve` and similar words, but that list is a constant in `Approval`, not a translation. A user who types *oui* doesn't approve anything.
+- **The rejection notice only appears if the agent stays silent.** After a rejection, Converse sends "That tool request was rejected…" only when the resumed agent produces no text. If your agent explains the rejection itself, that's what the user sees. Our first lab agent replied "Deployment deleted." to every decision and the translated notice never showed. Fair enough: it had just been told no.
+
+## Translate the Vue approval card too
+
+The web chat is the one place PR #95 doesn't reach. `converse:install` scaffolds `resources/js/components/converse/ApprovalCard.vue` into **your** app, and its labels are plain template text. Since the file is yours, the fix is yours too. Pass the same `__()` strings as an Inertia prop so web, Slack and Teams agree:
+
+```php title="routes/web.php"
+Route::get('chat', function (Request $request) {
+    return Inertia::render('Chat', [
+        'chat' => Converse::chat('assistant', new: $request->session()->has('new_conversation')),
+        'approvalLabels' => [ // [!code ++]
+            'approve' => __('Approve'), // [!code ++]
+            'reject' => __('Reject'), // [!code ++]
+            'approved' => __('Approved'), // [!code ++]
+            'rejected' => __('Rejected'), // [!code ++]
+            'needsApproval' => __(':tool needs approval'), // [!code ++]
+            'waiting' => __('Waiting for the other answers.'), // [!code ++]
+        ], // [!code ++]
+    ]);
+})->middleware(['auth', 'verified'])->name('chat');
+```
+
+<CodeCompare before="Scaffolded (English only)" after="Translated">
+
+```vue title="resources/js/components/converse/ApprovalCard.vue"
+<script setup lang="ts">
+import { toolTitle, type ApprovalDecision, type PendingApproval } from '@laravel/converse-vue';
+
+defineProps<{ approval: PendingApproval; decision?: ApprovalDecision; disabled: boolean }>();
+defineEmits<{ approve: []; reject: [] }>();
+</script>
+
+<template>
+    <p>{{ toolTitle(approval.tool) }} needs approval</p>
+    <!-- … -->
+    <button type="button" :disabled @click="$emit('approve')">Approve</button>
+    <button type="button" :disabled @click="$emit('reject')">Reject</button>
+</template>
+```
+
+```vue title="resources/js/components/converse/ApprovalCard.vue"
+<script setup lang="ts">
+import { usePage } from '@inertiajs/vue3';
+import { toolTitle, type ApprovalDecision, type PendingApproval } from '@laravel/converse-vue';
+
+defineProps<{ approval: PendingApproval; decision?: ApprovalDecision; disabled: boolean }>();
+defineEmits<{ approve: []; reject: [] }>();
+
+type ApprovalLabels = Record<'approve' | 'reject' | 'approved' | 'rejected' | 'needsApproval' | 'waiting', string>;
+
+const labels = usePage<{ approvalLabels: ApprovalLabels }>().props.approvalLabels;
+</script>
+
+<template>
+    <p>{{ labels.needsApproval.replace(':tool', toolTitle(approval.tool)) }}</p>
+    <!-- … -->
+    <button type="button" :disabled @click="$emit('approve')">{{ labels.approve }}</button>
+    <button type="button" :disabled @click="$emit('reject')">{{ labels.reject }}</button>
+</template>
+```
+
+</CodeCompare>
+
+The template is trimmed to the parts that change; the scaffolded classes and the decision line stay as they are. In the lab, `vue-tsc --noEmit` and `vite build` passed, and this test checks the prop:
+
+```php title="tests/Feature/ConverseWebChatTest.php"
+public function test_chat_page_ships_translated_approval_labels(): void
+{
+    app()->setLocale('fr');
+
+    $this->actingAs(User::factory()->create())->get('/chat')
+        ->assertInertia(fn (Assert $page) => $page
+            ->where('approvalLabels.approve', 'Valider')
+            ->where('approvalLabels.reject', 'Refuser'));
+}
+```
+
+<Callout type="tip">
+
+`Approved`, `Rejected`, `:tool needs approval` and `Waiting for the other answers.` are **our** keys for the Vue card, not Converse's. Add them to the same `lang/fr.json`.
+
+</Callout>
+
+## Upgrade notes
+
+```bash
+composer require laravel/converse:^1.1 -W
+composer show laravel/converse | grep versions   # versions : * v1.1.0
+```
+
+<Steps>
+
+1. **Allow `laravel/ai` 1.5.** Converse 1.1.0 requires `laravel/ai:^1.5.0`. Our lab was on 1.4.3 and moved to 1.5.0 with `-W`. If you pin the AI SDK, read [what changed in AI SDK 1.5](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway) first.
+2. **No need to republish the config.** Converse merges its default config recursively, so a `config/converse.php` published by 1.0 still gets the `teams` connection. We checked: our 1.0.2 file has no `teams` block and `config('converse.connections.teams.driver')` is `teams`. Add the block to your file anyway if you like to see every connection in one place.
+3. **No npm update.** `@laravel/converse`, `@laravel/converse-vue` and `@laravel/converse-react` are still 1.0.0. The release ran the new publish workflow, but the package versions didn't change.
+4. **No migrations, no breaking changes.** Our five web-chat tests from the 1.0 post and the rest of the starter-kit suite passed on 1.1.0 (57 tests including the new ones).
+5. **Translations are opt-in.** Nothing changes until you add a `lang/*.json` file with the keys above.
+6. **Agent Kit apps:** copy the `teams` block into `config/converse.php`, the three `TEAMS_*` lines into `.env.example`, and `'teams'` into the commented list in `routes/bot.php`. That is the whole 13.0.0 → 13.1.1 diff.
+
+</Steps>
+
+<Callout type="heads-up" title="Docs catch-up">
+
+At publish time (Dec 4, ~21:00 UTC) the official [Converse docs](https://laravel.com/php/docs/13.x/converse) still list Slack, Telegram and GitHub only, and there's no translation section yet. The PRs and the 1.1.0 source are the reference for now.
+
+</Callout>
+
+## Try it yourself
+
+<TryIt title="Translate an approval summary in one test">
+
+```php title="tests/Feature/ApprovalLabelsTest.php"
+use Illuminate\Support\Facades\Lang;
+use Laravel\Converse\Approval;
+
+test('approval summaries follow the app locale', function () {
+    $dir = sys_get_temp_dir().'/converse-lang';
+    @mkdir($dir);
+    file_put_contents("{$dir}/es.json", json_encode(['Rejected tool request' => 'Acción rechazada']));
+    Lang::addJsonPath($dir);
+
+    app()->setLocale('es');
+    expect(Approval::decisionSummary([false]))->toBe('Acción rechazada');
+
+    app()->setLocale('en');
+    expect(Approval::decisionSummary([false]))->toBe('Rejected tool request');
+});
+```
+
+`decisionSummary()` is a public static on `Approval`, so you don't need a bot, a queue or Teams to try it. The test writes to a temp folder and registers it with `Lang::addJsonPath()`, so your real `lang/` files stay untouched. (We ran the PHPUnit version of this test; the lab app doesn't use Pest.)
+
+</TryIt>
+
+## Recap
+
+- `composer require laravel/converse:^1.1 -W` brings a `teams` driver and needs `laravel/ai` 1.5.
+- Add `'teams'` to your bot, set `TEAMS_CLIENT_ID`, `TEAMS_CLIENT_SECRET` and (optionally) `TEAMS_TENANT_ID`, and run `php artisan converse:setup teams`.
+- Bad or missing tokens get a 404. Replies use an Entra token and the conversation's own `serviceUrl`. Cards become Adaptive Cards, and approvals work as on Slack.
+- Approval, account and failure messages go through `__()`. Translate them in `lang/*.json`, and pass the same strings to the scaffolded Vue `ApprovalCard`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does Laravel Converse support Microsoft Teams?', a: 'Yes, since 1.1.0 (Dec 4, 2026). Register a bot on the `teams` connection, set `TEAMS_CLIENT_ID`, `TEAMS_CLIENT_SECRET` and `TEAMS_TENANT_ID`, and run `php artisan converse:setup teams`.' },
+  { q: 'Do I need the Microsoft Bot Framework SDK?', a: 'No. The driver talks to the Bot Connector REST API and Microsoft Entra directly, following Microsoft’s “connect an agent to Teams without an SDK” guide. It adds no Composer dependency.' },
+  { q: 'How do I make a Teams bot work for other organizations?', a: 'Leave `TEAMS_TENANT_ID` empty. The driver then accepts any tenant and requests tokens from the `botframework.com` tenant. With a tenant ID set, activities from other tenants are rejected.' },
+  { q: 'How do I translate Converse approval buttons?', a: 'Add the English strings as keys to a JSON file such as `lang/fr.json` (for example `"Approve": "Valider"`). Converse 1.1 passes them through `__()`, so the app locale at turn time decides the language.' },
+  { q: 'Does the Vue web chat pick up these translations?', a: 'Not by itself. The `ApprovalCard.vue` that `converse:install` publishes has its own template text. Pass `__()` labels as an Inertia prop, as shown above, or translate the file directly.' },
+]} />
+
+## Next steps
+
+- [Laravel Rust, Converse and Agent Kit: what launched on 1 December](/laravel-rust-converse-agent-kit), where we set up the Converse web chat in a Vue starter kit
+- [Laravel AI SDK 1.5: Open Responses and the Laravel Cloud gateway](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway), the SDK version Converse 1.1 now requires
+- Laravel docs: [Converse](https://laravel.com/php/docs/13.x/converse), [Agent Kit](https://laravel.com/php/docs/13.x/agent-kit) and [Localization](https://laravel.com/php/docs/13.x/localization)
+
+## Sources
+
+- [laravel/converse v1.1.0 release notes](https://github.com/laravel/converse/releases/tag/v1.1.0) (published Dec 4, 2026, 14:51 UTC) and [full diff v1.0.2...v1.1.0](https://github.com/laravel/converse/compare/v1.0.2...v1.1.0)
+- [PR #97: Add a Microsoft Teams driver](https://github.com/laravel/converse/pull/97) ([`TeamsDriver.php`](https://github.com/laravel/converse/blob/v1.1.0/src/Drivers/Teams/TeamsDriver.php), [`ConfiguresTeamsBot.php`](https://github.com/laravel/converse/blob/v1.1.0/src/Drivers/Teams/Concerns/ConfiguresTeamsBot.php), [`AdaptiveCardRenderer.php`](https://github.com/laravel/converse/blob/v1.1.0/src/Drivers/Teams/AdaptiveCardRenderer.php))
+- [PR #95: Make approval, account, and failure messages translatable](https://github.com/laravel/converse/pull/95) and [PR #93: Publish npm packages on release](https://github.com/laravel/converse/pull/93)
+- [laravel/agent-kit v13.1.0](https://github.com/laravel/agent-kit/releases/tag/v13.1.0) and [v13.1.1](https://github.com/laravel/agent-kit/releases/tag/v13.1.1) (Dec 4, 2026, 14:58 and 15:00 UTC)
+- Microsoft Learn: [Connect an agent to Teams without an SDK](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/connect-agent-without-sdk)
+- Laravel docs: [Converse](https://laravel.com/php/docs/13.x/converse) (capabilities, raw payloads, tool approvals) and [Localization](https://laravel.com/php/docs/13.x/localization)
