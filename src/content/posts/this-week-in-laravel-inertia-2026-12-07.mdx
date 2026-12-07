@@ -1,0 +1,199 @@
+---
+id: 233
+title: "This week in Laravel & Inertia: AI SDK 1.4.3, Laravel 12.75, Rust and Go 0.2, Dec 7, 2026"
+seoTitle: "This week in Laravel & Inertia: AI SDK 1.4.3, 12.75 (Dec 7)"
+excerpt: "The week after the big launch: AI SDK 1.4.3 lists vector store documents and fixes OpenRouter failover, Laravel 12.75 backports two security fixes, and Rust and Go starters hit 0.2."
+date: 2026-12-07T08:50:00Z
+snippet: "composer update laravel/ai laravel/framework"
+categories: [laravel]
+tags: [laravel, release, upgrade, testing]
+---
+Laravel shipped so much between December 1 and December 4 that the small releases got buried. A patch that fixes your failover, a Laravel 12 release with two security backports, and two starter apps that moved to 0.2 in the same hour. This is the quick tour of what slipped past you.
+
+The big stories have their own posts, linked below. This one covers the rest, and tells you what to do on Monday morning.
+
+<TLDR
+  audience="Laravel 12 and 13 developers using the Laravel AI SDK, anyone still on Laravel 12 in production, and people trying the Rust and Go betas"
+  learn={['What AI SDK 1.4.3 adds: documents() on a vector store, image edit masks, and OpenRouter errors that finally trigger failover', 'Which two 12.75 fixes are security fixes, and the other validation and encryption changes in the release', 'What the 0.2 bumps of the Laravel Rust and Laravel Go starter apps change, and where the upgrade guides are', 'Where to read the big releases of the week: AI SDK 1.5, Converse 1.1, Boost 2.11, Laravel 13.45']}
+  tested="Release notes and linked pull requests read for laravel/ai 1.4.3, laravel/framework 12.75.0, laravel/rust 0.1.3 and 0.2.0, laravel/go 0.2.0. We did not run a lab for this roundup, so behaviour described here comes from the PR descriptions. The Laravel 13 versions of the security fixes were tested in the linked 13.45 post."
+>
+
+- **AI SDK 1.4.3** (Dec 1) adds `$store->documents()` to list what is in a vector store, a `mask` option for OpenAI image edits, and makes OpenRouter errors inside a 200 response trigger failover.
+- **Laravel 12.75.0** (Dec 1) backports the SVG `dimensions` fix and the backslash URI fix. Update this week if you are on 12.
+- Also in 12.75: MAC checks across all decryption keys, `not_in` with numerically equal values, and two `TypeError` to validation failure fixes.
+- **Laravel Rust 0.2.0** and **Laravel Go 0.2.0** starter apps (Dec 4) need the matching 0.2 framework. Both ship an upgrade agent skill.
+
+</TLDR>
+
+## The week at a glance
+
+| Package | Version | Released (UTC) | Should you hurry? |
+|---|---|---|---|
+| `laravel/ai` | 1.4.3 | Dec 1 | Soon, if you use OpenRouter or vector stores. 1.5.0 came a day later |
+| `laravel/framework` (12.x line) | 12.75.0 | Dec 1 | **Yes**, it carries two security fixes |
+| `laravel/rust` | 0.1.3, 0.2.0 | Dec 3, Dec 4 | Only if you are trying the beta |
+| `laravel/go` | 0.2.0 | Dec 4 | Only if you are trying the beta |
+
+The headline releases of the week have their own posts:
+
+- [Laravel 13.45: SVG upload XSS, backslash redirects and spoofed IPs fixed](/laravel-13-45-svg-xss-redirects-trusted-proxies), the Laravel 13 side of the 12.75 security fixes.
+- [Laravel AI SDK 1.5: Open Responses and the Laravel Cloud gateway](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway).
+- [Laravel Rust, Converse and Agent Kit: what launched on 1 December](/laravel-rust-converse-agent-kit).
+- [Laravel Go is in beta: what it is, and running it with Vue](/laravel-go-beta-inertia-vue).
+- [Laravel Converse 1.1: Microsoft Teams bots and translated messages](/laravel-converse-1-1-microsoft-teams-translations).
+- [Laravel Boost 2.11: Testbench support and sharper rules](/laravel-boost-2-11-testbench-rules).
+
+The Inertia client, Inertia Laravel, Wayfinder and Reverb had no new releases this week.
+
+## AI SDK 1.4.3: the patch you can skip, until you can't
+
+1.4.3 landed on December 1, the day before 1.5.0. If you are going to 1.5 anyway, you get all of this for free. If you are staying on 1.4 for now, here is what changes.
+
+### List the documents in a vector store
+
+A `Store` could add and remove documents, but never tell you what was inside. Now it can ([#1264](https://github.com/laravel/ai/pull/1264)):
+
+```php title="app/Console/Commands/PruneFailedDocuments.php"
+use Laravel\Ai\Enums\StoreDocumentStatus;
+use Laravel\Ai\Stores;
+
+$store = Stores::get('vs_123');
+
+$store->documents()
+    ->filter(fn ($document) => $document->status === StoreDocumentStatus::Failed)
+    ->each(fn ($document) => $store->remove($document));
+```
+
+`documents()` returns a `LazyCollection`, so pages are fetched only as you iterate. `->first()` or `->take(10)` will not walk the whole store. Each `StoreDocument` has an `id`, a `fileId` (null on Gemini), a normalized `status` and your `metadata`. OpenAI, Azure OpenAI and Gemini are covered, and `Stores::fake()` lists documents too.
+
+<Callout type="heads-up" title="Custom gateways need to implement it">
+
+`documents()` throws a `LogicException` when a custom gateway or provider does not implement `listFiles()` and `listStoreFiles()`. They move into the interfaces in 2.x, so this is not a breaking change in 1.x.
+
+</Callout>
+
+### OpenRouter errors now fail over
+
+OpenRouter can send an error in the body of a **200** response once generation has started. The SDK threw those as a plain `AiException`, so an upstream rate limit never became a `RateLimitedException` and failover treated it as permanent ([#1263](https://github.com/laravel/ai/pull/1263)). Now code 429 throws `RateLimitedException`, and overloaded status codes such as 502 and 503 throw `ProviderOverloadedException`. If you list OpenRouter first in a failover array, this is the fix that matters.
+
+### The rest of 1.4.3
+
+| Change | What it does | PR |
+|---|---|---|
+| OpenAI image edit masks | Pass a `mask` provider option and it goes to the edits endpoint as the multipart `mask` file | [#1260](https://github.com/laravel/ai/pull/1260) |
+| Usage kept when a stream fails | `StepFailed` and `StreamErrorException` carry a `usage` property. Anthropic and OpenAI report it, other providers give `null` | [#1248](https://github.com/laravel/ai/pull/1248) |
+| Resumed tool results in call order | Fixes Anthropic's `Invalid signature in thinking block` after approving a gated tool call that was not the last in its step | [#1247](https://github.com/laravel/ai/pull/1247) |
+| `SimilaritySearch` override | A protected `search()` method, so a subclass can read extra arguments without copying `handle()` | [#1237](https://github.com/laravel/ai/pull/1237) |
+| OpenRouter | `CacheInstructions` is honoured, and large PDF attachments are no longer rejected | [#1256](https://github.com/laravel/ai/pull/1256), [#1267](https://github.com/laravel/ai/pull/1267) |
+| `ProviderToolEvent` | Includes `invocation_id` | [#1252](https://github.com/laravel/ai/pull/1252) |
+| Provider text models | Updated to the latest releases | [#1261](https://github.com/laravel/ai/pull/1261) |
+| Boost skill | Shows the conversation ownership check | [#1266](https://github.com/laravel/ai/pull/1266) |
+
+The image edit mask looks like this. Scope it to OpenAI when you fail over, because provider options go to every provider in the list:
+
+```php title="app/Actions/RemoveObject.php"
+use Laravel\Ai\Files;
+use Laravel\Ai\Image;
+use Laravel\Ai\Providers\Provider;
+
+$image = Image::of('Remove the selected object')
+    ->attachments([Files\Image::fromStorage('source.png')])
+    ->withProviderOptions(fn (Provider $provider) => $provider->name() === 'openai'
+        ? ['mask' => Files\Image::fromStorage('mask.png')]
+        : [])
+    ->generate(['openai', 'gemini']);
+```
+
+A mask without an image to edit throws an `InvalidArgumentException`. For the Vue side of an AI feature, see [Call the Laravel AI SDK from a Vue page](/laravel-ai-sdk-vue).
+
+## Laravel 12.75.0: update this week
+
+12.75 came out one minute before 13.45 and carries the same two security fixes. The long version, with examples, is in [the 13.45 post](/laravel-13-45-svg-xss-redirects-trusted-proxies). The short version:
+
+- **SVG and `dimensions`** ([#62715](https://github.com/laravel/framework/pull/62715)): an SVG must be explicitly allowed for the `dimensions` rule to pass it. If you accept SVG avatars or logos, add `image:allow_svg`, `mimes:svg` or `mimetypes:image/svg+xml` to that field on purpose.
+- **Backslashes in the URI authority** ([#62717](https://github.com/laravel/framework/pull/62717)): they are parsed like browsers do, which closes the `https://evil.com\@app.test` style of redirect trick.
+
+<Callout type="pro-tip" title="No advisory, still a security fix">
+
+Laravel 12 is inside its security window until February 2027. If you are not ready for 13, keep taking 12.x releases. The upgrade path is covered in [Laravel 12 to 13 upgrade checklist for Inertia + Vue apps](/laravel-12-to-13-upgrade-checklist-vue).
+
+</Callout>
+
+### The rest of 12.75
+
+| Fix | What changed | PR |
+|---|---|---|
+| MAC check on key rotation | With previous keys configured, `Encrypter::decrypt()` used to stop at the first matching key, so work depended on its position in the list. It now checks the MAC against every key, then decrypts once | [#62628](https://github.com/laravel/framework/pull/62628) |
+| `not_in` | Numerically equal values and arrays no longer slip through. Each array element is checked | [#62703](https://github.com/laravel/framework/pull/62703) |
+| Validation `TypeError` | `starts_with`, `ends_with`, `lowercase`, `min_digits` and friends fail validation on an array instead of throwing a 500 | [#62629](https://github.com/laravel/framework/pull/62629) |
+| Date rules | `after:start_date` treats an array in the other field as an unparseable date, not a 500 | [#62630](https://github.com/laravel/framework/pull/62630) |
+| `distinct` | Matches keys with the same wildcard pattern as rule expansion, and is faster on large arrays | [#62667](https://github.com/laravel/framework/pull/62667) |
+| Wildcard lookups | Faster wildcard attribute lookups during validation | [#62668](https://github.com/laravel/framework/pull/62668) |
+| Laravel Cloud | Line log formatter in the build and deploy phase | [#62673](https://github.com/laravel/framework/pull/62673) |
+
+The `not_in` change is the one that can surprise you, because a rule that passed yesterday can fail today:
+
+| Rule | Value | Before | After |
+|---|---|---|---|
+| `array\|not_in:admin` | `["user", "admin"]` | passes | fails |
+| `not_in:admin` | `["admin"]` | passes | fails |
+
+That is the correct behaviour, but check forms that post arrays against a `not_in` list.
+
+## Laravel Rust and Laravel Go: the starters move to 0.2
+
+Both starter apps shipped small patches first, then a 0.2 bump on December 4. Neither is a feature release. They follow the framework.
+
+**`laravel/rust`:**
+
+- **0.1.3** works with laravel-rust 0.1.5, returns 404 instead of 419 for missing routes, uses unsigned integer database IDs, and watches migrations and schema dumps in `npm run dev`. It also guards the Welcome page's WebGPU terrain against early unmount and fixes agent skill examples.
+- **0.2.0** requires laravel-rust 0.2, declares migrations at module level in `src/app.rs`, and adds an `upgrading-laravel-rust` agent skill. The [upgrade guide](https://github.com/laravel/rust-framework/blob/0.x/UPGRADE.md) is in the framework repo.
+
+**`laravel/go` 0.2.0:**
+
+- Requires go.laravel.com v0.2.0. The [upgrade guide](https://github.com/laravel/go-framework/blob/0.x/docs/upgrade.md) is in the framework repo.
+- Agent skills are updated for typed channel callbacks and context-aware policy abilities.
+- Reads your own writes with read replicas by default.
+- Adds an `upgrading-laravel-go` agent skill.
+
+Both are betas, so expect more of these. If you want the background first, read [what launched on 1 December](/laravel-rust-converse-agent-kit) and [Laravel Go with Vue](/laravel-go-beta-inertia-vue).
+
+## Upgrade notes
+
+- **Laravel 12:** `composer update laravel/framework` to 12.75.0 this week. Add an explicit SVG rule to any upload field that should accept SVG, and re-test forms that post arrays through `not_in`.
+- **Laravel 13:** take 13.45.0. It has the same fixes.
+- **Laravel AI SDK:** `composer update laravel/ai`. You can go straight to 1.5.x, which includes 1.4.3. If you fail over from OpenRouter, run a test that simulates a 429 inside a 200 body.
+- **Rust and Go starters:** upgrade the framework crate or module and the starter together, and run the upgrading agent skill if you use an AI coding agent.
+
+## Recap
+
+- AI SDK 1.4.3 adds `documents()` for vector stores, image edit masks, and OpenRouter errors that trigger failover.
+- Laravel 12.75.0 backports the SVG `dimensions` and backslash URI fixes, so Laravel 12 apps should update now.
+- The rest of 12.75 is validation and encryption hardening, with `not_in` the one to retest.
+- Laravel Rust and Laravel Go starters reached 0.2.0 and need the matching framework version.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Should I install 1.4.3 or jump to 1.5?', a: 'If you are ready for 1.5, go straight there. It includes everything in 1.4.3. Stay on 1.4.x only if you need to avoid the new providers for now.' },
+  { q: 'Is Laravel 12.75 a security release?', a: 'It backports the SVG dimensions rule fix and the backslash URI authority fix, both security fixes. We could not find a published advisory when we wrote this, so treat it as an update-this-week release.' },
+  { q: 'Will not_in break my forms?', a: 'Only if a form posts an array or a numerically equal string that your list was meant to reject. The old behaviour let those through, so the new one is stricter by design.' },
+  { q: 'Do I need Laravel Rust or Laravel Go to use Inertia and Vue?', a: 'No. Laravel with PHP is not going away, and both projects are betas. The 0.2 bumps matter only if you are already trying them.' },
+  { q: 'Does documents() work on every provider?', a: 'It is covered for OpenAI, Azure OpenAI and Gemini. A custom gateway has to implement the listing methods or it throws a LogicException.' },
+]} />
+
+## Next steps
+
+- [Laravel 13.45: SVG upload XSS, backslash redirects and spoofed IPs fixed](/laravel-13-45-svg-xss-redirects-trusted-proxies)
+- [Laravel AI SDK 1.5: Open Responses and the Laravel Cloud gateway](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway)
+- [Laravel Rust, Converse and Agent Kit: what launched on 1 December](/laravel-rust-converse-agent-kit)
+- [Laravel Go is in beta: what it is, and running it with Vue](/laravel-go-beta-inertia-vue)
+- [This week in Laravel & Inertia, Nov 30: AI SDK 1.4.2 and Laravel 12.74](/this-week-in-laravel-inertia-2026-11-30)
+
+## Sources
+
+- [laravel/ai v1.4.3 release notes](https://github.com/laravel/ai/releases/tag/v1.4.3): [#1260](https://github.com/laravel/ai/pull/1260), [#1264](https://github.com/laravel/ai/pull/1264), [#1263](https://github.com/laravel/ai/pull/1263), [#1248](https://github.com/laravel/ai/pull/1248), [#1247](https://github.com/laravel/ai/pull/1247), [#1237](https://github.com/laravel/ai/pull/1237), [#1256](https://github.com/laravel/ai/pull/1256), [#1267](https://github.com/laravel/ai/pull/1267), [#1252](https://github.com/laravel/ai/pull/1252), [#1261](https://github.com/laravel/ai/pull/1261), [#1266](https://github.com/laravel/ai/pull/1266)
+- [laravel/framework v12.75.0 release notes](https://github.com/laravel/framework/releases/tag/v12.75.0): [#62715](https://github.com/laravel/framework/pull/62715), [#62717](https://github.com/laravel/framework/pull/62717), [#62628](https://github.com/laravel/framework/pull/62628), [#62703](https://github.com/laravel/framework/pull/62703), [#62629](https://github.com/laravel/framework/pull/62629), [#62630](https://github.com/laravel/framework/pull/62630), [#62667](https://github.com/laravel/framework/pull/62667), [#62668](https://github.com/laravel/framework/pull/62668), [#62673](https://github.com/laravel/framework/pull/62673)
+- [laravel/rust v0.1.3](https://github.com/laravel/rust/releases/tag/v0.1.3) and [v0.2.0](https://github.com/laravel/rust/releases/tag/v0.2.0)
+- [laravel/go v0.2.0](https://github.com/laravel/go/releases/tag/v0.2.0)
+- [Laravel support policy](https://laravel.com/docs/13.x/releases#support-policy)
