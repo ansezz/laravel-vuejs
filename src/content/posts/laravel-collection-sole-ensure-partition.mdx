@@ -1,0 +1,298 @@
+---
+id: 234
+title: "Laravel sole(), ensure() and partition(): stop shipping bad data"
+seoTitle: "Laravel Collection sole(), ensure(), partition() Gotchas"
+excerpt: "first() hides duplicates, a foreach of instanceof checks hides bugs, and two filter() calls walk twice. Three collection methods fix that, plus one Inertia trap."
+date: 2026-12-07T10:30:00Z
+snippet: "[$inStock, $later] = $items->ensure(LineItem::class)->partition->inStock"
+categories: [laravel, vuejs]
+tags: [laravel, php, inertia, vuejs]
+---
+A user ends up with two "default" addresses. Your checkout calls `$addresses->firstWhere('is_default', true)`, picks one at random, and ships the parcel to their old flat. Nobody gets an error. You find out from a support ticket.
+
+Laravel collections have three small methods that turn this kind of silent bad data into a loud, early failure: `sole()`, `ensure()` and `partition()`. Each has one detail that bites, and one of them breaks Vue props.
+
+<TLDR
+  audience="Laravel + Vue developers who shape collections into Inertia props, read data from sessions, SDKs or webhooks, and want bad data to fail early"
+  learn={['When sole() beats first() and firstWhere(), and how hasSole() avoids the exception', 'How ensure() checks item types, and the type names that always fail', 'Why partition() output can reach Vue as an object instead of an array', 'Why a collection sole() is a 500 while a query sole() is a 404']}
+  tested="Laravel 13.45.0 · PHP 8.4 · Pest 4.7 · inertia-laravel 3.5 · SQLite (18 tests, 87 assertions)"
+>
+
+- `sole()` returns the only item that matches. Zero matches throw `ItemNotFoundException`, two or more throw `MultipleItemsFoundException`. `first()` silently returned one of the two "default" addresses in the lab, and `sole()` refused with `2 items were found.` Use `hasSole()` (Laravel 12.49+ and 13) when you would rather branch than throw.
+- `ensure(LineItem::class)` throws `UnexpectedValueException` on the first item of the wrong type. It accepts parent classes and interfaces, and primitives by their `get_debug_type()` name: `int`, `float`, `bool`. `integer`, `double` and `boolean` always fail.
+- `[$pass, $fail] = $items->partition(...)` walks once and gives you both halves. They **keep their original keys**, so `$fail` was `{"1":…,"3":…}` in the Inertia JSON and `fail.length` is `undefined` in Vue. Add `->values()`.
+- A query `->sole()` maps to a 404 when nothing matches. A collection `->sole()` is a plain 500. Choose which one you call on purpose.
+
+</TLDR>
+
+## What they are and why most people miss them
+
+All three live on `Illuminate\Support\Collection`, so they work on Eloquent results, `collect($array)` and most of them on `LazyCollection` too:
+
+| Method | Returns | Fails with | In the framework since |
+|---|---|---|---|
+| `sole($filter)` | the one matching item | `ItemNotFoundException`, `MultipleItemsFoundException` | Laravel 8 |
+| `hasSole($filter)` / `hasMany($filter)` | `bool` | never throws | Laravel 12.49 / 12.50, in 13 |
+| `ensure($types)` | the same collection | `UnexpectedValueException` | Laravel 10 (several types since 10.34) |
+| `partition($filter)` | a collection of two collections | never throws | Laravel 5 |
+
+People miss them because the "usual" code works on happy data. `first()` returns something, a `foreach` with `instanceof` is easy to write, and two `filter()` calls read fine. The bugs only show up when the data is wrong, which is exactly when you want a clear error.
+
+## The usual way vs the gems
+
+### One default address: first() vs sole()
+
+<CodeCompare before="Picks one, hides the duplicate" after="Exactly one, or a loud error">
+
+```php title="app/Http/Controllers/CheckoutController.php"
+$address = $user->addresses->firstWhere('is_default', true);
+
+// two defaults? you get the first one, no warning
+// zero defaults? you get null and a crash three lines later
+```
+
+```php title="app/Http/Controllers/CheckoutController.php"
+$address = $user->addresses->sole('is_default', true);
+
+// zero  -> ItemNotFoundException
+// two+  -> MultipleItemsFoundException('2 items were found.')
+```
+
+</CodeCompare>
+
+`sole()` takes the same arguments as `where()`: a closure, a key and value, or a key, operator and value. With no argument it asserts the whole collection has exactly one item:
+
+```php
+$addresses->sole(fn (Address $a) => $a->is_default);
+$addresses->sole('city', '!=', 'Meknes');
+collect([['product' => 'Desk']])->sole(); // ['product' => 'Desk']
+```
+
+Not every duplicate deserves an exception. `hasSole()` and `hasMany()` answer the same question with a boolean:
+
+```php
+if (! $user->addresses->hasSole('is_default', true)) {
+    return to_route('addresses.index')->with('error', 'Pick one default address first.');
+}
+```
+
+### Type checks: a foreach vs ensure()
+
+<CodeCompare before="Hand-rolled type check" after="One line">
+
+```php title="app/Services/CartTotals.php"
+foreach ($items as $i => $item) {
+    if (! $item instanceof LineItem) {
+        throw new UnexpectedValueException("Bad item at {$i}");
+    }
+}
+```
+
+```php title="app/Services/CartTotals.php"
+$items->ensure(LineItem::class);
+
+// or several allowed types
+$items->ensure([LineItem::class, ShippingFee::class]);
+```
+
+</CodeCompare>
+
+`ensure()` returns the same collection, so it chains. It accepts a parent class or an interface: `ensure(Money::class)` passed for `LineItem implements Money` in the lab.
+
+### Two halves: two filter() calls vs partition()
+
+<CodeCompare before="Walks the list twice" after="Walks it once">
+
+```php
+$inStock = $items->filter(fn (LineItem $i) => $i->inStock);
+$later = $items->reject(fn (LineItem $i) => $i->inStock);
+```
+
+```php
+[$inStock, $later] = $items->partition(fn (LineItem $i) => $i->inStock);
+
+// higher-order shortcut, same result
+[$inStock, $later] = $items->partition->inStock;
+```
+
+</CodeCompare>
+
+`partition()` also takes a key (`partition('archived')`) or a key, operator and value (`partition('total', '>', 100)`). It always returns exactly two collections, even when every item lands on one side.
+
+## Real-world example: an Inertia checkout page
+
+The cart comes from a repository that reads the session, so its items are whatever was stored there last week. The page needs one default address and two lists: items that ship now and items that ship later.
+
+```php title="app/Http/Controllers/CheckoutController.php"
+public function show(Request $request, CartRepository $cart)
+{
+    $addresses = $request->user()->addresses;
+
+    if (! $addresses->hasSole('is_default', true)) {
+        return to_route('addresses.index')->with('error', 'Pick one default address first.');
+    }
+
+    $items = $cart->items()->ensure(LineItem::class); // [!code highlight]
+
+    [$now, $later] = $items->partition(fn (LineItem $i) => $i->inStock);
+
+    return Inertia::render('Checkout/Show', [
+        'address' => $addresses->sole('is_default', true)->only('id', 'city'),
+        'shipsNow' => $now->values(), // [!code highlight]
+        'shipsLater' => $later->values(), // [!code highlight]
+    ]);
+}
+```
+
+```vue title="resources/js/Pages/Checkout/Show.vue"
+<script setup lang="ts">
+type LineItem = { sku: string; cents: number; inStock: boolean }
+
+defineProps<{
+  address: { id: number; city: string }
+  shipsNow: LineItem[]
+  shipsLater: LineItem[]
+}>()
+</script>
+
+<template>
+  <p>Shipping to {{ address.city }}</p>
+
+  <p v-if="shipsLater.length" class="notice">
+    {{ shipsLater.length }} item(s) ship later
+  </p>
+
+  <ul>
+    <li v-for="item in shipsNow" :key="item.sku">{{ item.sku }}</li>
+  </ul>
+</template>
+```
+
+In the lab the user with two default addresses was redirected, the user with one got the page, and both lists arrived as JSON arrays. Remove the two `->values()` calls and the next section happens.
+
+## Gotchas
+
+### partition() keeps keys, and Vue gets an object
+
+`partition()` copies each item with its original key. With four projects where items 1 and 3 are archived, the halves had keys `[0, 2]` and `[1, 3]`. PHP's `json_encode()` only writes a JSON array for a list that starts at 0 with no gaps, so this is what the Inertia response contained:
+
+```json
+"archived": { "1": { "id": 2, "name": "Beta" }, "3": { "id": 4, "name": "Delta" } }
+```
+
+In Vue, `v-for` still loops over an object, so the list looks fine. But `archived.length` is `undefined`, so a `v-if="archived.length"` banner never shows, and `archived.map(...)` throws `TypeError`. The first half is not safe either: it was `{"0":…,"2":…}`.
+
+<Callout type="gotcha" title="pluck() hides the bug in tests">
+
+`$archived->pluck('name')` encoded as a clean `["Beta","Delta"]` in the lab, because `pluck()` builds a new list. `$archived->map->name` kept the keys. If your test asserts on `pluck()`, it passes while the real prop is an object. Call `->values()` on every half you send to the front end.
+
+</Callout>
+
+### ensure() speaks get_debug_type(), not gettype()
+
+`ensure()` compares each item with `get_debug_type($item)`. Those names are `int`, `float`, `bool`, `string`, `array` and `null`. The older `gettype()` names never match:
+
+| You write | Item | Result |
+|---|---|---|
+| `ensure('int')` | `1` | passes |
+| `ensure('integer')` | `1` | throws: `but 'int' found at position 0` |
+| `ensure('double')` | `1.5` | throws |
+| `ensure('boolean')` | `true` | throws |
+| `ensure('float')` | `1` | throws, an `int` is not a `float` |
+| `ensure('int')` | `'1'` | throws, no coercion |
+| `ensure(['string', 'null'])` | `'a'`, `null` | passes |
+
+It also checks only once. The docs say it outright, and the lab confirmed it: `push(new Coupon())` after `ensure(LineItem::class)` went in without complaint.
+
+### The position in the error message can lie
+
+The message uses `sprintf('... position %d', $key)`. On a list that is the index (`found at position 2`). On a keyed collection, a string key such as `'promo'` prints as `position 0`. Do not trust the number on keyed data; log the key yourself if you need it.
+
+### ensure() on a LazyCollection runs the source twice
+
+`ensure()` is built on `each()`, which walks the whole lazy collection right away and then returns it. The next loop walks it again. In the lab a generator ran twice, and `Address::cursor()->ensure(Address::class)->each(...)` ran **2** queries instead of 1. On an export of a million rows that doubles the work. Check types inside the loop that already reads the rows.
+
+`sole()` on a `LazyCollection` is the opposite: it stops after the second match. On a 1,000 item generator it pulled 4 items before throwing `MultipleItemsFoundException`.
+
+### Collection sole() is a 500, query sole() is a 404
+
+There are two `sole()` methods, and Laravel's exception handler treats them differently:
+
+| Call | Nothing found | More than one |
+|---|---|---|
+| `Address::where(...)->sole()` (query, runs `limit 2`) | `ModelNotFoundException` → **404** | `MultipleRecordsFoundException` → 500 |
+| `Address::all()->sole(...)` (collection) | `ItemNotFoundException` → **500** | `MultipleItemsFoundException` → 500 |
+| `Address::all()->firstOrFail(...)` (collection) | `ItemNotFoundException` → **500** | (returns the first) |
+
+That is usually right: a missing row from the URL is the visitor's problem, a broken invariant in loaded data is yours. If you want a 404 from loaded data, use `hasSole()` and `abort(404)`.
+
+### sole('key', value) compares loosely
+
+The key and value form uses the same `==` as `where()`. `collect([['id' => '7'], ['id' => 8]])->sole('id', 7)` returned the `'7'` row. Use `sole('id', '===', 7)` when the type matters.
+
+<Diagram
+  name="laravel-collection-sole-ensure-partition"
+  alt="A decision flow for shaping a collection before it becomes Inertia props. If you need exactly one item, use sole(), which throws when there are zero or several matches, or hasSole() when you would rather branch with a redirect. If you need to be sure every item has the right type, use ensure() with class, interface or get_debug_type names like int and float, and avoid it on lazy collections because it walks the source twice. If you need two groups, use partition(), then call values() on both halves before sending them to Vue, because partition keeps the original keys and a gappy list becomes a JSON object."
+  caption="One item? sole(). Right types? ensure(). Two groups? partition(), then values()."
+/>
+
+## Try it yourself
+
+<TryIt title="See partition() turn a list into an object">
+
+In `php artisan tinker`:
+
+```php
+[$even, $odd] = collect(['a', 'b', 'c', 'd'])->partition(fn ($v, $i) => $i % 2 === 0);
+
+json_encode($odd);           // {"1":"b","3":"d"}
+json_encode($odd->values()); // ["b","d"]
+
+collect([1])->ensure('integer'); // UnexpectedValueException: ... but 'int' found at position 0.
+collect([1, 2])->hasSole();      // false
+```
+
+</TryIt>
+
+## How useful is this?
+
+| | Score |
+|---|---|
+| Time saved per use | ★★★☆☆ Each one replaces 3 to 6 lines and a hand-written exception |
+| How often you'll reach for it | ★★★★☆ Default records, cart items, webhook payloads, any "active vs archived" page |
+| Risk if misused | ★★★☆☆ A collection `sole()` is a 500, `partition()` without `values()` breaks Vue props |
+| **Overall** | **4 / 5**: small methods that turn silent data bugs into errors you can read |
+
+## Recap
+
+- `sole()` means "exactly one". Use it where `first()` would hide a duplicate, and `hasSole()` when you would rather redirect than throw.
+- `ensure()` checks item types once, with classes, interfaces or `get_debug_type()` names (`int`, not `integer`).
+- `partition()` splits in one pass and keeps keys. Call `->values()` on both halves before they become Inertia props.
+- `ensure()` on a `LazyCollection` walks the source twice; `sole()` on one stops early.
+- Query `sole()` gives a 404 for nothing found; collection `sole()` gives a 500.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'What is the difference between first() and sole() in Laravel collections?', a: 'first() returns the first match or null and ignores any others. sole() returns the match only if it is the only one, and throws ItemNotFoundException for zero or MultipleItemsFoundException for more than one.' },
+  { q: 'Why does my partition() result arrive in Vue as an object?', a: 'partition() keeps the original keys, so one half has gaps like 1 and 3. json_encode() writes that as a JSON object. Call ->values() on each half before passing it to Inertia::render().' },
+  { q: 'Why does ensure(\'integer\') fail on integers?', a: 'ensure() compares with get_debug_type(), which returns int, float and bool. Use ensure(\'int\'), ensure(\'float\') and ensure(\'bool\').' },
+  { q: 'Does a collection sole() return a 404 like a query sole()?', a: 'No. A query sole() throws ModelNotFoundException, which Laravel renders as 404. A collection sole() throws ItemNotFoundException, which is a 500. Use hasSole() and abort(404) if you need a 404.' },
+  { q: 'Is hasSole() available in my Laravel version?', a: 'hasSole() was added in Laravel 12.49 (January 2026) and is in Laravel 13, with hasMany() shortly after. On older versions use $collection->filter($callback)->count() === 1.' },
+]} />
+
+## Next steps
+
+- [LazyCollection::remember() for exports](/laravel-lazy-collection-remember-exports), when a lazy source should not run twice
+- [Arr::from(), Arr::hasAny() and Str::apa()](/laravel-arr-from-hasany-str-apa), more small helpers for shaping data
+- [Model::shouldBeStrict()](/laravel-model-should-be-strict), loud failures for Eloquent too
+- [API resources with Vue](/laravel-api-resources-vue), the other way to shape Inertia props
+
+## Sources
+
+- [Laravel 13 docs: sole()](https://laravel.com/docs/13.x/collections#method-sole), [hasSole()](https://laravel.com/docs/13.x/collections#method-hassole), [ensure()](https://laravel.com/docs/13.x/collections#method-ensure), [partition()](https://laravel.com/docs/13.x/collections#method-partition)
+- [Laravel 13 docs: Eloquent collection partition()](https://laravel.com/docs/13.x/eloquent-collections#method-partition)
+- [Laravel 13 docs: sole() on the query builder](https://laravel.com/docs/13.x/queries#retrieving-a-single-row-column-from-a-table)
+- [PR #58463: add hasSole() to collections](https://github.com/laravel/framework/pull/58463), [PR #58550: add hasMany()](https://github.com/laravel/framework/pull/58550)
+- [PR #49127: allow multiple types in ensure()](https://github.com/laravel/framework/pull/49127)
+- [Source: Collection::sole()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Collections/Collection.php), [EnumeratesValues::ensure() and partition()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Collections/Traits/EnumeratesValues.php)

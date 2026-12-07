@@ -1,0 +1,11 @@
+flowchart TD
+  A["A collection about to become Inertia props"] --> B{"What do you need?"}
+  B -- "Exactly one item" --> C{"Is a duplicate a bug?"}
+  C -- "Yes, fail loudly" --> D["sole(): throws on 0 or 2+ (a 500)"]
+  C -- "No, send the user somewhere" --> E["hasSole(): redirect or abort(404)"]
+  B -- "Every item the right type" --> F["ensure(LineItem::class) or ensure('int')"]
+  F --> G["Not on a LazyCollection: it walks the source twice"]
+  B -- "Two groups" --> H["partition(): one pass, keeps original keys"]
+  H --> I["values() on both halves"]
+  I --> J["Vue gets two arrays, length works"]
+  H -- "skip values()" --> K["Gappy keys become a JSON object in Vue"]
