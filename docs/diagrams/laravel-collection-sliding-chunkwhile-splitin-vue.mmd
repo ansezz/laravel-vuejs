@@ -1,0 +1,12 @@
+flowchart TD
+  A["A collection for a Vue page"] --> B{"What shape does the page need?"}
+  B -- "Change between neighbours" --> C["sliding(2), then last minus first. A window larger than the data is empty."]
+  B -- "Runs or streaks" --> D["Sort first, then chunkWhile with the last item of the chunk"]
+  B -- "Columns" --> E{"Balanced?"}
+  D --> F["Dates: addDay then isSameDay. diffInDays is a signed float."]
+  E -- "Yes" --> G["split gives 4, 3, 3"]
+  E -- "No, full columns" --> H["splitIn gives 4, 4, 2 and may return fewer groups"]
+  C --> I["All keep the original keys"]
+  D --> I
+  H --> I
+  I --> J["map values and values before Inertia, or later groups become JSON objects"]
