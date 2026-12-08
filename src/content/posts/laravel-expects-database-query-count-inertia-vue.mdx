@@ -1,0 +1,198 @@
+---
+id: 235
+title: "Laravel expectsDatabaseQueryCount(): 5 traps for N+1 tests"
+excerpt: "One line in a feature test fails the build when an Inertia page goes from 1 query back to 11. How the count works, and five details that make it lie. Measured on Laravel 13.45."
+date: 2026-12-08T12:30:00Z
+snippet: "$this->expectsDatabaseQueryCount(1)"
+categories: [laravel, vuejs]
+tags: [laravel, php, inertia, testing]
+---
+You fixed the N+1 on the customers page. The Vue list now shows "3 orders" per row from one `withCount()` query. Two sprints later someone adds `->orders->count()` in a resource "just for the badge", the page quietly makes 11 queries again, and nothing fails. The page still renders the same props.
+
+Laravel has a one-line assertion for that: `expectsDatabaseQueryCount()`. It is easy to write and easy to misread.
+
+<TLDR
+  audience="Laravel + Vue developers who have fixed an N+1 on an Inertia page and want a test that keeps it fixed"
+  learn={['How to lock a page to an exact number of queries with one line', 'Why the check runs at tear-down and what the failure message tells you', 'Why it counts from the moment you call it, and why two calls cannot scope two sections', 'What gets counted: shared props, a database cache store, every connection', 'Why preventLazyLoading() does not replace it']}
+  tested="Laravel 13.45.0 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 · SQLite (13 tests, 62 assertions)"
+>
+
+- `$this->expectsDatabaseQueryCount(1)` at the top of a feature test fails if the test does not run exactly 1 query. For a list of 10 customers, `->orders->count()` in a loop ran **11** queries, `withCount('orders')` ran **1**, and a paginator with `withCount` ran **2**.
+- It is an exact match, not a maximum. After a fix, the old number fails too: `Expected 11 database queries on the [sqlite] connection. 1 occurred.`
+- The check is queued for tear-down, so the failure comes after the test body, and it only reports a number. There is no list of SQL.
+- It counts from the line where you call it. Ten inserts after the call counted as 10; ten before it counted as 0. Calling it twice does not scope two sections: the first call counted 6 where the second counted 3.
+- A shared Inertia prop that runs one query moved the same page from 1 to 2. With no connection argument it counts every connection (3 queries across two), and only the named one if you pass a name.
+
+</TLDR>
+
+## The page we are protecting
+
+```php title="app/Http/Controllers/CustomerController.php"
+public function index()
+{
+    return Inertia::render('Customers/Index', [
+        'customers' => Customer::withCount('orders')->orderBy('id')->get()
+            ->map(fn ($c) => [
+                'id' => $c->id,
+                'name' => $c->name,
+                'orders_count' => $c->orders_count,
+            ]),
+    ]);
+}
+```
+
+```vue title="resources/js/Pages/Customers/Index.vue"
+<script setup lang="ts">
+defineProps<{ customers: { id: number; name: string; orders_count: number }[] }>()
+</script>
+
+<template>
+  <ul>
+    <li v-for="c in customers" :key="c.id">{{ c.name }}: {{ c.orders_count }} orders</li>
+  </ul>
+</template>
+```
+
+The Vue side only sees props. Whether `orders_count` came from one grouped query or from ten separate ones is invisible there. The test has to be on the PHP side.
+
+## The one-line test
+
+```php title="tests/Feature/CustomerIndexTest.php"
+it('lists customers in one query', function () {
+    $this->expectsDatabaseQueryCount(1);
+
+    $this->get('/customers')
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('Customers/Index')
+            ->has('customers', 10)
+            ->where('customers.0.orders_count', 3));
+});
+```
+
+Keep the `assertInertia` part. A query-count test passes happily on a page that returns the wrong data, so pin the output as well.
+
+Here is the before and after, measured on 10 customers with 3 orders each:
+
+| Version of the controller | Queries |
+|---|---|
+| `$c->orders->count()` in the map | **11** (1 list + 10 counts) |
+| `withCount('orders')` | **1** |
+| `withCount('orders')` plus `paginate(5)` | **2** (the paginator's own count query) |
+
+## Trap 1: it is exact, so improvements fail too
+
+`expectsDatabaseQueryCount(11)` against the fixed page failed:
+
+```text
+Expected 11 database queries on the [sqlite] connection. 1 occurred.
+```
+
+The assertion is `assertSame($expected, $actual)`. That is deliberate: if a page gets *cheaper*, you want to know, because a test that says 11 is now documenting a page that does not exist. The cost is that every legitimate change to the query count is a one-line edit in the test. Pagination is the usual one: the page above is 1 query as a list and 2 as a paginator.
+
+## Trap 2: it checks at tear-down, and says only a number
+
+The assertion is registered with `beforeApplicationDestroyed()`. In the lab, a test that expected 1 query and then ran the 11-query page did not throw inside the test body. One check was queued and the page returned 200.
+
+So the failure appears after your last line, and it reads:
+
+```text
+Expected 1 database queries on the [sqlite] connection. 11 occurred.
+Failed asserting that 11 is identical to 1.
+```
+
+You get a number and no SQL. To see which queries ran, temporarily add `DB::listen(fn ($q) => dump($q->sql));` at the top of the test. The repeated `select count(*) ... where customer_id = ?` is usually obvious.
+
+## Trap 3: it counts from where you call it
+
+The listener starts when you call the method. That makes the position of the line matter.
+
+| Where the call is | What it counted |
+|---|---|
+| Before creating 10 rows with `Model::create()` | 10 (the inserts) |
+| After the rows were created | 0 from the setup |
+
+If your test uses factories, call `expectsDatabaseQueryCount()` **after** the arrange step and just before the request, or the factory inserts become part of the number.
+
+It does not scope a section either. We called it for 3, ran 3 queries, called it again for 3, and ran 3 more. The first check saw 6 and failed with `6 occurred`. The second saw 3 and passed. Each call counts from its own start to the end of the test. If you need "this part used 3", put the page request in its own test.
+
+## Trap 4: what it counts is wider than you think
+
+- **Shared props.** A closure shared with `Inertia::share('orders_today', fn () => Order::count())` runs on every page render. The same page that ran 1 query ran **2**. This is the case where the test earns its keep: nobody reviews a shared prop as a performance change.
+- **A database cache store.** With `CACHE_STORE=database`, `Cache::get()` on a miss was 1 query, `Cache::remember()` on a miss was **2** (read, then write), and a warm `remember()` was 1. A page that is "cached" still costs a query per read. With the `array` store in the test environment it costs 0, so the test and production disagree. Pin the store in the test if the count matters.
+- **Every connection by default.** The listener hears queries from all connections. With one query on the default connection and two on a second SQLite connection, `expectsDatabaseQueryCount(1)` reported **3**. Pass the name to narrow it: `expectsDatabaseQueryCount(1, 'sqlite')` passed, and `(2, 'qc_other')` passed.
+- **Migrations under `LazilyRefreshDatabase`.** They run on the first query of the first test, so they were counted: in our [Laravel 13.39 notes](/laravel-13-39-keyless-models-restore-or-create) the same test saw 37 queries, and 1 with `#[WithoutMigrationEvents]`. We did not re-run that one here.
+- **Transactions are not queries.** `DB::transaction()` around 2 inserts counted **2**. The begin and commit are not counted.
+
+## Trap 5: preventLazyLoading() is not a substitute
+
+`Model::preventLazyLoading()` throws when you read a relation that was not loaded. We turned it on: the `$c->orders->count()` page threw and returned 500, so that N+1 is caught by it.
+
+But an N+1 does not need a lazy relation. This variant, with the guard still on, returned 200:
+
+```php
+'orders_count' => Order::where('customer_id', $c->id)->count(),
+```
+
+It is a plain query inside a loop, and the guard does not see it. The query-count test did: `11 occurred`. Use both. The guard finds relation loads in development, and the count pins the number for every kind of extra query: loops, shared props, middleware, a service that calls the database.
+
+<Callout type="tip" title="Which number to write down">
+
+Run the test once with a deliberately wrong number, read how many queries occurred, and check that the number is what you expect from the code (1 list, 1 count for a paginator). Do not paste in whatever the failure says without understanding it.
+
+</Callout>
+
+<Diagram
+  name="laravel-expects-database-query-count-inertia-vue"
+  alt="A flow for a feature test with expectsDatabaseQueryCount. The test arranges its data first, then calls expectsDatabaseQueryCount with a number, then requests the Inertia page. Every query from that point on, on every connection unless one is named, is counted, including shared props and database cache reads, but not transaction begin or commit. The body of the test does not fail. At tear-down the count is compared with the expected number using an exact match, so both more and fewer queries fail, and the message shows only the two numbers."
+  caption="Arrange first, call it, request the page, and the exact comparison happens at tear-down."
+/>
+
+## Try it yourself
+
+<TryIt title="Break your own page on purpose">
+
+Pick one Inertia page that you already fixed and add the test:
+
+```php
+it('lists in a fixed number of queries', function () {
+    $this->expectsDatabaseQueryCount(1);
+
+    $this->get('/customers')->assertOk();
+});
+```
+
+Run it. If it fails with a different number, read it as a measurement and work out where the extra queries come from. Then replace `withCount('orders')` with `$c->orders->count()` in the map and run it again to see the test catch the N+1.
+
+</TryIt>
+
+## Recap
+
+- Add `$this->expectsDatabaseQueryCount(N)` to the feature test of every page you have optimised, and keep an `assertInertia` check next to it.
+- Call it after the arrange step and just before the request.
+- Expect an exact number. Update it when a change is an improvement.
+- It reports only a count. Use `DB::listen` to find the queries.
+- Remember shared props, a database cache store and extra connections when the number surprises you.
+- Keep `preventLazyLoading()` as well. They catch different mistakes.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'How do I test the number of queries in a Laravel feature test?', a: 'Call $this->expectsDatabaseQueryCount($n) before the request. Laravel counts queries from that point and compares the total with $n at the end of the test.' },
+  { q: 'Is expectsDatabaseQueryCount a maximum?', a: 'No, it is an exact match. A page that runs fewer queries than you expected also fails, so lower the number when you make a page cheaper.' },
+  { q: 'Why did my query count test fail with extra queries I did not expect?', a: 'The count starts at the line where you call the method, so factory inserts after it are counted. Shared Inertia props, a database cache store and queries on other connections are counted too. Move the call below the arrange step and check the shared props.' },
+  { q: 'Can I count queries for only part of a test?', a: 'Not with this method. Each call counts from its own start to the end of the test, and two calls overlap. Put the part you care about in its own test.' },
+  { q: 'Does preventLazyLoading catch every N+1?', a: 'No. It only throws on a relation read that was not loaded. A query inside a loop, such as Order::where(...)->count(), is not a lazy load and passes the guard.' },
+]} />
+
+## Next steps
+
+- [Eager loading with limit() per parent](/laravel-eager-load-limit-per-parent), a fix worth pinning with this test
+- [Automatic eager loading](/laravel-automatic-eager-loading), the framework doing the loading for you
+- [whenCounted() and whenAggregated() for Vue props](/laravel-resource-whencounted-whenaggregated-vue), counts without extra queries
+- [Laravel 13.39 release notes](/laravel-13-39-keyless-models-restore-or-create), for `#[WithoutMigrationEvents]` and the 37-query surprise
+
+## Sources
+
+- [Laravel 13 docs: database testing assertions](https://laravel.com/docs/13.x/database-testing#available-assertions)
+- [Source: InteractsWithDatabase](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Foundation/Testing/Concerns/InteractsWithDatabase.php)
