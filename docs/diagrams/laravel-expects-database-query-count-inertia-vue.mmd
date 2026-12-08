@@ -1,0 +1,13 @@
+flowchart TD
+  A["Test arranges its data: factories, seeders"] --> B["Declare the expected query count"]
+  B --> C["Request the Inertia page"]
+  C --> D["Every query from here on is counted"]
+  D --> E{"What is counted?"}
+  E --> F["Controller queries, shared props, middleware"]
+  E --> G["Database cache reads and writes"]
+  E --> H["All connections, unless you name one"]
+  E --> I["Not counted: transaction begin and commit"]
+  C --> J["The test body passes. No failure yet."]
+  J --> K["Tear-down: exact comparison of expected and actual"]
+  K --> L["Mismatch, more or fewer: message shows only the two numbers"]
+  M["Calling it twice does not scope a section: each call counts to the end"] -.-> B
