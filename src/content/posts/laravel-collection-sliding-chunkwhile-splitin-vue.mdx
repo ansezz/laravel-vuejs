@@ -1,0 +1,201 @@
+---
+id: 237
+title: "Laravel sliding(), chunkWhile() and splitIn(): 5 traps"
+excerpt: "Price changes, streaks and column grids for a Vue page, without index math. Keys that turn arrays into objects, unbalanced columns and a Carbon sign trap. Measured on Laravel 13."
+date: 2026-12-08T16:30:00Z
+snippet: "$prices->sliding(2)->map(fn ($pair) => $pair->last() - $pair->first())->values()"
+categories: [laravel, vuejs]
+tags: [laravel, php, inertia, vuejs]
+---
+Your product page shows a price history. You want "up 2", "down 1", "up 4" between each pair of points, so you write a `for` loop with `$i` and `$i - 1`. Then a "7-day streak" badge, then a three-column footer. Every one of these is index math, and each one gets an off-by-one bug the first time the list is empty.
+
+Laravel collections have a method for each: `sliding()`, `chunkWhile()` and `splitIn()`. They are small, and they share two traps that only show up in the JSON your Vue component receives.
+
+<TLDR
+  audience="Laravel + Vue developers building timelines, streak badges and column grids from a collection"
+  learn={['How sliding(2) turns a list into consecutive pairs for price changes', 'How chunkWhile() groups runs and streaks, and why a Carbon day diff breaks it', 'Why splitIn() is not balanced and can return fewer columns than you asked for', 'Why sliding(), chunkWhile() and splitIn() keep keys, so groups can reach Vue as objects', 'What the empty and lazy cases do']}
+  tested="Laravel 13.45.0 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 (16 tests, 53 assertions)"
+>
+
+- `$prices->sliding(2)->map(fn ($pair) => $pair->last() - $pair->first())` turned `[10, 12, 11, 15, 15, 9]` into the changes `[2, -1, 4, 0, -6]`.
+- All three methods keep the original keys. The second window was `{"1":12,"2":11}` in JSON, not `[12, 11]`, and the same happened to later `chunkWhile()` runs and `splitIn()` columns. `split()` re-indexes and does not have the problem. Add `->map->values()->values()` before you send them.
+- `splitIn(3)` on 10 items gave columns of **4, 4, 2**, where `split(3)` gave 4, 3, 3. On 4 items, `splitIn(3)` returned **2** columns.
+- With Carbon 3, `$day->diffInDays($previous)` returned `-1.0`: a float, and negative when `$day` is the later one. A streak check with `=== 1` produced five groups of one for five dates.
+- `sliding(7)` on 6 items returned an empty collection. `sliding(3, 3)` on 7 items dropped the last item, where `chunk(3)` keeps it.
+
+</TLDR>
+
+## sliding(): changes between points
+
+```php title="app/Http/Controllers/PriceHistoryController.php"
+$prices = collect([10, 12, 11, 15, 15, 9]);
+
+$changes = $prices->sliding(2)
+    ->map(fn (Collection $pair) => $pair->last() - $pair->first())
+    ->values();
+```
+
+`sliding($size)` returns every run of `$size` neighbours, moving one step at a time. A list of 6 gives 5 pairs, and the changes were `[2, -1, 4, 0, -6]`.
+
+```vue title="resources/js/Components/PriceChanges.vue"
+<script setup lang="ts">
+defineProps<{ changes: number[] }>()
+</script>
+
+<template>
+  <ul>
+    <li v-for="(change, i) in changes" :key="i" :class="change < 0 ? 'down' : 'up'">
+      {{ change > 0 ? '+' : '' }}{{ change }}
+    </li>
+  </ul>
+</template>
+```
+
+The empty and short cases need no code. A window larger than the data (`sliding(7)` on 6 prices) returned an empty collection, and so did an empty collection. `sliding(1)` returned every item on its own.
+
+**Step.** The second argument moves the window further. `sliding(3, 3)` on 7 items returned `[1,2,3]` and `[4,5,6]`, and the 7th item was dropped. `chunk(3)` on the same list returned `[7]` as a last group. If you want every item, use `chunk()`.
+
+On a `LazyCollection`, `sliding(2)->first()` pulled 2 items from the source generator, not the whole stream.
+
+## Trap 1: the keys come with the windows
+
+The windows from `sliding()` keep the keys of the original items. In JSON, that is the difference between an array and an object:
+
+```text
+sliding(2)                    [[10,12],{"1":12,"2":11},{"2":11,"3":15},{"3":15,"4":15},{"4":15,"5":9}]
+sliding(2)->map->values()...  [[10,12],[12,11],[11,15],[15,15],[15,9]]
+```
+
+The first window starts at key 0, so it is a list. Every later one starts at a higher key, so PHP encodes it as an object. A Vue component typed `number[][]` gets `{ "1": 12, "2": 11 }` at index 1, and `window[0]` is `undefined`.
+
+We sent both through an Inertia response (the `X-Inertia` JSON the page receives). The unprocessed `sliding(2)` prop had a non-list at index 1, and the version with `map->values()->values()` was `[12, 11]`.
+
+The same keys problem hit the other two methods:
+
+| Method | Raw JSON of the groups | After `->map->values()->values()` |
+|---|---|---|
+| `sliding(2)` | `[[10,12],{"1":12,"2":11},…]` | `[[10,12],[12,11],…]` |
+| `chunkWhile()` on `up up down up up up` | `[["up","up"],{"2":"down"},{"3":"up","4":"up","5":"up"}]` | `[["up","up"],["down"],["up","up","up"]]` |
+| `splitIn(3)` on 1 to 10 | `[[1,2,3,4],{"4":5,…},{"8":9,"9":10}]` | `[[1,2,3,4],[5,6,7,8],[9,10]]` |
+| `split(3)` on 1 to 10 | `[[1,2,3,4],[5,6,7],[8,9,10]]` (no problem) | not needed |
+
+<Callout type="gotcha" title="Re-index before it leaves PHP">
+
+Whenever a method returns "groups of a collection", finish with `->map->values()->values()`. The first `values()` re-indexes inside each group, and the second re-indexes the list of groups.
+
+</Callout>
+
+## chunkWhile(): runs and streaks
+
+`chunkWhile()` starts a new group whenever your callback returns `false`. The callback receives the value, its key and the group built so far, so you compare with `$chunk->last()`:
+
+```php
+$runs = collect(['up', 'up', 'down', 'up', 'up', 'up'])
+    ->chunkWhile(fn ($value, $key, Collection $chunk) => $value === $chunk->last());
+
+$longest = $runs->map->count()->max(); // 3
+```
+
+That gave runs of 2, 1 and 3. An empty collection gave no groups, and `max()` of nothing is `null`, so write `->max() ?? 0` before you show "Longest run: …".
+
+### Trap 2: the streak that never forms
+
+A day streak is the same call with dates. This looks right and is not:
+
+```php
+$days->chunkWhile(fn (Carbon $day, $key, $chunk) => $day->diffInDays($chunk->last()) === 1);
+```
+
+For `2026-12-01`, `02`, `03`, `05`, `06` it produced **five groups of one**. In Carbon 3 `diffInDays()` returns a float, and it is signed: `$later->diffInDays($earlier)` was `-1.0`, and `$earlier->diffInDays($later)` was `1.0`. `-1.0 === 1` is false for two reasons.
+
+| Callback | Groups for the five dates |
+|---|---|
+| `$day->diffInDays($chunk->last()) === 1` | **1, 1, 1, 1, 1** |
+| `abs($day->diffInDays($chunk->last())) === 1.0` | 3, 2 |
+| `$chunk->last()->copy()->addDay()->isSameDay($day)` | 3, 2 |
+
+Use the last form. It also handles timestamps with different hours: events at `23:30`, `00:10` and `18:00` on three consecutive days made a streak of 3, where a day diff of the first pair is not a whole number. (`copy()` matters: `addDay()` mutates a mutable Carbon, and the group would change under you.)
+
+### Trap 3: it only groups neighbours
+
+`chunkWhile()` compares each item with the one before it. Five consecutive days in a shuffled order split into groups of **2, 1, 2**. After `->sort()->values()` it was one group of 5. Sort before you group.
+
+On a `LazyCollection` the first `chunkWhile()` group costs one group plus one peeked item: for `1,1,1,2,2,3,3,3,3`, `first()` returned `[1, 1, 1]` after pulling 4 items. That makes it usable on a large event stream when you only need the latest run.
+
+```vue title="resources/js/Components/StreakBadge.vue"
+<script setup lang="ts">
+defineProps<{ streaks: string[][] }>()
+</script>
+
+<template>
+  <p>Longest streak: {{ Math.max(0, ...streaks.map((s) => s.length)) }} days</p>
+</template>
+```
+
+## splitIn(): columns that are not balanced
+
+`splitIn($n)` splits a collection into `$n` groups, and the footer of your Vue page can render one column per group. It is not the same as `split($n)`:
+
+| Items | `splitIn(3)` column sizes | `split(3)` column sizes | `chunk(3)` row sizes |
+|---|---|---|---|
+| 10 | **4, 4, 2** | 4, 3, 3 | 3, 3, 3, 1 |
+| 7 | 3, 3, 1 | 3, 2, 2 | |
+| 4 | **2, 2** (2 columns) | 2, 1, 1 | |
+
+`splitIn()` fills every group up to `ceil(items / n)` and gives the remainder to the last one. When the items run out first, you get fewer groups than you asked for: `splitIn(3)` on 4 items returned 2 groups. A 3-column CSS grid with 2 columns of data looks broken. With 3 items and 5 columns, both `splitIn(5)` and `split(5)` returned 3 groups, so check `count()` before you rely on a number of columns.
+
+If you want balanced columns, use `split()`. If you want rows of a fixed length, use `chunk()`.
+
+<Diagram
+  name="laravel-collection-sliding-chunkwhile-splitin-vue"
+  alt="A decision flow for grouping a collection for a Vue page. For changes between neighbouring points, use sliding with a size of 2 and subtract the last from the first. For runs and streaks, sort first and use chunkWhile comparing with the last item of the current chunk; compare Carbon dates with addDay and isSameDay, not diffInDays equals 1. For columns, use split for balanced columns or splitIn for full columns that may return fewer groups. All three keep the original keys, so finish with map values and values before sending to Inertia, otherwise later groups become JSON objects."
+  caption="Pick the method for the shape, then re-index before it reaches Vue."
+/>
+
+## Try it yourself
+
+<TryIt title="See the objects in the JSON">
+
+```php
+$prices = collect([10, 12, 11, 15, 15, 9]);
+
+echo json_encode($prices->sliding(2));
+// [[10,12],{"1":12,"2":11},{"2":11,"3":15},...]
+
+echo json_encode($prices->sliding(2)->map->values()->values());
+// [[10,12],[12,11],[11,15],...]
+```
+
+Run it in `php artisan tinker`, then try `collect(range(1, 10))->splitIn(3)->map->count()` and the same with `split(3)`.
+
+</TryIt>
+
+## Recap
+
+- Use `sliding(2)` for changes between neighbours. A window larger than the data is empty.
+- Use `chunkWhile()` for runs. Sort first, and compare dates with `isSameDay()` after `addDay()`.
+- Use `split()` for balanced columns and `splitIn()` for full columns, and check how many groups you got.
+- Re-index with `->map->values()->values()` before sending groups to Inertia.
+- Remember `->max() ?? 0` for empty input.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'What does sliding() do in a Laravel collection?', a: 'It returns overlapping windows of the given size, moving one item at a time by default. sliding(2) on six items gives five pairs, which is handy for the change between neighbouring points.' },
+  { q: 'Why do my grouped collections turn into JSON objects?', a: 'sliding(), chunkWhile() and splitIn() keep the original keys inside each group. Any group whose first key is not 0 is encoded as an object. Call ->map->values()->values() before returning it.' },
+  { q: 'What is the difference between split() and splitIn()?', a: 'split() balances the groups (10 items in 3 gives 4, 3, 3). splitIn() fills each group to ceil(items / n) and puts the remainder in the last one (4, 4, 2), and can return fewer groups than requested.' },
+  { q: 'Why does chunkWhile with diffInDays make a group per day?', a: 'In Carbon 3, diffInDays() returns a signed float, so a later date compared with an earlier one gives -1.0, and -1.0 === 1 is false. Use $chunk->last()->copy()->addDay()->isSameDay($day).' },
+  { q: 'Do these methods work on lazy collections?', a: 'sliding(), chunkWhile(), split() and splitIn() exist on LazyCollection. In our test the first sliding() window pulled 2 items from the source, and the first chunkWhile() group pulled its own items plus one.' },
+]} />
+
+## Next steps
+
+- [sole(), ensure() and partition()](/laravel-collection-sole-ensure-partition), the other half of safer collection shaping
+- [LazyCollection remember() for exports](/laravel-lazy-collection-remember-exports), streaming large lists
+- [whenCounted() and whenAggregated() for Vue props](/laravel-resource-whencounted-whenaggregated-vue), counts without extra queries
+
+## Sources
+
+- [Laravel 13 docs: sliding](https://laravel.com/docs/13.x/collections#method-sliding)
+- [Laravel 13 docs: chunkWhile](https://laravel.com/docs/13.x/collections#method-chunkwhile)
+- [Laravel 13 docs: splitIn](https://laravel.com/docs/13.x/collections#method-splitin)
