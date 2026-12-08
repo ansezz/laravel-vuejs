@@ -1,0 +1,12 @@
+flowchart LR
+  A["`**Job writes**
+  UPDATE on the
+  write primary`"] --> B{"`**Connection is
+  now sticky**`"}
+  B -- "normal reads" --> C["`**Reads**
+  stay on the
+  write primary`"]
+  B -- "DB::usingReadPdo(fn)" --> D["`**Reads inside fn**
+  go to the
+  read replica`"]
+  D -- "callback returns" --> C

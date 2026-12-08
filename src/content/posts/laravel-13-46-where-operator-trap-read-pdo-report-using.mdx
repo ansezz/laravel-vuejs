@@ -1,0 +1,288 @@
+---
+id: 238
+title: "Laravel 13.46: the '<>' where trap, usingReadPdo() and quieter job errors"
+seoTitle: "Laravel 13.46: where '<>' fix, usingReadPdo, reportUsing"
+excerpt: "Laravel 13.46 stops '<>' from user input matching every row in whereRelation(), adds DB::usingReadPdo() and Worker::reportUsing(), and hardens redirects."
+date: 2026-12-08T20:30:00Z
+snippet: "User::whereRelation('apiTokens', 'token', $request->token)"
+categories: [laravel]
+tags: [laravel, release, upgrade, testing]
+---
+Your Vue page sends `?token=` and your controller runs `whereRelation('apiTokens', 'token', $request->token)`. Someone types `<>` instead of a token. On Laravel 13.45 that query quietly became `token is not null` and returned the first user who has any token. Laravel **13.46** closes that trap and ships two things queue-heavy apps have been macro-ing for years: replica reads after a write, and a say in which job exceptions get reported.
+
+<TLDR
+  audience="Laravel 13 developers who pass request input to where helpers, run read replicas with sticky connections, or get paged for job exceptions that retry fine, plus anyone on Laravel 12"
+  learn={['Why `whereRelation()`, `whereNot()` and `wherePivot()` could turn `<>` into an operator, and what 13.46 does now', 'How `DB::usingReadPdo()` sends reads back to the replica after a write', 'How `Worker::reportUsing()` stops released jobs from paging you', 'The `X-Forwarded-Prefix` and `enforceSameOrigin()` hardening, `inheritStdio()`, verbose migrations and the other changes']}
+  tested="Laravel 13.46.0 · PHP 8.4 · Pest 4 · SQLite · symfony/process 8.2 (18 Pest tests plus a `migrate -v` run: where short forms with `<>` and a skipped operator; a token lookup through whereRelation; usingReadPdo on two SQLite files with a sticky write and inside a transaction; reportUsing on a real database queue worker; X-Forwarded-Prefix through TrustProxies; enforceSameOrigin with userinfo; inheritStdio real + faked; config:publish without a config dir; Collection::random('count'); withoutMiddleware with alias:params; PendingCommand assertion count; the Try-it below). Every one of them fails or behaves the old way on 13.45.0."
+>
+
+- **Update this week.** Laravel **13.46.0** was released on **December 8, 2026** (15:35 UTC), with **12.76.0** for Laravel 12 two minutes later.
+- **The trap:** short-form helpers like `whereRelation('tokens', 'token', $input)`, `whereNot('email', $input)` and `wherePivot('code', $input)` used an operator-like value (`<>`, `!=`, `LIKE`) as the operator. Now the second argument is always the value. Laravel 12 did **not** get this, so write `'='` yourself there.
+- **New:** `DB::usingReadPdo(fn () => ...)` reads from the replica even after a write made the connection sticky, and `Worker::reportUsing()` lets you report only the job exceptions that end in a failure.
+- **Hardening on both 13.x and 12.x:** invalid `X-Forwarded-Prefix` values are dropped (they could change the host in `url()`), and `enforceSameOrigin()` now rebuilds the URL it checked, without `user:pass@`.
+
+</TLDR>
+
+## What's new at a glance
+
+| Change | PR | Who should care |
+|---|---|---|
+| Short-form where helpers treat the second argument as the value | [#62805](https://github.com/laravel/framework/pull/62805) | Anyone passing request input to `whereNot`, `whereRelation`, `wherePivot` |
+| `where()` with a skipped operator keeps the value | [#62807](https://github.com/laravel/framework/pull/62807) | Code using named arguments like `value:` |
+| `DB::usingReadPdo()` | [#62685](https://github.com/laravel/framework/pull/62685) | Read replicas with `sticky => true` |
+| `Worker::reportUsing()` | [#62712](https://github.com/laravel/framework/pull/62712) | Error trackers full of retried jobs |
+| Invalid `X-Forwarded-Prefix` ignored | [#62810](https://github.com/laravel/framework/pull/62810) | Apps behind a proxy with `trustProxies()` |
+| `enforceSameOrigin()` rebuilds the target | [#62802](https://github.com/laravel/framework/pull/62802) | Login pages with `?redirect=` |
+| `Process::inheritStdio()` | [#62779](https://github.com/laravel/framework/pull/62779) | Commands that run interactive tools |
+| Running migrations on their own line with `-v` | [#62808](https://github.com/laravel/framework/pull/62808) | Data migrations that log progress |
+| `PendingCommand` expectations count as assertions | [#62795](https://github.com/laravel/framework/pull/62795) | Tests flagged as risky since 13.45 |
+
+## The `<>` trap in where helpers
+
+`where('token', $value)` has always been safe: two arguments means "equals". But many helpers that accept an optional operator forwarded all their arguments to `where()`, so that check never ran. If the value looked like an operator, it became one:
+
+| Call | SQL on 13.45 | SQL on 13.46 |
+|---|---|---|
+| `whereRelation('apiTokens', 'token', '<>')` | `... "token" is not null` | `... "token" = '<>'` |
+| `wherePivot('code', '!=')` | `... "code" is not null` | `... "code" = '!='` |
+| `whereNot('email', '<>')` | `not "email" is not null` | `not "email" = '<>'` |
+| `whereNot('email', '>')` | throws | `not "email" = '>'` |
+
+Now picture the value coming from a Vue page. Here's the kind of lookup we ran in the lab, with an admin who owns one token:
+
+```php title="tests/Feature/TokenLookupTest.php"
+$admin = User::factory()->create();
+ApiToken::create(['user_id' => $admin->id, 'token' => 'secret-123']);
+
+$user = User::whereRelation('apiTokens', 'token', $request->input('token'))->first();
+
+// ?token=<>   13.45.0: $admin (any user with a token)   13.46.0: null
+```
+
+On 13.45 that returned the admin. A filter that should match one row matched every row with a value. For a search box that's a funny bug; for a token, invite code or coupon check, it's an authentication bypass.
+
+<CodeCompare before="Short form (safe on 13.46 only)" after="Explicit operator (safe everywhere)">
+
+```php title="app/Http/Controllers/InviteController.php"
+$member = $team->members()
+    ->wherePivot('invite_code', $request->input('code'))
+    ->firstOrFail();
+```
+
+```php title="app/Http/Controllers/InviteController.php"
+$member = $team->members()
+    ->wherePivot('invite_code', '=', $request->string('code')->value()) // [!code highlight]
+    ->firstOrFail();
+```
+
+</CodeCompare>
+
+The fix covers `whereNot()`, `orWhereNot()`, `orWhereAll()`, `orWhereAny()`, `whereNone()`, `orWhereNone()`, the whole `whereRelation()` / `whereMorphRelation()` family, `withWhereRelation()`, `wherePivot()` and friends, and a few relation helpers. The short form now always means `=`.
+
+<Callout type="gotcha" title="Laravel 12 did not get this fix">
+
+12.76.0 doesn't include #62805. The Laravel docs now say it plainly: when the value comes from user input, always pass the operator, for example `whereNot('email', '=', $email)`. Validating the input (`'code' => ['required', 'string', 'size:12']`) helps too, but don't let the query depend on it.
+
+</Callout>
+
+### where() with a skipped operator keeps the value
+
+A related fix ([#62807](https://github.com/laravel/framework/pull/62807)) is about named arguments. Skip `operator` and PHP passes `null`, which `where()` read as "compare with null":
+
+```php title="app/Models/User.php"
+User::where('email', value: 'ana@example.com');
+// 13.45: where "email" is null           13.46: where "email" = ?  ['ana@example.com']
+```
+
+The same goes for `having()` and `whereColumn('first_name', second: 'last_name')`. `where('email', value: null)` still means `is null`.
+
+## DB::usingReadPdo(): back to the replica after a write
+
+With `'sticky' => true`, the first write in a request or job pins every later read to the write connection, so you always see your own writes. Great for correctness, painful for a job that updates one row and then exports 50,000 rows the write can't have touched.
+
+<Diagram name="laravel-13-46-using-read-pdo" alt="A job writes with an UPDATE on the write primary, which makes the connection sticky. Normal reads now stay on the write primary. Reads inside DB::usingReadPdo go to the read replica, and when the callback returns the connection is sticky again." />
+
+`DB::withoutAffectingStickiness()` doesn't help once the write has happened. 13.46 adds the opposite of `usingWritePdo()`:
+
+```php title="app/Jobs/ExportTeamReports.php"
+public function handle(): void
+{
+    $this->export->update(['status' => 'running']); // sticky from here on
+
+    DB::usingReadPdo(function () { // [!code highlight]
+        Report::query()
+            ->whereBelongsTo($this->export->team)
+            ->lazyById()
+            ->each(fn (Report $report) => $this->csv->insertOne([$report->id, $report->total]));
+    });
+
+    $this->export->update(['status' => 'done']);
+}
+```
+
+In the lab we pointed `read` and `write` at two SQLite files with different rows. After an `update()`, a plain read returned the primary's row, the read inside `usingReadPdo()` returned the replica's, and the next read outside was back on the primary.
+
+<Callout type="heads-up" title="transactions win">
+
+Inside `DB::transaction()`, reads stay on the write connection even within `usingReadPdo()`. We checked. A write inside the callback makes the connection sticky again, so you never miss your own writes. Only use it for data your current request or job can't have changed, because replicas lag.
+
+</Callout>
+
+Two more replica fixes ride along: `Schema::hasTable()` now asks the write connection ([#62754](https://github.com/laravel/framework/pull/62754)), so a migration doesn't get "no such table" from a lagging replica, and the [13.36 flushStickyConnections](/laravel-13-36-validation-builders-olap-sticky-queues) option still resets stickiness between jobs.
+
+## Worker::reportUsing(): report failures, not retries
+
+A job calls a flaky API, throws, gets released, and succeeds on attempt two. Your error tracker still got the first exception, and someone got paged for nothing. `Worker::reportUsing()` hands you the exception and the job, so you decide:
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Contracts\Queue\Job;
+use Illuminate\Queue\Worker;
+use Illuminate\Support\Facades\Log;
+
+public function boot(): void
+{
+    Worker::reportUsing(function (Throwable $e, Job $job) {
+        if ($job->hasFailed()) {
+            return report($e); // out of attempts: page someone
+        }
+
+        Log::warning("{$job->resolveName()} attempt {$job->attempts()} threw and was released.", [
+            'exception' => $e->getMessage(),
+        ]);
+    });
+}
+```
+
+We ran a job with `$tries = 2` that always throws through a real database queue worker. The callback saw `attempts 1, hasFailed false, isReleased true`, then `attempts 2, hasFailed true`, and the exception handler got exactly one report.
+
+<Callout type="gotcha" title="it replaces reporting from the worker">
+
+Once a callback is set, the worker no longer reports job exceptions on its own, so forget `report($e)` and you lose real failures too. It only runs in `queue:work` / `queue:listen`; jobs on the `sync` queue throw as usual. And the callback is static, so reset it with `Worker::reportUsing(null)` in tests that set it.
+
+</Callout>
+
+## Hardening: proxy prefixes and redirects
+
+Two fixes shipped on both 13.46 and 12.76, following the [13.45 security fixes](/laravel-13-45-svg-xss-redirects-trusted-proxies).
+
+**`X-Forwarded-Prefix`** ([#62810](https://github.com/laravel/framework/pull/62810)). `TrustProxies` trusts this header, and Symfony glues it right after the host. So a prefix that isn't a path could change the host of every URL `url()`, `route()` and `asset()` build. We sent it through `trustProxies(at: '*')`:
+
+| `X-Forwarded-Prefix` | `url('/dashboard')` on 13.45 | on 13.46 |
+|---|---|---|
+| `.evil.com` | `http://localhost:8000.evil.com/dashboard` | `http://localhost:8000/.evil.com/dashboard` |
+| `@evil.com` | `http://localhost:8000@evil.com/dashboard` | `http://localhost:8000/@evil.com/dashboard` |
+| `//evil.com` | `http://localhost:8000//evil.com/dashboard` | `http://localhost:8000/dashboard` |
+
+Think password reset links and signed URLs built during a request. The header only counts from a trusted proxy, so the real risk is `at: '*'` with a proxy that passes client headers through. `TrustHosts` doesn't catch it, because the host header itself never changes.
+
+**`enforceSameOrigin()`** ([#62802](https://github.com/laravel/framework/pull/62802)) used to check the URL with one parser and send the original string to the browser, which parses with another. Now it sends what it checked, rebuilt with your host and without `user:pass@`:
+
+```php title="routes/web.php"
+return redirect($request->query('redirect', '/dashboard'))
+    ->enforceSameOrigin(route('dashboard'));
+
+// ?redirect=http://ana:secret@app.test/dashboard?tab=2
+// 13.45: Location: http://ana:secret@app.test/dashboard?tab=2
+// 13.46: Location: http://app.test/dashboard?tab=2
+```
+
+## Process::inheritStdio() for interactive commands
+
+`tty()` throws when there is no terminal: under cron, in CI, in tests. `inheritStdio()` ([#62779](https://github.com/laravel/framework/pull/62779)) just gives the child process whatever stdin, stdout and stderr your command has:
+
+<CodeCompare before="13.45" after="13.46">
+
+```php title="app/Console/Commands/UpdateTooling.php"
+Process::tty(SymfonyProcess::isTtySupported())->run('npm install');
+```
+
+```php title="app/Console/Commands/UpdateTooling.php"
+Process::inheritStdio()->run('npm install');
+```
+
+</CodeCompare>
+
+It needs `symfony/process` **8.2** (older versions throw a clear `LogicException`), and like `tty()` the output isn't captured, so `output()` is empty. `Process::fake()` works with it on any version, and `assertRan(fn ($p) => $p->inheritStdio)` lets you check it was used.
+
+## Migrations, tests and the rest
+
+**Verbose migrations** ([#62808](https://github.com/laravel/framework/pull/62808)). With `-v`, a migration that logs progress no longer shreds the dotted line. From our lab, with a `stderr` log channel:
+
+```bash
+php artisan migrate -v
+#  2026_12_08_100000_backfill_invoice_numbers .. RUNNING
+# [2026-12-08 20:50:35] local.INFO: Backfilling 330 invoices
+# [2026-12-08 20:50:35] local.INFO: Done: 330 invoices numbered
+#  2026_12_08_100000_backfill_invoice_numbers .. 5.19ms DONE
+```
+
+**Artisan tests count again** ([#62795](https://github.com/laravel/framework/pull/62795)). Since 13.45 dropped Mockery from `PendingCommand`, a test that only did `$this->artisan('x')->expectsOutput('y')` ran 0 assertions and showed up as risky. On 13.46 each expectation counts as one.
+
+**Also worth knowing:**
+
+- `withoutMiddleware('plan')` no longer removes `plan:pro` ([#62765](https://github.com/laravel/framework/pull/62765)): 13.39's [#62166](https://github.com/laravel/framework/pull/62166) is reverted. Exclude parameterised middleware by its full name.
+- `Collection::random('count')` throws instead of calling PHP's `count()` ([#62819](https://github.com/laravel/framework/pull/62819)), which matters for `$users->random($request->input('count', 3))`.
+- `config:publish` creates a missing `config` directory ([#62733](https://github.com/laravel/framework/pull/62733)); `route:list` stops printing `{photo:}` for resource routes ([#62734](https://github.com/laravel/framework/pull/62734)).
+- `insertOrIgnoreReturning()` works on MariaDB 10.5+ ([#62748](https://github.com/laravel/framework/pull/62748)), MariaDB JSON columns report as `json` ([#62724](https://github.com/laravel/framework/pull/62724)).
+- `artisan serve` allows `PHP_CLI_SERVER_WORKERS` with `.env` reloading ([#62747](https://github.com/laravel/framework/pull/62747)); `withoutVite()` fakes `@fonts` ([#62760](https://github.com/laravel/framework/pull/62760)).
+- `trans_choice()` honours `determineLocalesUsing()` ([#62790](https://github.com/laravel/framework/pull/62790)); `assertValid()` / `assertInvalid()` detect `application/json; charset=utf-8` ([#62789](https://github.com/laravel/framework/pull/62789)); validation placeholders are replaced in one pass ([#62762](https://github.com/laravel/framework/pull/62762)).
+- Smaller fixes: `LazyCollection::sole()` and `select()` ([#62731](https://github.com/laravel/framework/pull/62731), [#62730](https://github.com/laravel/framework/pull/62730)), Mercure token audiences ([#62729](https://github.com/laravel/framework/pull/62729)), SQLite schema dumps ([#62727](https://github.com/laravel/framework/pull/62727)), component attribute closure defaults ([#62761](https://github.com/laravel/framework/pull/62761)), `Uri` objects accepted in more places ([#62744](https://github.com/laravel/framework/pull/62744)), plus a large docblock clean-up.
+
+## Upgrade notes
+
+- `composer update laravel/framework` and you're on **13.46.0**. No config to publish.
+- Search for short-form helpers that take request input: `whereNot(`, `whereRelation(`, `wherePivot(`, `whereNone(`. They're safe on 13.46, but an explicit `'='` documents the intent and survives a downgrade.
+- If a query relied on `whereRelation('x', 'col', '<>')` meaning "is not null" (please don't), switch to `whereRelation('x', fn ($q) => $q->whereNotNull('col'))`.
+- If you used `withoutMiddleware(Foo::class)` to drop `Foo:param` since 13.39, that middleware runs again. Pass the full `Foo::class.':param'`.
+- The SVG `dimensions` and backslash URI items in the 13.46 notes ([#62715](https://github.com/laravel/framework/pull/62715), [#62717](https://github.com/laravel/framework/pull/62717)) are the 12.x versions merged up. Laravel 13 got them in 13.45.
+- **On Laravel 12?** Update to **12.76.0** for the `X-Forwarded-Prefix` and `enforceSameOrigin()` hardening ([#62810](https://github.com/laravel/framework/pull/62810), [#62802](https://github.com/laravel/framework/pull/62802)) and single-pass validation placeholders ([#62763](https://github.com/laravel/framework/pull/62763)). The where-helper fix, `usingReadPdo()` and `reportUsing()` are 13.x only.
+
+<TryIt title="Check your where helpers in two minutes">
+
+```php title="tests/Feature/OperatorTrapTest.php"
+use App\Models\User;
+
+it('treats operator-like input as a value', function (string $input) {
+    $sql = User::query()->whereNot('email', $input)->toRawSql();
+
+    expect($sql)->toContain("= '{$input}'")
+        ->not->toContain('is not null');
+})->with(['<>', '!=', 'like', '>']);
+```
+
+Run `php artisan test --filter=OperatorTrapTest`. It passes on 13.46.0 and fails on 13.45. Then swap in your own relation: `User::whereRelation('apiTokens', 'token', $input)`.
+
+</TryIt>
+
+## Recap
+
+- Update to **13.46.0** (or **12.76.0** on Laravel 12).
+- Short-form `whereNot()`, `whereRelation()` and `wherePivot()` no longer turn `<>` from user input into an operator. On Laravel 12, write `'='` yourself.
+- `DB::usingReadPdo()` sends safe reads back to the replica after a sticky write.
+- `Worker::reportUsing()` lets you page on failed jobs, not released ones.
+- Bad `X-Forwarded-Prefix` values and `user:pass@` redirect targets are handled on both 13.x and 12.x.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Was my app affected by the where-helper trap?', a: 'Only where a short-form helper like `whereNot()`, `whereRelation()`, `whereMorphRelation()` or `wherePivot()` received a value straight from the request. Plain `where(\'col\', $value)` was never affected. A value like `<>` or `!=` turned the filter into `is not null`.' },
+  { q: 'Is there a CVE or GitHub advisory for it?', a: 'Not when we wrote this. The release notes list it as a fix, and the Laravel docs added warnings to always pass the operator for user input. Laravel 12.76.0 does not include it.' },
+  { q: 'Does DB::usingReadPdo() work without read replicas?', a: 'Yes, it just runs the callback. With a single connection the read and write PDO are the same, so nothing changes.' },
+  { q: 'Do I still need report() inside Worker::reportUsing()?', a: 'Yes. Once the callback is set, the worker stops reporting job exceptions itself, so call `report($e)` for the cases you care about, usually when `$job->hasFailed()` is true.' },
+  { q: 'Why does Process::inheritStdio() throw a LogicException?', a: 'Your app has `symfony/process` older than 8.2. Run `composer update symfony/process` (Laravel 13 allows 8.2), or keep using `tty()` for now.' },
+]} />
+
+## Next steps
+
+- [Laravel 13.45: SVG upload XSS, backslash redirects and spoofed IPs fixed](/laravel-13-45-svg-xss-redirects-trusted-proxies)
+- [whereAny, whereAll and whereNone in Laravel](/laravel-whereany-whereall-wherenone)
+- [withPivotValue and wherePivot](/laravel-withpivotvalue-wherepivot)
+- [Laravel 13.36: validation rule builders, Vitess olap() and sticky queue flushes](/laravel-13-36-validation-builders-olap-sticky-queues)
+
+## Sources
+
+- [laravel/framework v13.46.0 release](https://github.com/laravel/framework/releases/tag/v13.46.0), [v13.45.0...v13.46.0 compare](https://github.com/laravel/framework/compare/v13.45.0...v13.46.0) and [v12.76.0 release](https://github.com/laravel/framework/releases/tag/v12.76.0)
+- Query PRs: [#62805](https://github.com/laravel/framework/pull/62805), [#62807](https://github.com/laravel/framework/pull/62807), [#62685](https://github.com/laravel/framework/pull/62685), [#62754](https://github.com/laravel/framework/pull/62754), [#62748](https://github.com/laravel/framework/pull/62748)
+- Queue, console and process PRs: [#62712](https://github.com/laravel/framework/pull/62712), [#62779](https://github.com/laravel/framework/pull/62779), [#62808](https://github.com/laravel/framework/pull/62808), [#62795](https://github.com/laravel/framework/pull/62795), [#62733](https://github.com/laravel/framework/pull/62733), [#62734](https://github.com/laravel/framework/pull/62734), [#62747](https://github.com/laravel/framework/pull/62747)
+- Hardening PRs: [#62810](https://github.com/laravel/framework/pull/62810), [#62802](https://github.com/laravel/framework/pull/62802), [#62819](https://github.com/laravel/framework/pull/62819), [#62765](https://github.com/laravel/framework/pull/62765) (reverting [#62166](https://github.com/laravel/framework/pull/62166))
+- Docs: [laravel/docs d2d3b2af, explicit operators for user input](https://github.com/laravel/docs/commit/d2d3b2af), [Read and write connections](https://laravel.com/framework/docs/13.x/database#read-and-write-connections), [Processes](https://laravel.com/framework/docs/13.x/processes), [Queues](https://laravel.com/framework/docs/13.x/queues)
