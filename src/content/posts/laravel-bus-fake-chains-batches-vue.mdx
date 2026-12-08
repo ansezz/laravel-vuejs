@@ -1,0 +1,271 @@
+---
+id: 236
+title: "Laravel Bus::fake(): 5 traps testing chains and batches"
+excerpt: "Test a Vue Run import button that dispatches a job chain or a batch, without a worker. What assertChained and assertBatched really match. Measured on Laravel 13.45."
+date: 2026-12-08T13:30:00Z
+snippet: "Bus::assertChained([ParseUpload::class, ValidateRows::class, PublishImport::class])"
+categories: [laravel, vuejs]
+tags: [laravel, php, inertia, testing]
+---
+A "Run import" button posts to a controller, and the controller dispatches a chain: parse the upload, validate the rows, publish. You write the test with `Bus::fake()`, then `Bus::assertDispatched(ValidateRows::class)`. It fails, and the chain is fine.
+
+Chains and batches have their own assertions. Each matches more strictly than you might expect, and one assertion matches less strictly.
+
+<TLDR
+  audience="Laravel + Vue developers testing a button that dispatches a job chain or a batch"
+  learn={['Why only the first job of a chain counts as dispatched, and which assertion checks the rest', 'What assertChained() compares: order, length, closures and job instances', 'Why assertDispatched() still passes after someone changes dispatch() to dispatchSync()', 'What a partial Bus::fake([...]) runs for real', 'How to assert a batch, a batch inside a chain, and a batched job that checks cancelled()']}
+  tested="Laravel 13.45.0 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 (19 tests, 103 assertions)"
+>
+
+- A chain dispatches only its first job. `Bus::assertDispatched(ValidateRows::class)` failed with `The expected [ValidateRows] job was not dispatched.` for a job that was in the chain. Use `Bus::assertChained([...])` instead.
+- `assertChained()` matches the exact list: a wrong order and a missing job both fail with `The expected chain was not dispatched.` A closure typed for the wrong job class throws a `RuntimeException` rather than a clean failure.
+- Job instances are compared by their serialized form. With `->onQueue('imports')` on the chain, `new ParseUpload(5)` no longer matched the head job, and it matched once the queue was removed.
+- `assertDispatched()` also passes for `dispatchSync()` and `dispatchAfterResponse()`. `assertDispatchedTimes()` counts all three. Only `assertDispatchedSync()` and `assertNotDispatchedSync()` tell them apart.
+- `Bus::fake()` runs nothing. `Bus::fake([PublishImport::class])` fakes only that job: the other two jobs of the chain ran for real. A batch is not a dispatched job, so use `assertBatched()`. A nested chain counted as one entry of the batch.
+
+</TLDR>
+
+## The page and the controller
+
+```vue title="resources/js/Pages/Imports/Create.vue"
+<script setup lang="ts">
+import { useForm } from '@inertiajs/vue3'
+
+const form = useForm({ rows: 0 })
+</script>
+
+<template>
+  <form @submit.prevent="form.post('/imports')">
+    <input v-model.number="form.rows" type="number" min="1" />
+    <p v-if="form.errors.rows">{{ form.errors.rows }}</p>
+    <button :disabled="form.processing">Run import</button>
+  </form>
+</template>
+```
+
+```php title="app/Http/Controllers/ImportController.php"
+public function store(Request $request)
+{
+    $request->validate(['rows' => ['required', 'integer', 'min:1']]);
+
+    Bus::chain([
+        new ParseUpload($importId),
+        new ValidateRows($importId),
+        new PublishImport($importId),
+    ])->onQueue('imports')->dispatch();
+
+    return back()->with('status', 'Import started');
+}
+```
+
+The page cannot tell you whether the chain is right. A feature test with `Bus::fake()` can, without a worker and without a database queue.
+
+```php title="tests/Feature/ImportTest.php"
+it('starts the import chain', function () {
+    Bus::fake();
+
+    $this->from('/imports/create')
+        ->post('/imports', ['rows' => 10])
+        ->assertRedirect('/imports/create')
+        ->assertSessionHas('status', 'Import started');
+
+    Bus::assertChained([ParseUpload::class, ValidateRows::class, PublishImport::class]);
+});
+```
+
+That passed in the lab. Now the traps.
+
+## Trap 1: only the head of a chain is dispatched
+
+A chain dispatches its first job. The others sit inside it as serialized payloads until the previous job finishes. The fake records the same thing:
+
+| Assertion | Result for the 3-job chain |
+|---|---|
+| `Bus::assertDispatched(ParseUpload::class)` | passes |
+| `Bus::assertDispatched(ValidateRows::class)` | **fails**: `The expected [ValidateRows] job was not dispatched.` |
+| `Bus::assertChained([ParseUpload::class, ValidateRows::class, PublishImport::class])` | passes |
+
+`Queue::fake()` behaves the same way: `Queue::assertPushed(ValidateRows::class)` failed with `The expected [ValidateRows] job was not pushed.`, and `Queue::assertPushedWithChain(ParseUpload::class, [ValidateRows::class, PublishImport::class])` passed. If your tests use `Queue::fake()`, that is the equivalent assertion.
+
+## Trap 2: assertChained() is exact, and its three forms fail differently
+
+The list you pass has to be the whole chain, in order. In the lab:
+
+| Expected list | Result |
+|---|---|
+| `[ParseUpload, ValidateRows, PublishImport]` | passes |
+| `[ParseUpload, PublishImport, ValidateRows]` (wrong order) | `The expected chain was not dispatched.` |
+| `[ParseUpload, ValidateRows]` (job missing) | `The expected chain was not dispatched.` |
+| `[ValidateRows, PublishImport]` (wrong head) | `The expected [ValidateRows] job was not dispatched.` |
+
+The message does not say which part of the chain differs. When it fails, print the real chain order from the controller first.
+
+**Closures** check the payload of each job and are the most readable form:
+
+```php
+Bus::assertChained([
+    fn (ParseUpload $job) => $job->importId === 5 && $job->chainQueue === 'imports',
+    fn (ValidateRows $job) => $job->importId === 5,
+    PublishImport::class,
+]);
+```
+
+A wrong import id in the first closure failed cleanly. A closure typed for the **wrong class** at a later position did not fail: it threw a `RuntimeException`, `The chained job was expected to be of type PublishImport, ValidateRows chained.`, so your test goes red with an exception and not an assertion message.
+
+**Instances** are compared by `serialize()`. `new ParseUpload(5)` matched the chain built without a queue, and `new ParseUpload(6)` did not. It also failed against the controller above, which has `->onQueue('imports')`: the head job carries that queue name, so its serialized form differs from the bare instance you wrote. If you assert with instances, either include the queue (`(new ParseUpload(5))->onQueue('imports')` matched in the lab) or use a closure.
+
+## Trap 3: assertDispatched() is lenient about how
+
+Someone "fixes a slow page" by changing `ParseUpload::dispatch()` to `ParseUpload::dispatchSync()`. The test that says `Bus::assertDispatched(ParseUpload::class)` keeps passing, and the work now runs inside the request.
+
+In 13.45, `assertDispatched()` looks at normal dispatches, after-response dispatches and sync dispatches. With one job of each kind:
+
+| Assertion | Result |
+|---|---|
+| `Bus::assertDispatched(ValidateRows::class)` (it was `dispatchSync`) | passes |
+| `Bus::assertDispatched(PublishImport::class)` (it was `dispatchAfterResponse`) | passes |
+| `Bus::assertNotDispatchedSync(ValidateRows::class)` | **fails**: `The unexpected [ValidateRows] job was dispatched synchronously.` |
+| `Bus::assertDispatchedSync(ParseUpload::class)` (it was queued) | fails: `The expected [ParseUpload] job was not dispatched synchronously.` |
+| `Bus::assertNotDispatchedSync(ParseUpload::class)` | passes |
+
+`assertDispatchedTimes()` and `assertDispatchedOnce()` count all three kinds together as well. A double click on the button gave `The expected [ParseUpload] job was pushed 2 times instead of 1 time.`
+
+<Callout type="gotcha" title="Pin the 'how' when it matters">
+
+If the point of the test is "this runs on a worker, not in the request", add `Bus::assertNotDispatchedSync(Job::class)` next to the dispatch assertion. If it is "after the response", use `assertDispatchedAfterResponse()`.
+
+</Callout>
+
+## Trap 4: the fake runs nothing, and a partial fake runs the rest
+
+With `Bus::fake()`, no `handle()` ran and the chain did not advance. That is the point, but it means the test proves the dispatch and nothing about the work. Test the work by calling `handle()` yourself:
+
+```php
+(new ParseUpload(5))->handle();
+```
+
+A partial fake behaves differently. `Bus::fake([PublishImport::class])` fakes **only** that class. With the sync queue connection, the other two jobs of the chain ran for real, in order, and `PublishImport` was recorded without running:
+
+```text
+ran: ParseUpload, ValidateRows
+assertDispatched(PublishImport): passes
+```
+
+That is useful when you want the real parse step and a faked publish step. It is a surprise if you thought `Bus::fake([X])` meant "fake everything, but look at X".
+
+A validation failure is the other half of the button. With `rows = 0` the request redirected back with an error on `rows`, and `Bus::assertNothingDispatched()` plus `Bus::assertNothingBatched()` passed. Test that too: it is the case where a typo in the rules would otherwise queue a job from bad input.
+
+## Trap 5: batches have their own assertions
+
+A batch is not a dispatched job. `Bus::assertDispatched(ChunkJob::class)` failed after the controller dispatched a batch of three `ChunkJob`s. Use `assertBatched()`, which gives you the `PendingBatch`:
+
+```php
+Bus::assertBatched(fn (PendingBatch $batch) => $batch->name === 'import-5'
+    && $batch->jobs->count() === 3
+    && $batch->allowsFailures());
+
+Bus::assertBatchCount(1);
+```
+
+That passed for a controller using `->name("import-5")->allowFailures()->dispatch()`. A wrong name failed with `The expected batch was not dispatched.`
+
+You can also pass the jobs as an array, with classes, closures or instances:
+
+```php
+Bus::assertBatched([
+    fn (ChunkJob $job) => $job->chunk === 1,
+    fn (ChunkJob $job) => $job->chunk === 2,
+    new ChunkJob(5, 3),
+]);
+```
+
+The list has to match in length and order. Swapping chunks 1 and 2 failed, and so did a list of two jobs for a batch of three.
+
+Three more details:
+
+- **Nested chains count as one.** `Bus::batch([$a, [$b, $c]])` has `jobs->count() === 2`, not 3.
+- **Nothing runs.** No chunk ran, and the `then`, `catch` and `finally` callbacks of the batch did not fire. `assertNothingBatched()` lists the batched job classes when it fails.
+- **A batch inside a chain** is matched with `Bus::chainedBatch()`:
+
+```php
+Bus::assertChained([
+    ParseUpload::class,
+    Bus::chainedBatch(fn (PendingBatch $batch) => $batch->jobs->count() === 2),
+    PublishImport::class,
+]);
+```
+
+A batch size of 5 against a batch of 2 failed with `The expected chain was not dispatched.`
+
+## Testing a batched job itself
+
+A job that uses the `Batchable` trait calls `$this->batch()`, which is `null` outside a batch. `withFakeBatch()` gives you the job and a fake batch:
+
+```php
+[$job, $batch] = (new ChunkJob(5, 2))->withFakeBatch();
+$batch->cancel();
+$job->handle();
+```
+
+In the lab a normal job recorded `chunk:1` and a job whose batch was cancelled recorded `skipped:2`, with `$batch->cancelled()` true. That tests a `cancelled()` early return without a worker, a database or `Bus::fake()`.
+
+<Diagram
+  name="laravel-bus-fake-chains-batches-vue"
+  alt="A decision flow for testing a job dispatched from a Vue form. A chain is asserted with assertChained, because only its first job counts as dispatched; the list must match the order and length, closures check payloads, and instances are compared by serialization. A batch is asserted with assertBatched and a PendingBatch closure, and a batch inside a chain with chainedBatch. assertDispatched also passes for dispatchSync and after-response jobs, so use assertNotDispatchedSync when the job must be queued. Bus fake runs nothing, so call handle yourself or use withFakeBatch for batched jobs."
+  caption="Pick the assertion for the shape you dispatched, then pin how it was dispatched."
+/>
+
+## Try it yourself
+
+<TryIt title="See the lenient assertion pass">
+
+In any test file:
+
+```php
+use Illuminate\Support\Facades\Bus;
+
+it('shows what assertDispatched allows', function () {
+    Bus::fake();
+
+    MyJob::dispatchSync();
+
+    Bus::assertDispatched(MyJob::class);      // passes
+    Bus::assertNotDispatchedSync(MyJob::class); // fails: it was dispatched synchronously
+});
+```
+
+Swap `dispatchSync()` for `dispatch()`: the second assertion now passes.
+
+</TryIt>
+
+## Recap
+
+- Assert chains with `assertChained()`, with the whole list in order. Use closures for payloads.
+- Do not assert the later jobs of a chain with `assertDispatched()`.
+- Add `assertNotDispatchedSync()` when "queued, not inline" is the point.
+- `Bus::fake()` runs nothing. A partial fake runs the rest for real.
+- Assert batches with `assertBatched()` and `chainedBatch()`, and test batched jobs with `withFakeBatch()`.
+- Test the invalid-input path with `assertNothingDispatched()`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'How do I test a job chain in Laravel?', a: 'Call Bus::fake(), trigger the code, then Bus::assertChained([First::class, Second::class, Third::class]). The list must be the whole chain in order. Use closures to check each job payload.' },
+  { q: 'Why does Bus::assertDispatched fail for the second job of my chain?', a: 'A chain dispatches only its first job. The rest are stored inside it until the previous job finishes. Use assertChained() for the chain.' },
+  { q: 'Does Bus::assertDispatched pass for dispatchSync?', a: 'Yes. In Laravel 13.45 it passes for normal, after-response and sync dispatches. Use assertDispatchedSync(), assertNotDispatchedSync() or assertDispatchedAfterResponse() when the way it was dispatched matters.' },
+  { q: 'How do I test a Laravel batch without running it?', a: 'Use Bus::fake() and Bus::assertBatched(fn (PendingBatch $batch) => ...) to check the name, the jobs and the options. Bus::assertBatchCount() checks how many batches were created.' },
+  { q: 'How do I test a batched job that checks cancelled()?', a: 'Call withFakeBatch() on the job. It returns the job and a fake batch, so you can cancel the batch and call handle() directly.' },
+]} />
+
+## Next steps
+
+- [Queued jobs from a Vue form](/laravel-vue-queued-job), the basic dispatch flow and its tests
+- [WithoutOverlapping job middleware](/laravel-without-overlapping-job-middleware-vue), when two of these imports must not run together
+- [Debounced jobs with debounceFor()](/laravel-debounced-jobs-debouncefor), dropping repeat dispatches
+- [expectsDatabaseQueryCount() for Inertia pages](/laravel-expects-database-query-count-inertia-vue), another one-line guard for feature tests
+
+## Sources
+
+- [Laravel 13 docs: queue testing](https://laravel.com/docs/13.x/queues#testing)
+- [Laravel 13 docs: job chains and batches](https://laravel.com/docs/13.x/queues#job-chaining)
+- [Source: BusFake](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Support/Testing/Fakes/BusFake.php)
