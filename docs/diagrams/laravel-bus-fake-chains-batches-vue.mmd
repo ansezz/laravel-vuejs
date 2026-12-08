@@ -1,0 +1,11 @@
+flowchart TD
+  A["Vue form posts to the controller"] --> B["Bus::fake, then post"]
+  B --> C{"What did the controller dispatch?"}
+  C -- "A chain" --> D["Only the first job is dispatched. Use assertChained with the full list in order."]
+  C -- "A batch" --> E["Use assertBatched with a PendingBatch closure or a job list."]
+  C -- "A batch inside a chain" --> F["Use chainedBatch inside assertChained."]
+  C -- "Invalid input" --> G["assertNothingDispatched and assertNothingBatched"]
+  D --> H{"Must it be queued, not inline?"}
+  H -- "Yes" --> I["Add assertNotDispatchedSync. assertDispatched also passes for dispatchSync."]
+  H -- "No" --> J["assertDispatched is enough"]
+  D --> K["Nothing ran: call handle yourself, or withFakeBatch for batched jobs"]
