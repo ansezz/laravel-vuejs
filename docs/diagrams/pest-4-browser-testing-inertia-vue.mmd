@@ -1,0 +1,13 @@
+flowchart TD
+  A["npm run build and pin Playwright 1.59.1"] --> B["visit the page"]
+  A -. "skipped" .-> X["Vite manifest not found, or a missing element hangs"]
+  B --> C["assertSee something Vue renders"]
+  B -. "assert too early" .-> Y["assertDontSee and the accessibility audit check the empty shell"]
+  C --> D["click and type"]
+  D --> E["assertSee or assertCount for the result"]
+  D -. "script, text, value" .-> Z["Read the page now, without waiting"]
+  E --> F["assertNoJavaScriptErrors"]
+  F --> G{"Will it see Vue errors?"}
+  G -- "Vue rethrow option on" --> H["Handler errors fail the test"]
+  G -- "unhandledrejection forwarded" --> I["Async errors fail the test"]
+  G -- "Neither" --> J["console.error only: the test passes"]
