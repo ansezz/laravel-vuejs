@@ -1,0 +1,307 @@
+---
+id: 243
+title: "Laravel Octane with Inertia: 5 state leaks to reset"
+seoTitle: "Laravel Octane and Inertia: State Leaks and What to Reset"
+excerpt: "Octane keeps your app in memory, so state can follow one user into the next request. We ran a real FrankenPHP worker to see what Octane resets and what leaks into your Vue props."
+date: 2026-12-10T19:30:00Z
+snippet: "$this->app->scoped(TeamContext::class); // not singleton() under Octane"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, php]
+---
+You switch your Inertia app to Octane and the pages get faster. Then Grace, who has no team, opens the dashboard and the Vue header says "Team: acme". That is Ada's team. Ada was the request before hers on the same worker.
+
+Laravel Octane boots your application once and serves many requests from the same PHP process. Octane resets a lot of framework state for you between requests, but not your own. We started a real Octane server (FrankenPHP, one worker), sent it real HTTP requests as different users, and wrote 15 Pest tests to see what leaks into the props your Vue pages get.
+
+<TLDR
+  audience="Laravel + Inertia + Vue developers moving an app to Laravel Octane"
+  learn={['What Octane resets between requests and what it does not', 'Why Inertia::share() in a service provider disappears', 'How a singleton shows one user the previous user\'s team', 'Why static caches leak permissions into Vue props', 'How max-requests limits the damage of a memory leak']}
+  tested="Laravel 13.45.0 · Octane 2.27.0 · FrankenPHP 1.14.1 (PHP 8.6.0 inside the binary) · inertia-laravel 3.5 · Pest 4 (15 tests, 48 assertions, 3 runs in a row)"
+>
+
+- Octane reset the signed-in user, `config()` changes, `App::setLocale()` and `Inertia::share()` from a controller before the next request. A singleton first resolved **during** a request was also fresh every time.
+- `Inertia::share('appName', ...)` in a service provider's `boot()` was **gone** on every Octane request, even the first. Without Octane it worked.
+- A singleton resolved in `boot()` and filled in by middleware kept Ada's team, so Grace and a guest got `team: 'acme'` as a shared prop. `scoped()` fixed it.
+- A static permissions cache gave the second user the first user's `can` props. `once()` did not leak, because Octane flushes it.
+- Static arrays kept growing. With `--max-requests=5`, the worker restarted, the counter went back to 1 and memory dropped.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+Each test starts `php artisan octane:start --server=frankenphp --workers=1` as a real process, so every request lands on the same worker. Two users live in a SQLite file: Ada (admin, team `acme`) and Grace (no team). The lab signs a user in per request with a test header and `Auth::onceUsingId()`, as a stand-in for a session login. We did not test Swoole or RoadRunner, several workers, or a production server.
+
+</Callout>
+
+## Set up Octane
+
+```bash
+composer require laravel/octane
+php artisan octane:install --server=frankenphp
+php artisan octane:start --workers=1 --max-requests=500
+```
+
+`octane:install` downloads the FrankenPHP binary into your project. That binary has its own PHP: ours ran PHP 8.6.0, while the CLI was PHP 8.4. Check with `./frankenphp version` before you trust a "works on my PHP" result.
+
+## What Octane resets for you
+
+Octane runs each request in a clone of the booted application and runs a list of listeners before each one. We changed things in one request and read them back in the next:
+
+| Changed in request 1 | Request 2 (same worker) |
+| --- | --- |
+| Signed in as Grace | guest again |
+| `config(['features.beta' => true])` | `false` |
+| `App::setLocale('fr')` | `en` |
+| `Inertia::share('impersonating', ...)` in a controller | not shared |
+| A singleton first resolved during the request | a fresh instance |
+
+That last row surprised us. A singleton that captures the user is fine **if nothing resolves it before the request starts**:
+
+```php
+$this->app->singleton(LazyAccount::class, fn ($app) => new LazyAccount($app['auth']->user()));
+
+// Ada, then Grace, then a guest: 'Ada', 'Grace', null
+```
+
+The leaks come from state created **before** the first request (in `boot()`, or in Octane's `warm` list) and from static properties.
+
+## Trap 1: Inertia::share() in boot() disappears
+
+Sharing from a service provider looks harmless:
+
+```php
+// app/Providers/AppServiceProvider.php
+public function boot(): void
+{
+    Inertia::share('appName', 'Octane lab');
+}
+```
+
+| Server | `appName` in the props |
+| --- | --- |
+| No Octane (normal PHP request) | yes |
+| Octane, first request | **no** |
+| Octane, every later request | **no** |
+
+Octane's Inertia listener calls `flushShared()` before each request, so anything shared at boot is wiped before your first page renders. Share it from your Inertia middleware instead, where it runs on every request:
+
+```php
+// app/Http/Middleware/HandleInertiaRequests.php
+public function share(Request $request): array
+{
+    return [
+        ...parent::share($request),
+        'appName' => config('app.name'),
+    ];
+}
+```
+
+<Callout type="gotcha" title="encryptHistory() can stick">
+
+Calling `Inertia::share()` in `boot()` also creates Inertia's response factory before the first request. After that, the factory lives as long as the worker. We called `Inertia::encryptHistory()` in Ada's account page, and Grace's public page on the next request came back with `encryptHistory: true`. Without the boot-time share, the factory was created per request and Grace's page had no flag. If you want encrypted history everywhere, set `history.encrypt` in `config/inertia.php`.
+
+</Callout>
+
+## Trap 2: a boot-time singleton shows the previous user's team
+
+A common tenant pattern: a context object filled in by middleware and read by the Inertia middleware.
+
+```php
+// A service provider
+$this->app->singleton(TeamContext::class);
+
+public function boot(): void
+{
+    $this->app->make(TeamContext::class); // a package, a view composer...
+}
+```
+
+```php
+// Middleware: only sets a team when the user has one
+if ($team = $request->user()?->team) {
+    app(TeamContext::class)->set($team);
+}
+```
+
+```php
+// HandleInertiaRequests::share()
+'team' => app(TeamContext::class)->get(),
+```
+
+Ada (team `acme`), then Grace (no team), then a guest, on one worker:
+
+| Binding | Ada | Grace | Guest |
+| --- | --- | --- | --- |
+| `singleton()`, resolved in `boot()` | acme | **acme** | **acme** |
+| `singleton()`, first resolved in the request | acme | null | null |
+| `scoped()`, resolved in `boot()` | acme | null | null |
+
+Grace's Vue page got `auth.user.name: 'Grace'` **and** `team: 'acme'`. The fix is one word:
+
+```php
+$this->app->scoped(TeamContext::class);
+```
+
+A scoped instance is meant to live for one request, and in our run it started empty every time, even though `boot()` had resolved it. Also reset the value when the condition is false (`->set($request->user()?->team)`), so the code is correct even without Octane.
+
+## Trap 3: a static cache leaks permissions into Vue props
+
+Memoizing permissions in a static property is fast and wrong under Octane:
+
+```php
+class Permissions
+{
+    protected static ?array $cache = null;
+
+    public static function forStatic(?Authenticatable $user): array
+    {
+        return static::$cache ??= static::compute($user);
+    }
+}
+```
+
+```php
+// HandleInertiaRequests::share()
+'can' => Permissions::forStatic($request->user()),
+```
+
+| Order on one worker | What the second user got |
+| --- | --- |
+| Grace, then Ada (the admin) | Ada: `manageBilling: false` |
+| Ada, then Grace | Grace: `manageBilling: true` |
+
+The second one is the dangerous one: Grace's Vue page showed the "Manage billing" link. Static properties belong to the class, and Octane never resets them.
+
+Use `once()` for per-request memoizing. Octane's `FlushOnce` listener clears it after every request, and in our run Ada got `true` and Grace `false`:
+
+```php
+public static function forOnce(?Authenticatable $user): array
+{
+    return once(fn () => static::compute($user));
+}
+```
+
+How `once()` builds its cache key is in [the once() helper post](/laravel-once-helper-memoization).
+
+## Trap 4: warmed and boot-time singletons keep boot-time state
+
+`config/octane.php` has a `warm` list: services Octane resolves at boot so the first request is faster. Anything that reads the user or the request in its constructor gets the boot-time values, which means no user:
+
+```php
+$this->app->singleton(WarmAccount::class, fn ($app) => new WarmAccount($app['auth']->user()));
+
+// config/octane.php
+'warm' => [
+    ...Octane::defaultServicesToWarm(),
+    WarmAccount::class,
+],
+
+// Ada, Grace: null, null
+```
+
+Adding it to the `flush` list made Octane forget the instance after each request, so later requests resolved it fresh (Grace got `'Grace'`, Ada got `'Ada'`). The first request still got the boot copy.
+
+The same goes for a singleton that keeps the config repository:
+
+```php
+$this->app->singleton(FeatureFlags::class, fn ($app) => new FeatureFlags($app['config']));
+```
+
+In a request that ran `config(['features.beta' => true])`, `config('features.beta')` was `true` but `FeatureFlags::beta()` said `false`. It was reading the boot-time repository, not the request's copy. Reading `config('features.beta')` inside the method returned `true`.
+
+| Holds in the constructor | Under Octane | Instead |
+| --- | --- | --- |
+| `$app['auth']->user()` | the boot-time user (none) | `scoped()`, or pass the user in |
+| `$app['request']` | the boot-time request | pass `$request->input(...)` to the method, or `request()` |
+| `$app['config']` | the boot-time config | `config()` inside the method |
+
+## Trap 5: static arrays grow until the worker restarts
+
+Every request in the lab appended 100 KB to a static array:
+
+```php
+RequestCounter::$count++;
+RequestCounter::$seen[] = str_repeat('x', 1024 * 100);
+```
+
+With `--max-requests=5`, the worker served five requests (our health check was the first), then restarted:
+
+```text
+count: 1  2  3  4  | 1  2  3
+memory: 7.6  7.8  7.9  8.0 MB | 1.7  1.9  2.0 MB
+```
+
+Octane restarts a worker after 500 requests by default. That limits a leak, it does not fix it, and the restart also wiped the counter. Do not keep anything in a static array that you need to keep. With FrankenPHP the restart happened inside the same process, so the PID did not change. Watch memory, not PIDs.
+
+## A checklist for your Inertia app
+
+- Share Inertia props in `HandleInertiaRequests::share()`, not in `boot()`.
+- Bind per-request context (current team, tenant, impersonation) with `scoped()`.
+- Replace static caches with `once()` or a scoped service.
+- Read `config()`, `request()` and `auth()->user()` where you use them, not in constructors of singletons.
+- Check what your packages resolve in `boot()` and what is in `warm`.
+- Run your feature tests against a real Octane worker with `--workers=1`, two different users back to back.
+
+<Diagram
+  name="laravel-octane-inertia-state-leaks"
+  alt="How state moves between requests on one Octane worker. The application boots once: service providers run, warm services are resolved. Each request runs in a clone of that booted app. Before the request, Octane's listeners reset the user, config, locale, Inertia shared props and once(), and scoped instances start fresh. Objects created during the request die with the clone. Objects created at boot, like a singleton resolved in boot() or a warm service, and static properties survive into the next request. The Inertia middleware then reads them and sends them to Vue as props. max-requests restarts the worker and clears everything."
+  caption="Octane resets the clone. Anything created at boot or stored statically survives."
+/>
+
+## Try it yourself
+
+<TryIt title="Two users, one worker">
+
+```php
+it('does not show one user the previous user\'s team', function () {
+    $octane = new Process(['php', 'artisan', 'octane:start', '--workers=1', '--port=8093']);
+    $octane->start();
+    sleep(3);
+
+    Http::withHeaders(['X-Lab-User' => '1'])->get('http://127.0.0.1:8093/dashboard'); // Ada
+    $grace = Http::withHeaders(['X-Lab-User' => '2'])->get('http://127.0.0.1:8093/dashboard');
+
+    preg_match('#<script data-page="app" type="application/json">(.*?)</script>#s', $grace->body(), $m);
+    expect(json_decode($m[1], true)['props']['team'])->toBeNull();
+
+    $octane->stop(10, SIGTERM);
+});
+```
+
+Replace the header with however your app signs users in during tests. Change `scoped()` back to `singleton()` and resolve it in `boot()` to watch it fail.
+
+</TryIt>
+
+## Recap
+
+- Octane reset the user, config, locale, controller shares and `once()` for us. It did not reset our boot-time objects or static properties.
+- `Inertia::share()` in `boot()` is wiped before every Octane request. Use the middleware.
+- Per-request context belongs in `scoped()`.
+- Static caches leak between users. Use `once()`.
+- `--max-requests` limits memory leaks but does not fix them.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Why are my Inertia shared props missing with Octane?', a: 'If you call Inertia::share() in a service provider boot(), Octane flushes the shared props before every request, so they never reach the page. Return them from HandleInertiaRequests::share() instead.' },
+  { q: 'Do singletons leak between requests in Laravel Octane?', a: 'A singleton first resolved during a request lived only for that request in our tests. One resolved in boot() or in the warm list survived, so state set on it by one user was visible to the next. Use scoped() for per-request state.' },
+  { q: 'Does Octane reset static properties?', a: 'No. Static properties belong to the class and stay for the life of the worker. A static permissions cache gave the second user the first user\'s permissions. Use once(), which Octane flushes after every request.' },
+  { q: 'What does Octane reset between requests?', a: 'In our tests: the authenticated user, runtime config() changes, the app locale, Inertia props shared from a controller, once() values and scoped instances. Your own boot-time singletons and static state are not reset.' },
+  { q: 'How do I stop memory growing under Octane?', a: 'Do not append to static arrays or long-lived singletons. --max-requests (500 by default) restarts the worker and frees the memory, but it only limits a leak.' },
+]} />
+
+## Next steps
+
+- [The once() helper](/laravel-once-helper-memoization), how its cache key works and why Octane flushes it
+- [Context: request IDs in logs and queued jobs](/laravel-context-request-id-logs-queued-jobs), more per-request state
+- [Cache::memo()](/laravel-cache-memo), request-level cache memoizing
+
+## Sources
+
+- [Laravel 13 docs: Octane](https://laravel.com/docs/13.x/octane)
+- [Laravel 13 docs: dependency injection and Octane](https://laravel.com/docs/13.x/octane#dependency-injection-and-octane)
+- [Laravel 13 docs: configuration repository injection](https://laravel.com/docs/13.x/octane#configuration-repository-injection)
+- [Laravel 13 docs: managing memory leaks](https://laravel.com/docs/13.x/octane#managing-memory-leaks)
+- [Laravel 13 docs: max request count](https://laravel.com/docs/13.x/octane#specifying-the-max-request-count)
+- [Laravel 13 docs: scoped bindings](https://laravel.com/docs/13.x/container#binding-scoped)
+- [Inertia docs: shared data](https://inertiajs.com/shared-data)
+- [Inertia docs: history encryption](https://inertiajs.com/history-encryption)

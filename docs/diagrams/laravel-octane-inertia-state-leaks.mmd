@@ -1,0 +1,11 @@
+flowchart TD
+  A["Worker boots once: providers register and boot, warm services resolved"] --> B["Request arrives: Octane clones the booted app"]
+  B --> C["Listeners reset: user, config, locale, Inertia shared props, once()"]
+  C --> D["Your middleware and controller run in the clone"]
+  D --> E["Created during the request: dies with the clone"]
+  D --> F["Created at boot (singleton made in boot(), warm list): survives"]
+  D --> G["Static properties: survive"]
+  F --> H["Inertia middleware share() reads it"]
+  G --> H
+  H --> I["Next user's Vue props: previous team, previous permissions"]
+  B -. "after max-requests" .-> J["Worker restarts: everything cleared"]
