@@ -1,0 +1,364 @@
+---
+id: 242
+title: "Laravel Horizon balancing, tags and metrics: 5 traps"
+seoTitle: "Laravel Horizon: Balancing, Tags, Metrics and the Dashboard"
+excerpt: "Horizon runs your Redis queues from one config file. Five traps we hit in a real Horizon run, from a server with no workers to empty metrics graphs."
+date: 2026-12-10T16:00:00Z
+snippet: "'queue' => ['high', 'default'], 'balance' => 'auto' // high is not first"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, php]
+---
+You deploy Horizon to staging. The command prints "Horizon started successfully", the process stays up, and no job ever runs. Nothing in the log says why.
+
+Laravel Horizon gives your Redis queues a dashboard, a single config file for every worker, tags and metrics. Most of it works out of the box. A few defaults surprise you the first time, and some of them fail without an error. We started real Horizon processes against a real Redis and wrote 18 Pest tests to pin each surprise down.
+
+<TLDR
+  audience="Laravel + Inertia + Vue developers running Redis queues with Laravel Horizon"
+  learn={['Why Horizon can start with zero workers', 'Why the order of your queues does not set their priority', 'How automatic tags and a tags() method interact', 'Why the metrics graphs stay empty', 'Who can open /horizon outside local, and how to show queue health in a Vue page']}
+  tested="Laravel 13.45.0 · Horizon 5.52.0 · Redis 8.0.2 · phpredis 6.3.0 · PHP 8.4 · Pest 4 (18 tests, 78 assertions, 3 runs in a row)"
+>
+
+- With `APP_ENV=staging` and only `production` and `local` in `environments`, Horizon printed "Horizon started successfully" and started **no** supervisors. The job stayed in the queue.
+- With `'balance' => 'auto'` and `'queue' => ['high', 'default']`, the first six jobs done were `default-1, high-1, default-2, high-2, default-3, high-3`. The order of the list is not a priority. `'balance' => false` ran every `default` job before any `notifications` job.
+- A job carrying a `Video` model got the tag `App\Models\Video:1` for free. Adding a `tags()` method **replaced** that tag instead of adding to it.
+- The metrics graphs stayed empty until `horizon:snapshot` ran. Each snapshot also reset the counters, and a second run within the lock window stored nothing and printed nothing.
+- Outside `local`, `/horizon` was a 403 for everyone until we added an email to the `viewHorizon` gate. A gate with `User $user` (not nullable) still blocked guests, even when it returned `true`.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+The tests start `php artisan horizon` as a real child process against Redis 8 on a local port, push jobs, and read the order the jobs finished in from a Redis list. We swapped the `environments` block per test from a small PHP file. Nothing here ran on a production server, and the dashboard was only checked over HTTP, not in a browser.
+
+</Callout>
+
+## Set up Horizon
+
+```bash
+composer require laravel/horizon
+php artisan horizon:install
+```
+
+Set `QUEUE_CONNECTION=redis`. Horizon only works with Redis, and it does not support Redis Cluster. `horizon:install` publishes `config/horizon.php` and `app/Providers/HorizonServiceProvider.php`, and registers the provider.
+
+The part that matters is `environments`. Each environment has one or more supervisors, and each supervisor runs worker processes for its queues:
+
+```php
+// config/horizon.php
+'environments' => [
+    'production' => [
+        'supervisor-1' => [
+            'maxProcesses' => 10,
+            'balanceMaxShift' => 1,
+            'balanceCooldown' => 3,
+        ],
+    ],
+
+    'local' => [
+        'supervisor-1' => [
+            'maxProcesses' => 3,
+        ],
+    ],
+],
+```
+
+## Trap 1: an environment with no entry gets no workers
+
+Horizon picks the block that matches `APP_ENV`. We started it with `APP_ENV=staging` and the published config above:
+
+| What we checked | Result |
+| --- | --- |
+| Output | `Horizon started successfully.` |
+| Master supervisor in Redis | 1 |
+| Supervisors after 6 seconds | 0 |
+| Job on `default` | still waiting, never run |
+
+No warning, no error. Add every environment you run Horizon in, or a wildcard:
+
+```php
+'environments' => [
+    'production' => [ /* ... */ ],
+    'local' => [ /* ... */ ],
+    '*' => [
+        'supervisor-1' => ['maxProcesses' => 3],
+    ],
+],
+```
+
+Put `'*'` **last**. Horizon uses the first key that matches. With `'*'` listed before `production`, a production server started the wildcard supervisor and ignored the `production` block. With `'*'` last, production got its own supervisor.
+
+<Callout type="gotcha" title="defaults adds supervisor-1 everywhere">
+
+The `defaults` block is keyed by supervisor name, and Horizon merges it into **every** environment. We defined production with only a `supervisor-images` supervisor for the `images` queue. Horizon started two: `supervisor-images` and a `supervisor-1` on `default` that came from `defaults`. If you rename your supervisors, rename the key in `defaults` too.
+
+</Callout>
+
+## Trap 2: queue order is not priority with auto balancing
+
+`auto` is the default balancing strategy. It moves worker processes to the queues with the most work. It does not read your list as a priority:
+
+```php
+'supervisor-1' => [
+    'connection' => 'redis',
+    'queue' => ['high', 'default'],
+    'balance' => 'auto',
+    'autoScalingStrategy' => 'time',
+    'minProcesses' => 1,
+    'maxProcesses' => 2,
+],
+```
+
+We pushed six `default` jobs and six `high` jobs (300 ms each), then started Horizon. The order they finished in, on three runs out of three:
+
+```text
+default-1, high-1, default-2, high-2, default-3, high-3, ...
+```
+
+`high` did not jump the line. `minProcesses` is **per queue**, so each queue got a worker of its own.
+
+With `'balance' => false`, Horizon works through the queues strictly in the order you list them. We pushed four `notifications` jobs **first**, then four `default` jobs, with `'queue' => ['default', 'notifications']` and one process:
+
+```text
+default-1, default-2, default-3, default-4, notifications-1, ...
+```
+
+Pick the one you mean:
+
+| You want | Use |
+| --- | --- |
+| Every queue keeps moving, busy queues get more workers | `'balance' => 'auto'` |
+| A fixed number of workers split evenly | `'balance' => 'simple'` with `processes` |
+| Strict order: empty `default` before touching `notifications` | `'balance' => false` |
+| A heavy queue that must never take all the workers | its own supervisor with a low `maxProcesses` |
+
+## Trap 3: tags() replaces the automatic tags
+
+Horizon tags a job with every Eloquent model it finds in the job's properties:
+
+```php
+class RenderVideo implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Video $video) {}
+}
+
+RenderVideo::dispatch($video); // tags: ['App\Models\Video:1']
+```
+
+An Eloquent collection works too: a job with two videos got `App\Models\Video:1` and `App\Models\Video:2`. The tags are stored with the job when it is pushed, so you can search for them in the dashboard before a worker picks the job up.
+
+Then you add a `tags()` method to group the jobs. Horizon stops looking at the models:
+
+```diff
+  public function tags(): array
+  {
+-     return ['render'];
++     return ['render', 'video:'.$this->video->id];
+  }
+```
+
+| Job | Tags in the payload |
+| --- | --- |
+| No `tags()` method | `App\Models\Video:1` |
+| `tags()` returns `['render']` | `render` |
+| `tags()` returns `['render', 'video:'.$id]` | `render`, `video:1` |
+
+If you search the dashboard for a video, add its tag back yourself.
+
+## Trap 4: the metrics graphs stay empty
+
+We ran five jobs through Horizon and looked at the metrics repository the dashboard reads:
+
+| After | Throughput counter | Snapshots for `default` |
+| --- | --- | --- |
+| 5 jobs processed | 5 | 0 (empty graph) |
+| `horizon:snapshot` | 0 (reset) | 1, with throughput 5 |
+| `horizon:snapshot` again right away | 0 | still 1, and no output |
+
+The graphs are built from snapshots, and only `horizon:snapshot` takes them. Schedule it:
+
+```php
+// routes/console.php
+use Illuminate\Support\Facades\Schedule;
+
+Schedule::command('horizon:snapshot')->everyFiveMinutes();
+```
+
+Three more things:
+
+- A snapshot reads **and resets** the counters, so "jobs per minute" means "since the last snapshot".
+- The command takes a lock for 270 seconds. Scheduling it every minute does not give you a point every minute. The extra runs do nothing, quietly.
+- `metrics.trim_snapshots` keeps a number of snapshots, not a time span. With `'queue' => 3`, six snapshots left three. The default of 24, taken every five minutes, is about two hours of graph.
+
+## Trap 5: the dashboard is locked for everyone outside local
+
+`/horizon` is open in `local` only. Everywhere else, the `viewHorizon` gate decides, and the published one starts with an empty list:
+
+```php
+// app/Providers/HorizonServiceProvider.php
+protected function gate(): void
+{
+    Gate::define('viewHorizon', function ($user = null) {
+        return in_array(optional($user)->email, [
+            'ops@example.com',
+        ]);
+    });
+}
+```
+
+| Request (non-local) | Status |
+| --- | --- |
+| Guest | 403 |
+| Signed in, email not in the list | 403 |
+| Signed in as `ops@example.com` | 200 |
+| Any request in `local` | 200 |
+
+If you protect the dashboard another way, like an IP allow list, the closure must accept a guest. `fn (User $user) => true` still gave a guest a 403, because Laravel denies guests before it calls a gate whose user is not nullable. `fn (?User $user = null) => request()->ip() === '127.0.0.1'` gave a 200.
+
+## Run it in production
+
+Horizon is one long-running process, so a process monitor like Supervisor has to restart it. Set `stopwaitsecs` higher than your longest job.
+
+Workers also keep the code they started with. We ran a job that recorded a version constant, changed the file to `v2` while Horizon was running, and queued it again: it still recorded `v1`. After `horizon:terminate` and a restart, it recorded `v2`. Put this in every deploy:
+
+```bash
+php artisan horizon:terminate
+```
+
+## Show queue health in a Vue page
+
+The dashboard is a separate app. To show a short status card in your own Inertia pages, read Horizon's repositories in a controller and reuse the `viewHorizon` gate:
+
+```php
+// routes/web.php
+Route::get('/queue-health', GemQueueHealthController::class)
+    ->middleware(['auth', 'can:viewHorizon']);
+```
+
+```php
+// app/Http/Controllers/GemQueueHealthController.php
+public function __invoke(
+    JobRepository $jobs,
+    MetricsRepository $metrics,
+    WorkloadRepository $workload,
+    MasterSupervisorRepository $masters,
+): Response {
+    return Inertia::render('gem/QueueHealth', [
+        'running' => count($masters->all()) > 0,
+        'pending' => $jobs->countPending(),
+        'failed' => $jobs->countRecentlyFailed(),
+        'jobsPerMinute' => $metrics->jobsProcessedPerMinute(),
+        'queues' => collect($workload->get())
+            ->map(fn (array $q) => [
+                'name' => $q['name'],
+                'length' => $q['length'],
+                'wait' => $q['wait'],
+                'processes' => $q['processes'],
+            ])
+            ->values(),
+    ]);
+}
+```
+
+```vue
+<!-- resources/js/pages/gem/QueueHealth.vue -->
+<script setup lang="ts">
+import { Head, usePoll } from '@inertiajs/vue3'
+
+defineProps<{
+    running: boolean
+    pending: number
+    failed: number
+    jobsPerMinute: number
+    queues: { name: string; length: number; wait: number; processes: number }[]
+}>()
+
+usePoll(10_000, { only: ['running', 'pending', 'failed', 'jobsPerMinute', 'queues'] })
+</script>
+
+<template>
+    <Head title="Queue health" />
+    <main>
+        <h1>Queue health</h1>
+        <p v-if="!running" role="alert">Horizon is not running. Jobs are waiting.</p>
+        <dl>
+            <dt>Pending</dt><dd>{{ pending }}</dd>
+            <dt>Failed (last 7 days)</dt><dd>{{ failed }}</dd>
+            <dt>Jobs per minute</dt><dd>{{ jobsPerMinute }}</dd>
+        </dl>
+        <table v-if="queues.length">
+            <tr v-for="q in queues" :key="q.name">
+                <td>{{ q.name }}</td><td>{{ q.length }} waiting</td><td>~{{ q.wait }} s to clear</td><td>{{ q.processes }} workers</td>
+            </tr>
+        </table>
+    </main>
+</template>
+```
+
+With Horizon stopped and three jobs queued, the props were `running: false`, `pending: 3` and an empty `queues` list: the workload comes from running supervisors, so it is empty when nothing runs. With Horizon running, `queues` had one row, `default,notifications` with one process. A user who could not view Horizon got a 403 on the card too.
+
+<Diagram
+  name="laravel-horizon-balancing-tags-metrics"
+  alt="How Horizon decides what runs. php artisan horizon reads APP_ENV and takes the first environments key that matches, so a wildcard listed first wins and a missing entry starts no supervisors. The defaults block is merged into every environment. Each supervisor then balances its queues: auto gives every queue a worker and ignores the list order, simple splits a fixed number of processes, and false works through the queues in order. Jobs are tagged when they are pushed, from their models or from a tags method. Workers update the metric counters, and only horizon:snapshot turns them into the graph points."
+  caption="Three silent switches: the environment key, the balance setting and the snapshot schedule."
+/>
+
+## Try it yourself
+
+<TryIt title="See the zero-worker start">
+
+```php
+it('starts with no workers when APP_ENV has no environments entry', function () {
+    RecordOrder::dispatch('waiting');
+
+    $horizon = new Process(['php', 'artisan', 'horizon'], base_path(), ['APP_ENV' => 'staging']);
+    $horizon->start();
+    sleep(6);
+
+    expect($horizon->getOutput())->toContain('Horizon started successfully')
+        ->and(app(SupervisorRepository::class)->all())->toBe([])
+        ->and(Redis::llen('queues:default'))->toBe(1);
+
+    $horizon->stop(20, SIGTERM);
+});
+```
+
+Run it against a test Redis with `QUEUE_CONNECTION=redis`, then add `'staging'` (or `'*'`) to `environments` and watch the job run.
+
+</TryIt>
+
+## Recap
+
+- Add every environment you run, or a `'*'` entry, and put `'*'` last. Check what `defaults` adds.
+- With `auto`, the queue list is not a priority. Use `false` for strict order, or a separate supervisor.
+- A `tags()` method replaces the model tags. Return them yourself if you search by model.
+- Schedule `horizon:snapshot` every five minutes, or the metrics stay empty.
+- Add real emails to `viewHorizon`, make the user nullable for IP rules, and run `horizon:terminate` on every deploy.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Why does Horizon start but never process jobs?', a: 'Usually APP_ENV has no matching key in the environments array. Horizon still prints "Horizon started successfully" but starts no supervisors. Add the environment or a wildcard (*) entry, listed last.' },
+  { q: 'Does the order of queues in Horizon set their priority?', a: 'Only with balance set to false. With auto balancing, Horizon gives each queue at least minProcesses workers and scales by load, so the first queue in the list is not processed first.' },
+  { q: 'Why are my Horizon metrics graphs empty?', a: 'The graphs come from snapshots, and only the horizon:snapshot command takes them. Schedule it every five minutes in routes/console.php. Each snapshot resets the counters it reads.' },
+  { q: 'Why do my Horizon jobs lose their model tags?', a: 'Horizon only adds the automatic model tags (like App\\Models\\Video:1) when the job has no tags() method. If you define tags(), include the model tag yourself.' },
+  { q: 'Why is /horizon a 403 in production?', a: 'Outside the local environment, the viewHorizon gate in HorizonServiceProvider decides, and the published gate lists no emails. Add the users who should see it, or accept a nullable user if you restrict by IP.' },
+]} />
+
+## Next steps
+
+- [Rate-limited APIs in queued jobs](/laravel-queue-429-rate-limited-api), retries that respect a 429
+- [WithoutOverlapping job middleware](/laravel-without-overlapping-job-middleware-vue), one job per key at a time
+- [Request IDs in logs and queued jobs](/laravel-context-request-id-logs-queued-jobs), tracing a job back to the request
+
+## Sources
+
+- [Laravel 13 docs: Horizon](https://laravel.com/docs/13.x/horizon)
+- [Laravel 13 docs: Horizon environments](https://laravel.com/docs/13.x/horizon#environments)
+- [Laravel 13 docs: balancing strategies](https://laravel.com/docs/13.x/horizon#balancing-strategies)
+- [Laravel 13 docs: Horizon tags](https://laravel.com/docs/13.x/horizon#tags)
+- [Laravel 13 docs: Horizon metrics](https://laravel.com/docs/13.x/horizon#metrics)
+- [Laravel 13 docs: dashboard authorization](https://laravel.com/docs/13.x/horizon#dashboard-authorization)
+- [Laravel 13 docs: deploying Horizon](https://laravel.com/docs/13.x/horizon#deploying-horizon)
+- [Inertia docs: polling](https://inertiajs.com/polling)

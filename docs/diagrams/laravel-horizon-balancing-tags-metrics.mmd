@@ -1,0 +1,13 @@
+flowchart TD
+  A["php artisan horizon"] --> B{"First environments key that matches APP_ENV"}
+  B -- "No match" --> C["Started successfully, 0 supervisors: jobs wait"]
+  B -- "Match ('*' listed first wins)" --> D["Supervisors, plus defaults merged in"]
+  D --> E{"balance"}
+  E -- "auto" --> F["A worker per queue, scaled by load: list order ignored"]
+  E -- "simple" --> G["Fixed processes split evenly"]
+  E -- "false" --> H["Queues in list order"]
+  I["Job pushed"] --> J["Tags: tags() if defined, else model tags"]
+  F --> K["Workers update metric counters"]
+  G --> K
+  H --> K
+  K --> L["horizon:snapshot every 5 min: graph point, counters reset"]
