@@ -1,0 +1,294 @@
+---
+id: 239
+title: "Laravel incrementOrCreate(): 5 traps for counters"
+excerpt: "Count page views, likes and daily stats in one call, with no lost counts when two requests race. What the Laravel docs skip, measured on Laravel 13.46."
+date: 2026-12-10T10:45:00Z
+snippet: "Article::incrementOrCreate(['slug' => $slug], 'views', 1, 1, ['last_seen_at' => now()])"
+categories: [laravel, vuejs]
+tags: [laravel, php, inertia, vuejs]
+---
+You show "1,204 views" under a Vue article, so you write `if ($row) { $row->increment('views') } else { create }`. It works on your laptop. In production two readers open a brand-new article at the same second, one of them gets a 500, and the count is off by one.
+
+Eloquent has a method that does the whole dance in one call, and it is not in the docs: `incrementOrCreate()`.
+
+<TLDR
+  audience="Laravel + Vue developers who count views, likes, downloads or daily stats"
+  learn={['What the five arguments mean and why default and step are different things', 'Why a unique index is what makes it race-safe', 'Why a volatile column in the lookup array throws', 'Why a guarded counter column silently starts at 0', 'Which model events fire and which do not']}
+  tested="Laravel 13.46.0 · PHP 8.4 · Pest 4 · inertia-laravel 3.5 (23 tests, 61 assertions, plus 8 real PHP processes)"
+>
+
+- `Article::incrementOrCreate(['slug' => 'hello'], 'views')` created the row with `views = 1` the first time and ran `views = views + 1` afterwards. Two queries each time: a `select`, then an `insert` or an `update`.
+- With a unique index on the lookup columns, 8 real processes hitting 40 new slugs each ended at exactly **320 of 320** counts, three runs in a row. A hand-written `if exists ... else insert` lost 7 to 10 counts and threw 7 to 10 `UniqueConstraintViolationException`s.
+- The lookup array is also the insert array. Put `last_seen_at => now()` in it and the second call threw. Volatile columns go in the fifth argument, `extra`.
+- `default` is the value of the first row, `step` is what later calls add. `incrementOrCreate($a, 'views', 10, 5)` gave 10, 15, 20.
+- If the counter column is guarded, the first row is created with the database default and the model has `null` for it. Your first hit counts as 0.
+
+</TLDR>
+
+## What it is and why most people miss it
+
+It was added in Laravel 11 ([PR 54300](https://github.com/laravel/framework/pull/54300)) and lives on the Eloquent builder and on `hasMany`, `belongsToMany` and through relations. Search the Eloquent docs and you will not find it, which is the whole reason it stays hidden. The signature is in the source:
+
+```php title="Illuminate/Database/Eloquent/Builder.php"
+public function incrementOrCreate(
+    array $attributes,
+    string $column = 'count',
+    $default = 1,
+    $step = 1,
+    array $extra = [],
+)
+```
+
+It is `firstOrCreate()` plus an `increment()` for the case where the row already exists. `firstOrCreate()` already catches a unique violation and looks the row up again, so a race ends up on the increment path.
+
+<Diagram
+  name="laravel-incrementorcreate-counters-vue"
+  alt="Flow of incrementOrCreate. It looks for a row matching all lookup attributes. If found, it runs one UPDATE that adds the step and the extra columns and fires updating and updated. If not found, it inserts the attributes, the extra columns and the column set to default. If the insert hits a unique violation because another request won the race, it looks the row up again on the write connection and increments it. If that lookup finds nothing, because the unique index is on other columns or a volatile attribute was in the lookup, the exception is rethrown."
+  caption="One call, three outcomes. The unique index decides which one a race gets."
+/>
+
+## The usual way vs the gem
+
+<CodeCompare before="By hand" after="incrementOrCreate">
+
+```php title="app/Http/Controllers/ArticleViewController.php"
+$article = Article::where('slug', $slug)->first();
+
+if ($article) {
+    $article->increment('views');
+    $article->update(['last_seen_at' => now()]);
+} else {
+    $article = Article::create([
+        'slug' => $slug,
+        'views' => 1,
+        'last_seen_at' => now(),
+    ]);
+}
+```
+
+```php title="app/Http/Controllers/ArticleViewController.php"
+$article = Article::incrementOrCreate(
+    ['slug' => $slug],
+    'views',
+    extra: ['last_seen_at' => now()],
+);
+```
+
+</CodeCompare>
+
+The by-hand version is two statements on the update path (`increment` then `update`). It also has a gap between the `select` and the `insert`. The gem version had one `update views = views + 1` that also set `last_seen_at`. We logged the queries to check:
+
+| Call | Queries |
+|---|---|
+| First (row missing) | `select`, `insert` |
+| Later | `select`, `update "articles" set "views" = "views" + 1, "last_seen_at" = ?, "updated_at" = ?` |
+
+The increment is SQL arithmetic, not "read, add, save". A model that was loaded earlier and went stale still added exactly 1 to whatever the database held (its own in-memory number stayed behind, so reload it if you display it).
+
+## A real example: views per article per day
+
+A Vue dashboard wants a small chart of views per day. The table has one row per article and day, and the relation sets the foreign key for you:
+
+```php title="database/migrations/xxxx_create_daily_views_table.php"
+Schema::create('daily_views', function (Blueprint $table) {
+    $table->id();
+    $table->foreignId('article_id')->constrained()->cascadeOnDelete();
+    $table->date('day');
+    $table->unsignedInteger('count')->default(0);
+    $table->timestamps();
+
+    $table->unique(['article_id', 'day']); // [!code highlight]
+});
+```
+
+```php title="app/Http/Controllers/ArticleViewController.php"
+public function store(Article $article)
+{
+    $article->dailyViews()->incrementOrCreate([
+        'day' => today()->toDateString(),
+    ]);
+
+    return back();
+}
+```
+
+The column defaults to `count`, so this call needs no other argument. In our test the row got `article_id` set, a second call the same day returned `count = 2`, and the next day created a second row.
+
+```vue title="resources/js/Pages/Articles/Show.vue"
+<script setup lang="ts">
+import { router } from '@inertiajs/vue3'
+
+defineProps<{ article: { id: number; slug: string }; views: number }>()
+
+const track = (id: number) =>
+  router.post(`/articles/${id}/view`, {}, { preserveScroll: true, only: ['views'] })
+</script>
+
+<template>
+  <p>{{ views.toLocaleString() }} views</p>
+  <button @click="track(article.id)">Count a view</button>
+</template>
+```
+
+We posted twice to a route like this and read the page back through `assertInertia`: `views` was 2.
+
+<Callout type="tip" title="A bot is not a reader">
+
+Counting on every page load counts crawlers too. Dispatch the call from `defer()` or a queued job, and skip requests from known bots, so your response time does not pay for a counter.
+
+</Callout>
+
+## Trap 1: default is not step
+
+The third argument is what the **first row** gets. The fourth is what **every later call adds**. They are not the same knob:
+
+```php
+Article::incrementOrCreate(['slug' => 'x'], 'views', 10, 5);
+// first call: views = 10, then 15, then 20
+```
+
+A negative step counts down. `incrementOrCreate(['sku' => 'a'], 'stock', 5, -1)` created stock 5, then 4. There is no `decrementOrCreate()`: the pull request for one in 12.x was closed without merging.
+
+## Trap 2: the lookup is also the insert
+
+Everything in the first array is used twice: to look the row up, and to create it. That is fine for `['slug' => 'x']` and a trap for anything that changes between calls:
+
+```php title="the version that throws"
+Article::incrementOrCreate(['slug' => 'x', 'last_seen_at' => now()], 'views');
+```
+
+The lookup never matches because `now()` is different every time. So it tries to `insert`, hits the unique `slug` index, looks the row up again with the same attributes, finds nothing, and rethrows. We got `UniqueConstraintViolationException` on the second call.
+
+Move changing values to the fifth argument. `extra` goes into the `insert` on the first call, and into the same `UPDATE` as the increment on later calls. That is also why it is cheaper than a separate `update()`.
+
+## Trap 3: no unique index, no safety
+
+The race protection is not magic. It is a `try { insert } catch (UniqueConstraintViolationException)`. Without a unique index there is no violation to catch. We forced a competing insert between the `select` and the `insert` on a table without one, and it ended with **two rows** for the same slug.
+
+With the index, the same forced race ended with one row and `views = 2`, and `wasRecentlyCreated` was `false` on the loser, so it took the increment path and counted.
+
+The real-process version. 8 PHP processes, 40 fresh slugs each, SQLite with WAL and a unique index on `slug`, started at the same instant:
+
+| Approach | Rows | Total views (expected 320) | Exceptions |
+|---|---|---|---|
+| `select`, then `insert` or `increment` by hand | 40 | 313, 311, 310 | 7, 9, 10 |
+| `incrementOrCreate()` | 40 | **320, 320, 320** | 0 |
+
+<Callout type="gotcha" title="Mind the other unique indexes">
+
+If the violation is on a different unique index than your lookup columns (say a unique `title`), the re-lookup finds nothing and the exception is rethrown. That is correct, because it is not a race. Inside a transaction, the framework wraps the insert in a savepoint, so a lost race does not poison the outer transaction on databases that need it. We read that in the source and did not test it on PostgreSQL.
+
+</Callout>
+
+## Trap 4: a guarded counter starts at zero
+
+The first row is made with `create()`, so mass assignment applies. If `views` is not fillable, it is dropped:
+
+```php title="app/Models/Article.php"
+protected $fillable = ['slug']; // views is not fillable
+```
+
+```php
+$first = Article::incrementOrCreate(['slug' => 'g'], 'views', 5);
+
+$first->views;               // null, not 5
+Article::first()->views;     // 0, the column default
+// the second call: 1
+```
+
+No error, and your first hit counts as 0, then the sequence continues from 1. Make the counter fillable, or turn on `Model::preventSilentlyDiscardingAttributes()` in development: with it on, the same call threw `MassAssignmentException`. The same goes for any column you pass in `extra`.
+
+The other way to get a silently wrong number: a nullable counter that holds `NULL`. `NULL + 1` is `NULL` in SQL, and `incrementOrCreate()` left it `NULL`. Give counters `default(0)` and `not null`.
+
+## Trap 5: events and the alternatives
+
+On the update path the model runs `increment()`, so you get `updating` and `updated` and not `saving` or `saved`. On the create path you get the full `saving`, `creating`, `created`, `saved`:
+
+| Call | Events fired |
+|---|---|
+| First (create) | `saving`, `creating`, `created`, `saved` |
+| Later (increment) | `updating`, `updated` |
+
+An `updating` listener that returns `false` cancels the increment (`views` stayed at 1 in our test). `updated_at` is touched on the increment path, and `created_at` is left alone.
+
+If you need one statement and no events, `upsert()` with a raw expression does that, at the price of writing SQL and losing the model:
+
+```php
+Article::upsert(
+    [['slug' => 'u', 'views' => 1]],
+    ['slug'],
+    ['views' => DB::raw('"articles"."views" + 1')],
+);
+```
+
+Three calls gave `views = 3` and zero model events. The quoting of the table and column depends on the driver, so test it on yours.
+
+| Need | Use |
+|---|---|
+| One counter, events, relations, the model back | `incrementOrCreate()` |
+| One statement, no events, a batch of counters | `upsert()` with `DB::raw` |
+| Counts that can be a few seconds late | Redis `INCR`, flushed by a scheduled job |
+
+## How useful is this?
+
+**4 out of 5.** Every app has a counter, and every hand-written version has the race. It is not a 5 because heavy-traffic counters belong in Redis, and because the traps above cost an afternoon if you meet them in production first.
+
+## Try it yourself
+
+<TryIt title="Watch the race lose nothing">
+
+```php
+Schema::create('hits', function ($t) {
+    $t->id();
+    $t->string('slug')->unique();
+    $t->unsignedInteger('views')->default(0);
+});
+
+class Hit extends Illuminate\Database\Eloquent\Model
+{
+    protected $guarded = [];
+    public $timestamps = false;
+}
+
+Hit::incrementOrCreate(['slug' => 'a'], 'views', 1, 1);
+Hit::incrementOrCreate(['slug' => 'a'], 'views', 1, 1)->views; // 2
+```
+
+In `php artisan tinker`, then drop `->unique()` and `guarded` and watch what changes.
+
+</TryIt>
+
+## Recap
+
+- `incrementOrCreate($lookup, $column = 'count', $default = 1, $step = 1, $extra = [])` creates the row or adds to it in one call.
+- Add a unique index on the lookup columns. That is what makes a race safe.
+- Keep volatile values out of the lookup. Use `extra`.
+- Make the counter fillable and `not null default 0`.
+- On the update path you get `updating` and `updated`, not `saved`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Is incrementOrCreate() in the Laravel docs?', a: 'No. We found it in the source (Eloquent Builder and the relation classes) and in the pull requests that added and fixed it. It exists since Laravel 11, and relation fixes landed in 13.35 and 13.37.' },
+  { q: 'Is it safe when two requests create the same row at once?', a: 'Yes, if the lookup columns have a unique index. The loser of the race gets a unique violation, looks the row up again and increments it. In our 8-process test the totals were exact every time. Without the index you get duplicate rows.' },
+  { q: 'Is there a decrementOrCreate()?', a: 'No. Use a negative fourth argument: incrementOrCreate($lookup, "stock", 5, -1) starts at 5 and then goes 4, 3, 2.' },
+  { q: 'Why did my first row have 0 views instead of 1?', a: 'The counter column is probably not fillable, so create() dropped it and the database default was used. Add it to $fillable or $guarded = [], and turn on Model::preventSilentlyDiscardingAttributes() in development.' },
+  { q: 'Should I use this for very busy counters?', a: 'For thousands of hits per second, count in Redis with INCR and flush to the database on a schedule. For ordinary view, like and daily-stat counters, one indexed UPDATE per hit is fine.' },
+]} />
+
+## Next steps
+
+- [withSum(), withExists() and relationship aggregates](/laravel-withsum-withexists-aggregates), reading counters back without extra queries
+- [Unique jobs](/laravel-unique-jobs-until-processing), another way to keep duplicates out
+- [defer() after the response](/laravel-defer-helper-after-response), counting without slowing the page
+- [Model::shouldBeStrict()](/laravel-model-should-be-strict), catching the guarded-column trap in development
+
+## Sources
+
+- [Laravel 13 source: Eloquent Builder incrementOrCreate and createOrFirst](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Eloquent/Builder.php)
+- [PR 54300: add incrementOrCreate()](https://github.com/laravel/framework/pull/54300)
+- [PR 61849: set the foreign key on relations](https://github.com/laravel/framework/pull/61849)
+- [PR 61878: keep extra attributes when creating](https://github.com/laravel/framework/pull/61878)
+- [PR 61997: through relations](https://github.com/laravel/framework/pull/61997)
+- [Laravel 13 docs: Eloquent upserts and firstOrCreate](https://laravel.com/docs/13.x/eloquent#retrieving-or-creating-models)
+- [Laravel 13 docs: Eloquent events](https://laravel.com/docs/13.x/eloquent#events)

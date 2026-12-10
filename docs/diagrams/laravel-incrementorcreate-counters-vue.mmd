@@ -1,0 +1,9 @@
+flowchart TD
+  A["incrementOrCreate(attributes, column, default, step, extra)"] --> B{"Row matching ALL attributes?"}
+  B -- "Yes" --> C["increment(column, step, extra): one UPDATE, fires updating and updated"]
+  B -- "No" --> D["INSERT attributes + extra + column = default"]
+  D --> E{"Unique violation?"}
+  E -- "No" --> F["Row created, wasRecentlyCreated is true"]
+  E -- "Yes, a request beat you" --> G["Look the row up again on the write connection"]
+  G -- "Found" --> C
+  G -- "Not found, wrong index or volatile attribute" --> H["UniqueConstraintViolationException is rethrown"]
