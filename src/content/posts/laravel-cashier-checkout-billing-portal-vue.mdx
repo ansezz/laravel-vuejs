@@ -1,0 +1,265 @@
+---
+id: 241
+title: "Laravel Cashier Checkout and billing portal in Vue: 5 traps"
+seoTitle: "Laravel Cashier Checkout and Billing Portal with Inertia"
+excerpt: "Send a Vue user to Stripe Checkout and the billing portal with Cashier, then trust the webhook. Five traps, from a button that does nothing to unsigned webhooks."
+date: 2026-12-10T13:30:00Z
+snippet: "return Inertia::location($user->newSubscription('default', $price)->checkout([...])->url);"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, php]
+---
+You add a "Subscribe" button to your Vue pricing page. The controller returns Cashier's Checkout, exactly like the docs. You click it and nothing happens. No error, no redirect, nothing in the console that your tests look at.
+
+Laravel Cashier turns Stripe Checkout and the Stripe billing portal into a few lines of PHP. On an Inertia page, a few of those lines need to change, and the part after the payment is where the real bugs hide. We tested the whole flow with 24 Pest tests, two of them in a real browser.
+
+<TLDR
+  audience="Laravel + Inertia + Vue developers adding Stripe subscriptions with Laravel Cashier"
+  learn={['How to send a Vue user to Stripe Checkout and the billing portal from an Inertia request', 'Why returning the Checkout object leaves the user on your page', 'Why the success page cannot trust subscribed() yet', 'What Cashier does with unsigned, old and repeated webhooks', 'Which subscription states to send to Vue as props']}
+  tested="Laravel 13.45.0 · Cashier 16.12.0 · stripe-php 21.3.3 · inertia-laravel 3.5 · Pest 4 browser · stripe-mock 0.207.0, not a live Stripe account (24 tests, 91 assertions)"
+>
+
+- From an Inertia request, `return $checkout` sent a **303** to `checkout.stripe.com`. In Chrome, the user stayed on `/billing` and Pest recorded no JavaScript error. `Inertia::location($checkout->url)` sent a **409** with `X-Inertia-Location`, and the browser went to Checkout.
+- `route('billing.success', ['session_id' => '{CHECKOUT_SESSION_ID}'])` encoded the braces to `%7B…%7D`, so Stripe would not fill in the ID. Append the placeholder as a string.
+- On the success page, `subscribed('default')` was `false` until the `customer.subscription.created` webhook arrived. Show "activating" there, not "welcome".
+- Without `STRIPE_WEBHOOK_SECRET`, an **unsigned** webhook got a 200 and created a subscription. With it, no signature, the wrong secret, or a signature 301 seconds old all got a 403.
+- A canceled subscription in its grace period was still `subscribed()`. An `incomplete` one was not, and a subscribed user could start a second Checkout unless the controller checked.
+
+</TLDR>
+
+<Callout type="heads-up" title="What we did and did not run">
+
+We had no Stripe account in the lab, so Cashier talked to [stripe-mock](https://github.com/stripe/stripe-mock), Stripe's official mock server, via `Cashier::$apiBaseUrl`. It checks the request parameters against Stripe's API and returns sample objects, so the Checkout URL is a sample one. Webhooks were signed in the test with a generated `whsec_` secret. A real card payment and Stripe's own webhook delivery were not exercised.
+
+</Callout>
+
+## Set up Cashier
+
+```bash
+composer require laravel/cashier
+php artisan vendor:publish --tag="cashier-migrations"
+php artisan migrate
+```
+
+```php title="app/Models/User.php"
+use Laravel\Cashier\Billable;
+
+class User extends Authenticatable
+{
+    use Billable, HasFactory, Notifiable;
+}
+```
+
+```ini title=".env"
+STRIPE_KEY=pk_test_...
+STRIPE_SECRET=sk_test_...
+STRIPE_WEBHOOK_SECRET=whsec_...
+```
+
+Cashier registers `POST /stripe/webhook` for you. Point a Stripe webhook at it, with `php artisan cashier:webhook` or in the Stripe dashboard.
+
+## Trap 1: the Checkout redirect goes nowhere
+
+The docs' Checkout example returns the Checkout object, which is a redirect response:
+
+```php title="app/Http/Controllers/BillingController.php"
+public function checkout(Request $request)
+{
+    return $request->user()->newSubscription('default', 'price_basic')->checkout([ // [!code --]
+    $checkout = $request->user()->newSubscription('default', 'price_basic')->checkout([ // [!code ++]
+        'success_url' => route('billing.success').'?session_id={CHECKOUT_SESSION_ID}',
+        'cancel_url' => route('billing'),
+    ]);
+
+    return Inertia::location($checkout->url); // [!code ++]
+}
+```
+
+```vue title="resources/js/Pages/Billing.vue"
+<script setup lang="ts">
+import { router } from '@inertiajs/vue3'
+</script>
+
+<template>
+  <button type="button" @click="router.post('/billing/checkout')">Subscribe</button>
+</template>
+```
+
+`router.post()` is an XHR request, not a page load. Here is what each version sent back for a request with the `X-Inertia` header, and what Chrome did:
+
+| Controller returns | Response | In the browser |
+|---|---|---|
+| `$checkout` | 303, `Location: https://checkout.stripe.com/…` | stayed on `/billing`, no JavaScript error recorded |
+| `Inertia::location($checkout->url)` | 409, `X-Inertia-Location: https://checkout.stripe.com/…` | went to `https://checkout.stripe.com/…` |
+
+The XHR cannot follow a redirect to another site and show it, so the user is left on your page. A 409 with `X-Inertia-Location` tells Inertia to do a full `window.location` visit instead. The same goes for the billing portal: `redirectToBillingPortal()` is a redirect, so use `billingPortalUrl()`:
+
+```php
+public function portal(Request $request)
+{
+    return Inertia::location($request->user()->billingPortalUrl(route('billing')));
+}
+```
+
+<Callout type="gotcha" title="No customer, no portal">
+
+`billingPortalUrl()` threw `InvalidCustomer` for a user without a `stripe_id`. Only show "Manage billing" to users who have been through Checkout. The first `checkout()` call creates the Stripe customer and saves `stripe_id` for you.
+
+</Callout>
+
+## Trap 2: the session ID placeholder
+
+Stripe replaces the literal text `{CHECKOUT_SESSION_ID}` in your `success_url`. Pass it as a route parameter and Laravel encodes it first:
+
+| Code | URL sent to Stripe |
+|---|---|
+| `route('billing.success').'?session_id={CHECKOUT_SESSION_ID}'` | `…/billing/success?session_id={CHECKOUT_SESSION_ID}` |
+| `route('billing.success', ['session_id' => '{CHECKOUT_SESSION_ID}'])` | `…/billing/success?session_id=%7BCHECKOUT_SESSION_ID%7D` |
+
+The second one looks tidier and gives you a success page with no usable session ID.
+
+## Trap 3: the success page comes before the webhook
+
+Stripe sends the user to `success_url` and sends the webhook separately. Cashier creates the local subscription row when `customer.subscription.created` arrives, not when the user lands on your page. In our test, the success page said `subscribed: false` until we posted that webhook, and `true` after it.
+
+```php title="app/Http/Controllers/BillingController.php"
+public function success(Request $request)
+{
+    $session = Cashier::stripe()->checkout->sessions->retrieve($request->query('session_id'));
+
+    return Inertia::render('Billing/Success', [
+        'sessionStatus' => $session->status,
+        'subscribed' => $request->user()->subscribed('default'),
+    ]);
+}
+```
+
+```vue title="resources/js/Pages/Billing/Success.vue"
+<template>
+  <p v-if="subscribed">Welcome aboard</p>
+  <p v-else>Payment received, activating your plan…</p>
+</template>
+```
+
+Reload the `subscribed` prop after a few seconds (a partial reload with `only: ['subscribed']` is enough). Do not unlock features from the success URL alone: anyone can type it.
+
+## Trap 4: webhooks without a secret
+
+Cashier only adds its signature check when `STRIPE_WEBHOOK_SECRET` is set. We signed payloads the way Stripe does (`t=…,v1=` an HMAC-SHA256 of `timestamp.payload`) with a generated secret:
+
+| Request | Response |
+|---|---|
+| Secret not configured, no signature | **200**, subscription created |
+| No `Stripe-Signature` header | 403 |
+| Signed with the wrong secret | 403 |
+| Correct signature, 301 seconds old | 403 |
+| Correct signature, 299 seconds old | 200 |
+
+The 300 seconds is `STRIPE_WEBHOOK_TOLERANCE`. A missing secret in production means anyone who knows your URL can post a `customer.subscription.created` for any customer. Add a deploy check that the variable is set.
+
+Two more things we saw in the handler:
+
+- Stripe can deliver the same event more than once. The same `customer.subscription.created` posted twice still gave **one** subscription row.
+- A webhook for a `cus_` that no user has got a **200** and created nothing. If you create customers outside Cashier, save their `stripe_id`, or those events are dropped without an error.
+
+<Callout type="tip" title="CSRF and the webhook route">
+
+In our app, Cashier's webhook route had only two middleware: `PrefersJsonResponses` and `VerifyWebhookSignature`, so CSRF did not apply to it. The docs still tell you to add `stripe/*` to `preventRequestForgery(except: [...])`. Do it anyway: it costs nothing, and it covers a webhook route you register yourself in `web.php`.
+
+</Callout>
+
+## Trap 5: the states you send to Vue
+
+Send booleans, not the subscription model:
+
+```php
+$sub = $user->subscription('default');
+
+'billing' => [
+    'subscribed' => $user->subscribed('default'),
+    'onGracePeriod' => (bool) $sub?->onGracePeriod(),
+    'endsAt' => $sub?->ends_at?->toDateString(),
+    'incomplete' => $user->hasIncompletePayment('default'),
+],
+```
+
+What each state returned in our tests, after the matching webhook:
+
+| Stripe state | `subscribed()` | `onGracePeriod()` | `canceled()` | `hasIncompletePayment()` |
+|---|---|---|---|---|
+| active | true | false | false | false |
+| canceled, `cancel_at` in 7 days | **true** | true | true | false |
+| `customer.subscription.deleted` | false | false | true | false |
+| incomplete | **false** | false | false | true |
+
+So "Your plan ends on 17 December" needs `onGracePeriod`, not `subscribed`. And an `incomplete` user needs a "finish your payment" message, not a second "Subscribe" button.
+
+That second button is the last trap. `newSubscription()->checkout()` created a new subscription Checkout session for a user who was already subscribed. Guard it:
+
+```php
+if ($request->user()->subscribed('default')) {
+    return back()->with('status', 'You already have a subscription.');
+}
+```
+
+For a one-off purchase, `checkoutCharge(1500, 'Logo design')` created a Checkout session in `payment` mode instead of `subscription` mode, with the same `Inertia::location()` rule.
+
+<Diagram
+  name="laravel-cashier-checkout-billing-portal-vue"
+  alt="The Cashier Checkout flow for a Vue page. The Vue button posts to the controller. If the user is already subscribed, redirect back. Otherwise create the Checkout session with a success URL that appends the session ID placeholder as a string, and return Inertia location with its URL, because returning the Checkout redirect leaves an Inertia user on the page. Stripe then sends the user to the success URL and, separately, sends the signed webhook. The success page shows activating until the webhook has created the subscription. The webhook is only verified when the webhook secret is set. The billing page sends subscribed, grace period and incomplete flags to Vue, and the Manage billing button uses Inertia location with the billing portal URL."
+  caption="The user and the webhook take different paths. Only the webhook changes the subscription."
+/>
+
+## Try it yourself
+
+<TryIt title="See the 303 and the 409">
+
+```php
+it('sends Checkout as an Inertia location', function () {
+    $user = User::factory()->create();
+
+    $response = $this->actingAs($user)
+        ->withHeaders(['X-Inertia' => 'true'])
+        ->post('/billing/checkout');
+
+    $response->assertStatus(409);
+    expect($response->headers->get('X-Inertia-Location'))->toStartWith('https://checkout.stripe.com/');
+});
+```
+
+Run it against your test-mode keys, or start stripe-mock and set `Cashier::$apiBaseUrl = 'http://localhost:12111'` in the test. Then change the controller back to `return $checkout` and watch the status become 303.
+
+</TryIt>
+
+## Recap
+
+- From an Inertia request, return `Inertia::location($checkout->url)` and `Inertia::location($user->billingPortalUrl(...))`.
+- Append `?session_id={CHECKOUT_SESSION_ID}` as a string.
+- Treat the success page as "activating". The webhook creates the subscription.
+- Set `STRIPE_WEBHOOK_SECRET` everywhere, and check it on deploy.
+- Send `subscribed`, `onGracePeriod` and `incomplete` to Vue, and stop subscribed users from starting a second Checkout.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Why does my Cashier Checkout button do nothing with Inertia?', a: 'Returning the Checkout object sends a 303 redirect to checkout.stripe.com, and an Inertia XHR cannot show another site. Return Inertia::location($checkout->url) so Inertia does a full page visit.' },
+  { q: 'Why is the user not subscribed on the Checkout success page?', a: 'Cashier creates the subscription when the customer.subscription.created webhook arrives. The redirect to your success URL can come first, so show an activating state and reload the prop.' },
+  { q: 'Does Cashier verify Stripe webhook signatures?', a: 'Only when STRIPE_WEBHOOK_SECRET is set. Without it, our unsigned test webhook was accepted. With it, a missing signature, the wrong secret or a signature older than 300 seconds got a 403.' },
+  { q: 'Is a canceled subscription still subscribed in Cashier?', a: 'During the grace period, yes: subscribed() and onGracePeriod() are both true until the end date. After customer.subscription.deleted it is ended and subscribed() is false.' },
+  { q: 'How do I open the Stripe billing portal from Vue?', a: 'Post to a route that returns Inertia::location($request->user()->billingPortalUrl(route("billing"))). The user needs a Stripe customer ID first, or billingPortalUrl() throws InvalidCustomer.' },
+]} />
+
+## Next steps
+
+- [Pest 4 browser tests for Inertia + Vue](/pest-4-browser-testing-inertia-vue), the browser tests we used for the button trap
+- [defer() after the response](/laravel-defer-helper-after-response), slow work after the page is sent
+- [Upgrade Laravel 12 to 13](/laravel-12-to-13-upgrade-checklist-vue), including `preventRequestForgery()`
+
+## Sources
+
+- [Laravel 13 docs: Cashier (Stripe)](https://laravel.com/docs/13.x/billing)
+- [Laravel 13 docs: Cashier Checkout](https://laravel.com/docs/13.x/billing#checkout)
+- [Laravel 13 docs: billing portal](https://laravel.com/docs/13.x/billing#billing-portal)
+- [Laravel 13 docs: checking subscription status](https://laravel.com/docs/13.x/billing#checking-subscription-status)
+- [Laravel 13 docs: verifying webhook signatures](https://laravel.com/docs/13.x/billing#verifying-webhook-signatures)
+- [Inertia docs: external redirects](https://inertiajs.com/redirects)
+- [stripe-mock](https://github.com/stripe/stripe-mock)
