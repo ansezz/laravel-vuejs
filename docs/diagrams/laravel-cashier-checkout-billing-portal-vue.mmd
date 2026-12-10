@@ -1,0 +1,14 @@
+flowchart TD
+  A["Vue button: router.post to /billing/checkout"] --> B{"Already subscribed?"}
+  B -- "Yes" --> C["Redirect back with a message"]
+  B -- "No" --> D["checkout() with success_url + '?session_id={CHECKOUT_SESSION_ID}'"]
+  D --> E["Inertia::location with the Checkout URL: 409, full page visit"]
+  D -. "return $checkout" .-> X["303 to checkout.stripe.com: the user stays on the page"]
+  E --> F["Stripe Checkout"]
+  F --> G["User lands on the success page: show activating"]
+  F --> H["Signed webhook to /stripe/webhook"]
+  H --> I{"Webhook secret set?"}
+  I -- "Yes" --> J["Signature checked, subscription row created once"]
+  I -- "No" --> K["Any unsigned request is accepted"]
+  J --> L["Billing page props: subscribed, onGracePeriod, incomplete"]
+  L --> M["Manage billing: Inertia::location with the portal URL"]
