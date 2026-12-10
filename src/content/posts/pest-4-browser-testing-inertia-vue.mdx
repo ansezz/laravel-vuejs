@@ -1,0 +1,235 @@
+---
+id: 240
+title: "Pest 4 browser tests for Inertia + Vue: 5 traps"
+seoTitle: "Pest 4 Browser Testing for Inertia and Vue Pages"
+excerpt: "visit(), click() and type() in a real Chrome, no Dusk. Plus the traps: a Playwright version that hangs, Vue errors the assertions miss, and checks that pass too early."
+date: 2026-12-10T10:00:00Z
+snippet: "visit('/team')->click('Ada Lovelace')->assertSee('ada@example.com')"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, testing]
+---
+Your feature tests are green. They check the Inertia props, the redirect and the database. Then a user clicks "Export" and nothing happens, because the Vue handler throws and nobody was looking at the browser.
+
+Pest 4 can drive a real Chrome from a normal Pest test: `visit()`, `click()`, `type()`, and assertions on what the page shows. No Dusk, no ChromeDriver, no second server to start. We wrote 14 browser tests for a small Inertia + Vue team page, and five things surprised us.
+
+<TLDR
+  audience="Laravel + Inertia + Vue developers who want browser tests for their pages in Pest"
+  learn={['How to install Pest browser testing and write visit(), click() and type() tests for a Vue page', 'Why playwright@latest made a missing element hang instead of fail', 'Which Vue errors assertNoJavaScriptErrors() and assertNoConsoleLogs() do not see, and two fixes', 'Why assertDontSee() and accessibility checks can pass before Vue has mounted', 'How to read the current Inertia props after a client-side visit']}
+  tested="Laravel 13.45.0 · PHP 8.4 · Pest 4.7.8 · pest-plugin-browser 4.3.1 · Playwright 1.59.1 · inertia-laravel 3.5 · Vue 3.5.43 (14 tests, 54 assertions)"
+>
+
+- Install with `composer require pestphp/pest-plugin-browser --dev`, then Playwright. Build your assets first: without `public/build` the test failed with "Vite manifest not found".
+- With Playwright 1.65.2 (`playwright@latest` that day), a `click()` or `type()` on a missing element **hung**: no failure after 40, 60 or 300 seconds. With 1.59.1, the version the plugin pins, it failed with "Timeout 5000ms exceeded."
+- An error thrown in a Vue click handler passed **both** `assertNoJavaScriptErrors()` and `assertNoConsoleLogs()`. Vue logs it with `console.error`, and Pest only records `console.log` and uncaught errors.
+- `app.config.throwUnhandledErrorInProduction = true` made the handler error fail the test. An `async` handler also needed an `unhandledrejection` listener.
+- Right after `visit()`, Vue had rendered **0** members. `assertDontSee('Grace Hopper')` passed while Grace was in the props.
+
+</TLDR>
+
+## Set it up
+
+```bash
+composer require pestphp/pest-plugin-browser --dev
+npm install -D playwright@1.59.1
+npx playwright install chromium
+npm run build
+```
+
+Browser tests go in `tests/Browser`, with the same Laravel helpers as your feature tests:
+
+```php title="tests/Pest.php"
+pest()->extend(Tests\TestCase::class)
+    ->use(Illuminate\Foundation\Testing\RefreshDatabase::class)
+    ->in('Browser');
+```
+
+Pest starts your app in the test process and points Chrome at it. That is why `RefreshDatabase`, factories and `actingAs()` just work: a user created in the test showed up in the browser, and a member added in the browser was in the database for `assertDatabaseHas()`. Chrome runs headless by default, so the same tests ran on our box with no display.
+
+<Callout type="gotcha" title="Build first">
+
+The page loads your compiled assets. Before our first `npm run build`, `visit('/team')->assertSee('Ada Lovelace')` failed, and the failure message included the server's exception: "Vite manifest not found at …/public/build/manifest.json". Pest shows server exceptions in the failure, which saves a lot of guessing.
+
+</Callout>
+
+## A first test for a Vue page
+
+The page is a team list with a debounced search, an "Add member" form using `useForm`, and an Inertia `<Link>` per member.
+
+```php title="tests/Browser/TeamPageTest.php"
+it('follows an Inertia link to the member page', function () {
+    $ada = User::factory()->create(['name' => 'Ada Lovelace', 'email' => 'ada@example.com']);
+
+    visit('/team')
+        ->click('Ada Lovelace')
+        ->assertPathIs("/team/{$ada->id}")
+        ->assertSee('ada@example.com')
+        ->assertTitle('Ada Lovelace - Lab');
+});
+
+it('adds a member and shows the flash message', function () {
+    visit('/team')
+        ->assertSee('Add member')
+        ->type('name', 'Linus Torvalds')
+        ->type('email', 'linus@example.com')
+        ->click('Add member')
+        ->assertSee('Added Linus Torvalds')
+        ->assertCount('@member', 3);
+
+    $this->assertDatabaseHas('users', ['email' => 'linus@example.com']);
+});
+```
+
+`click('Ada Lovelace')` finds the element by its text, and `@member` means `[data-test="member"]`. `type('name', …)` looks for an `id` or `name` attribute. The search box worked the same way: `type('search', 'Ada')`, then `assertQueryStringHas('search', 'Ada')` and `assertCount('@member', 1)` passed without any manual wait for the 300 ms debounce.
+
+Validation errors from `useForm` need no extra code either. Clicking "Add member" on an empty form, then `assertSee('The name field is required.')`, passed.
+
+## Trap 1: playwright@latest can hang
+
+The docs say `npm install playwright@latest`. On 10 December that installed **1.65.2**. Our first test for a missing field never ended:
+
+| Call | Playwright 1.65.2 | Playwright 1.59.1 |
+|---|---|---|
+| `click('#nope')` | no result, killed after 40 s | "Timeout 5000ms exceeded." (13 s in total) |
+| `type('nmae', 'Ada')` (typo) | no result, killed after 40 s | |
+| `type('input[name=nmae]', 'Ada')` | no result, killed after 60 s | |
+| `type('name', 'Ada')` straight after `visit()` | no result, killed after 300 s | passed |
+
+The plugin pins Playwright 1.59.1 in its own `package.json` and only checks that yours is not older. Pin the same version in your project. A typo in a selector should fail in seconds, not use up the CI job's time limit.
+
+## Trap 2: Vue errors the assertions miss
+
+The "Export" button runs a handler that throws. In a production build, Vue catches it and calls `console.error`. Then:
+
+```php
+visit('/team')->assertSee('Export')->click('Export')
+    ->assertNoJavaScriptErrors()   // passed
+    ->assertNoConsoleLogs();       // passed
+```
+
+Pest records `console.log` calls and the window's `error` events. A `console.error('boom')` passed `assertNoConsoleLogs()`, and a `console.log('hello')` failed it. The Vue error is neither.
+
+The fix is one Vue option (Vue 3.5+). It rethrows errors from handlers and hooks instead of only logging them:
+
+```ts title="resources/js/app.ts"
+createInertiaApp({
+    title: (title) => (title ? `${title} - Lab` : 'Lab'),
+    withApp(app) {
+        app.config.throwUnhandledErrorInProduction = true // [!code ++]
+    },
+})
+```
+
+After `npm run build`, the same test failed with "Uncaught Error: Export failed". Before the rebuild it still passed, because the browser runs the old bundle. **Rebuild after every change to `resources/js`**, or your browser tests check yesterday's code.
+
+An `async` handler is different. The error becomes a rejected promise, and even with the option on, `assertNoJavaScriptErrors()` passed. Forward rejections as errors, only in tests:
+
+```blade title="resources/views/app.blade.php"
+@env('testing')
+    <script>window.addEventListener('unhandledrejection', (event) => reportError(event.reason))</script>
+@endenv
+@vite('resources/js/app.ts')
+```
+
+The app runs with `APP_ENV=testing` during browser tests, so this needs no rebuild. The test then failed with "Uncaught Error: Sync failed".
+
+| Error | Before | After |
+|---|---|---|
+| Vue click handler throws | passed both assertions | fails with the Vue option |
+| `async` handler throws | passed | fails with the listener |
+| `setTimeout` callback throws | caught | caught, after it has run |
+
+<Callout type="tip" title="Errors that have not happened yet">
+
+`assertNoJavaScriptErrors()` checks what has been recorded so far. Right after clicking a button whose error comes from a `setTimeout`, it passed. After `wait(0.3)`, it failed. Assert after the thing you are testing has finished.
+
+</Callout>
+
+## Trap 3: checks that pass before Vue mounts
+
+An Inertia page starts as an empty `<div id="app">` that Vue fills in. Straight after `visit('/team')` returned, our page had **0** member rows.
+
+- `assertDontSee('Grace Hopper')` passed, while Grace was in the props. Two lines later, `assertSee('Grace Hopper')` passed too.
+- `assertNoAccessibilityIssues()` failed with "Documents must have `<title>` element": it audited the empty shell before Inertia set the title. After `assertSee('Add member')`, the same check passed.
+
+`assertSee()` waits for the text, so use it as your "the page is ready" step. A negative assertion or an audit only means something after it.
+
+## Trap 4: the database is ahead of the page
+
+The test runs the app in the same process. We made the controller sleep 1.5 s for one name, and measured the click:
+
+- `click('Add member')` returned after **1.56 s**, and the row was already in the database.
+- At that moment the button was still disabled and the flash message was not on the page.
+- `assertSee('Added Slow Linus')` then waited for it and passed.
+
+So `assertDatabaseHas()` after a click was fine every time we ran it. But `script()`, `text()` and `value()` read the page as it is now and do not wait. Use `assertSee()` or `assertCount()` for anything the page shows after a request.
+
+## Trap 5: data-page is the first page
+
+You may want to check props from a browser test. The JSON in `<script data-page>` is the page the server rendered first. After clicking through to a member, it still said `gem/Team`. The current page is in the history state:
+
+```php
+$page->script("JSON.parse(document.querySelector('script[data-page]').textContent).component"); // 'gem/Team'
+$page->script('window.history.state.page.component');           // 'gem/Member'
+$page->script('window.history.state.page.props.member.email');  // 'ada@example.com'
+```
+
+For most tests, assert on what the user sees and keep prop checks in your feature tests.
+
+## Screenshots and auth
+
+`screenshot(filename: 'team-page')` wrote `tests/Browser/Screenshots/team-page.png`. A failing assertion also saved a screenshot named after the test, and the failure message gave the path. Add `tests/Browser/Screenshots` to `.gitignore`.
+
+`$this->actingAs($user)` before `visit('/team-me')` worked for a route behind `auth`. As a guest, the failure message showed the server's "Route [login] not defined".
+
+<Diagram
+  name="pest-4-browser-testing-inertia-vue"
+  alt="A flow for a reliable Pest 4 browser test of an Inertia and Vue page. Build the assets and pin Playwright 1.59.1 first, otherwise the page fails to load or a missing element hangs. Visit the page, then wait with assertSee for something Vue renders, because negative assertions and accessibility audits pass on the empty shell. Interact with click and type, then assert what the page shows with assertSee or assertCount, since script reads do not wait. Finish with assertNoJavaScriptErrors, which only sees Vue handler errors when throwUnhandledErrorInProduction is on and async errors when unhandled rejections are forwarded."
+  caption="Wait for Vue, act, assert what the user sees, then check for errors."
+/>
+
+## Try it yourself
+
+<TryIt title="Watch a Vue error slip through">
+
+Add a button with `@click="() => { throw new Error('boom') }"` to any page, run `npm run build`, and run:
+
+```php
+it('has no JS errors', function () {
+    visit('/your-page')->assertSee('Your heading')->click('Your button')->assertNoJavaScriptErrors();
+});
+```
+
+It passes. Add `app.config.throwUnhandledErrorInProduction = true`, rebuild, and run it again.
+
+</TryIt>
+
+## Recap
+
+- Install the plugin, pin Playwright 1.59.1 and run `npm run build` before browser tests.
+- Start each test with an `assertSee()` for something Vue renders.
+- Assert what the page shows with `assertSee()` and `assertCount()`. `script()` reads do not wait.
+- Turn on `throwUnhandledErrorInProduction` and forward unhandled rejections, or Vue errors pass `assertNoJavaScriptErrors()`.
+- Rebuild after every frontend change.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Do I need Laravel Dusk for browser tests in Pest 4?', a: 'No. pestphp/pest-plugin-browser drives Chrome through Playwright from a normal Pest test, with visit(), click(), type() and assertions. Factories, RefreshDatabase and actingAs() work as in feature tests.' },
+  { q: 'Why does my Pest browser test hang instead of failing?', a: 'In our runs, Playwright 1.65.2 made actions on a missing element hang. With Playwright 1.59.1, the version pest-plugin-browser 4.3.1 pins, the same test failed with "Timeout 5000ms exceeded."' },
+  { q: 'Why does assertNoJavaScriptErrors pass when my Vue handler throws?', a: 'Vue catches errors in handlers and logs them with console.error. Pest records console.log calls and uncaught errors only. Set app.config.throwUnhandledErrorInProduction = true, and forward unhandledrejection events for async handlers.' },
+  { q: 'Do browser tests use my latest Vue code?', a: 'Only after a build. The page loads public/build, so a change in resources/js is not tested until you run npm run build again.' },
+  { q: 'How do I read Inertia props in a browser test?', a: 'The data-page script keeps the first page. After a client-side visit, read window.history.state.page.props. For most checks, test the props in a feature test and the screen in the browser test.' },
+]} />
+
+## Next steps
+
+- [Test a Laravel and Vue app](/test-laravel-vue), the feature and component tests these sit on top of
+- [Bus::fake() for chains and batches](/laravel-bus-fake-chains-batches-vue), testing what a Vue button dispatches
+- [Sleep::fake() for retries](/laravel-sleep-fake-test-retries), fast tests for code that waits
+
+## Sources
+
+- [Pest docs: browser testing](https://pestphp.com/docs/browser-testing)
+- [Vue docs: app.config.throwUnhandledErrorInProduction](https://vuejs.org/api/application.html#app-config-throwunhandlederrorinproduction)
+- [MDN: reportError()](https://developer.mozilla.org/en-US/docs/Web/API/Window/reportError)
+- [Inertia docs: the page object](https://inertiajs.com/the-protocol)
