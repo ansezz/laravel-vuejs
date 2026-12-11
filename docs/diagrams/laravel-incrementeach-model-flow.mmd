@@ -1,0 +1,8 @@
+flowchart TD
+  A["$article->incrementEach(columns, extra)"] --> B["Add each delta to the in-memory value, forceFill the extra columns"]
+  B --> C{"updating listener returns false?"}
+  C -- "Yes" --> D["Return false, no query. Memory already moved, database did not"]
+  C -- "No" --> E["ONE UPDATE: col = col + n for every counter, the extra columns and updated_at, where id = ?"]
+  E --> F["Counters marked clean, extras stay dirty, in-memory updated_at stays old"]
+  F --> G["updated event fires, return value is the affected rows"]
+  H["incrementEachQuietly(columns, extra)"] -. "same path with events muted, no veto" .-> B

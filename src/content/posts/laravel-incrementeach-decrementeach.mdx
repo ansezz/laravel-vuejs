@@ -1,0 +1,271 @@
+---
+id: 249
+title: "Laravel incrementEach(): several counters, one UPDATE"
+seoTitle: "Laravel incrementEach() and incrementEachQuietly()"
+excerpt: "Bump views, clicks and last_activity_at in one UPDATE. What incrementEach() and incrementEachQuietly() do on a model, and the bug before Laravel 13.3."
+date: 2026-12-11T20:15:00Z
+snippet: "$article->incrementEach(['views' => 1, 'clicks' => 1], ['last_activity_at' => now()]);"
+categories: [laravel]
+tags: [laravel, php]
+---
+A page view bumps `views`, a click bumps `clicks`, and you also stamp `last_activity_at`. Written the usual way that is three `UPDATE` statements, three round trips and a window where the row is half updated.
+
+Eloquent can do all of it in one statement. The method is `incrementEach()`, and it hides well: the Eloquent docs never mention it, and until Laravel 13.3 calling it on a model quietly updated **every row in the table**.
+
+<TLDR
+  audience="Laravel developers who count views, clicks, stock, credits or any other counters on a model"
+  learn={['The exact SQL of incrementEach and decrementEach, and how the extra columns ride along', 'What happens on a model instance: events, in-memory values, updated_at', 'incrementQuietly and incrementEachQuietly vs the loud versions', 'The all-rows bug before Laravel 13.3 and the static call that still does it', 'Edge cases: negative and zero deltas, non-numeric values, NULL counters, overselling']}
+  tested="Laravel 13.46.0 · PHP 8.4.23 · SQLite 3.45.2 · Pest 4.7.8 (36 tests, 118 assertions, 3 runs), plus probes on 13.2.0, 13.3.0, 13.19.0 and 13.20.0"
+>
+
+- `Article::where('slug', 'alpha')->incrementEach(['views' => 1, 'clicks' => 2])` ran **one** `UPDATE ... set "views" = "views" + 1, "clicks" = "clicks" + 2, "updated_at" = ?`. Two `increment()` calls ran two.
+- The second argument adds plain columns to the same statement: `['last_activity_at' => now()]`.
+- On a model instance (`$article->incrementEach(...)`) it is scoped to the primary key, fires `updating` and `updated`, and updates the counters in memory. `incrementEachQuietly()` does the same with no events.
+- Quiet is not still: `updated_at` is still bumped in the database. Wrap the call in `withoutTimestamps()` to stop that.
+- `Article::incrementEach([...])` with no `where` updated **all 3 of 3 rows**. On Laravel 13.2.0 and older, so did `$article->incrementEach([...])`.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+A fresh Laravel 13.46.0 app on SQLite with an `Article` model (`views`, `clicks`, `shares`, `stock`, `revenue`, `last_activity_at`), three rows, and a real observer that records `updating`, `updated`, `saving` and `saved`. Every scenario logs the SQL with `DB::enableQueryLog()`. A Pest suite pins the results. The version history comes from the framework source and release notes, and four older versions were probed by hand.
+
+</Callout>
+
+## The one-liner
+
+```php title="app/Http/Controllers/ArticleHitController.php"
+Article::where('slug', $slug)->incrementEach(
+    ['views' => 1, 'clicks' => 1],
+    ['last_activity_at' => now()],
+);
+```
+
+Here is the SQL that ran:
+
+```sql
+update "articles"
+   set "views" = "views" + 1, "clicks" = "clicks" + 1,
+       "last_activity_at" = ?, "updated_at" = ?
+ where "slug" = ?
+```
+
+Every counter becomes `column = column + n`, so the database does the arithmetic and two requests cannot overwrite each other. The Eloquent builder adds `updated_at` for you, the same way it does for `increment()`.
+
+<CodeCompare before="Three statements" after="One statement">
+
+```php title="app/Http/Controllers/ArticleHitController.php"
+$query = Article::where('slug', $slug);
+
+$query->increment('views');
+$query->increment('clicks');
+$query->update(['last_activity_at' => now()]);
+```
+
+```php title="app/Http/Controllers/ArticleHitController.php"
+Article::where('slug', $slug)->incrementEach(
+    ['views' => 1, 'clicks' => 1],
+    ['last_activity_at' => now()],
+);
+```
+
+</CodeCompare>
+
+`decrementEach()` is the mirror image: `"stock" = "stock" - 3, "shares" = "shares" - 2`. Both return the number of affected rows, so `0` means nothing matched.
+
+The query builder has had it since Laravel 9.48.0 ([PR 45577](https://github.com/laravel/framework/pull/45577)), and the [query builder docs](https://laravel.com/docs/13.x/queries#increment-and-decrement) show `DB::table('users')->incrementEach(...)`. That is the only place the docs mention it.
+
+## The second argument
+
+Anything in `extra` is written in the same statement. It is a plain `SET`, not arithmetic.
+
+<Callout type="gotcha" title="extra can overwrite a counter">
+
+The two arrays are merged with `array_merge`, and `extra` wins. `incrementEach(['views' => 1], ['views' => 99])` set `views` to **99**, not +1. Keep counters in the first array and plain values in the second.
+
+</Callout>
+
+Two more details we measured:
+
+- If `extra` has an `updated_at`, Laravel keeps yours. Handy to pin a timestamp.
+- Unlike `update()`, the extra values on an instance go through `forceFill()`. A column that is not `$fillable` was written anyway.
+
+## On a model instance
+
+```php title="app/Http/Controllers/ArticleHitController.php"
+$article = Article::where('slug', $slug)->firstOrFail();
+
+$article->incrementEach(['views' => 1, 'clicks' => 1], ['last_activity_at' => now()]);
+```
+
+```sql
+update "articles"
+   set "views" = "views" + 1, "clicks" = "clicks" + 1,
+       "last_activity_at" = ?, "updated_at" = ?
+ where "id" = ?
+```
+
+It is scoped to the primary key, returns `1`, and behaves like `increment()` on an instance: `updating` and `updated` fire, `saving` and `saved` do not.
+
+<Diagram name="laravel-incrementeach-model-flow" alt="Flow of incrementEach on a model. Laravel adds each delta to the in-memory value and fills the extra columns, then fires updating. If a listener returns false it returns false with no query, but the model in memory has already changed. Otherwise it runs one UPDATE with col = col + n for every counter, the extra columns and updated_at, where id equals the model key. Counters are marked clean, extra columns stay dirty, updated_at in memory stays old, then updated fires and the affected rows are returned. incrementEachQuietly follows the same path with events muted." caption="The instance path. The database is atomic. The model in memory is a best guess." />
+
+What the model looks like afterwards:
+
+| After `incrementEach()` on an instance | Result |
+|---|---|
+| Counter attributes (`views`, `clicks`) | Updated in memory and marked clean |
+| Extra column (`last_activity_at`) | Set in memory, still **dirty** |
+| `updated_at` in the database | Bumped |
+| `updated_at` in memory | **Still the old value** until `refresh()` |
+| `getChanges()` | `views`, `clicks`, `last_activity_at` |
+
+Two traps hide in that table.
+
+**The in-memory number is only a guess.** Laravel computes `$article->views + 1` from the copy you loaded, while the database computes `"views" + 1` from the real row. We loaded a model, bumped the row to 10 from "another request", then called `incrementEach(['views' => 1])`. The database ended at **11**. The model said **1** until `refresh()`.
+
+**A vetoed `updating` leaves a lying model.** When a listener returned `false`, the method returned `false` and ran no query. But the in-memory `views` had already moved, and the model was dirty. Don't reuse that instance.
+
+<Callout type="gotcha" title="Laravel 13.2 and older: every row">
+
+Model-level `incrementEach()` arrived in Laravel 13.3.0 ([PR 59376](https://github.com/laravel/framework/pull/59376)). Before that, `$article->incrementEach(...)` was forwarded to a fresh query with no `where`. On 13.2.0 we ran it on a model with three rows and every row's `views` moved to 1, no events fired and `updated_at` stayed put. The return value was an Eloquent builder, not a count. The 12.x source has no model-level method either, so assume Laravel 12 does the same. Check your version before you trust this on an instance.
+
+</Callout>
+
+And this one still bites on current versions:
+
+```php
+Article::incrementEach(['views' => 1]); // 3 of 3 rows updated
+```
+
+A static call has no model and no `where`, so it is a query on the whole table. `(new Article)->incrementEach(...)` does the same. It is correct, and it is also exactly what you wrote.
+
+## incrementQuietly and incrementEachQuietly
+
+Loud versions fire the observers you registered, and sometimes that is the problem: a counter that bumps on every page view should not queue a search reindex. The quiet variants run the same code inside `withoutEvents()`.
+
+```php
+$article->incrementQuietly('views');
+$article->decrementQuietly('stock', 2);
+$article->incrementEachQuietly(['views' => 1, 'clicks' => 1]);
+$article->decrementEachQuietly(['stock' => 1]);
+```
+
+`incrementEachQuietly()` and `decrementEachQuietly()` are newer: they landed in Laravel 13.20.0 ([PR 60720](https://github.com/laravel/framework/pull/60720) and the dynamic-call fix in [PR 60737](https://github.com/laravel/framework/pull/60737)). On 13.19.0 the call threw `BadMethodCallException`. On 13.20.0 it worked.
+
+| Call on an instance | `updating` / `updated` | `saving` / `saved` | `updated_at` in DB | Return |
+|---|---|---|---|---|
+| `increment('views')` | fire | no | bumped | `1`, or `false` if vetoed |
+| `incrementQuietly('views')` | no | no | **bumped** | `1`, ignores any veto |
+| `incrementEach([...])` | fire | no | bumped | `1`, or `false` if vetoed |
+| `incrementEachQuietly([...])` | no | no | **bumped** | `1` |
+
+In every row the counters were updated in memory, and `updated_at` was not.
+
+Quiet means no events, not no timestamp. To stop the bump too, wrap it. Our test kept `updated_at` at its old value:
+
+```php
+Article::withoutTimestamps(fn () => $article->incrementEachQuietly(['views' => 1]));
+```
+
+The trade-offs of that combination are covered in [withoutTimestamps() vs saveQuietly()](/laravel-withouttimestamps-savequietly).
+
+## One statement means no lost counts
+
+Two requests load the same article, both at 0 views, and both add one.
+
+```php
+// Read, add, write: one count is lost
+$a1->forceFill(['views' => $a1->views + 1])->save();
+$a2->forceFill(['views' => $a2->views + 1])->save();
+// database: views = 1
+
+// One UPDATE per request: nothing is lost
+$a1->incrementEach(['views' => 1]);
+$a2->incrementEach(['views' => 1]);
+// database: views = 2
+```
+
+Both stale copies produced **2** with `incrementEach()` and **1** with read-add-write. And if the row might not exist yet, [incrementOrCreate()](/laravel-incrementorcreate-counters-vue) covers that case.
+
+## Edge cases
+
+| Input | Result |
+|---|---|
+| Negative delta, `incrementEach(['stock' => -4])` | Subtracts 4. `decrementEach(['stock' => -4])` adds 4 |
+| Zero, `['views' => 0]` | Allowed, still sends the `UPDATE` and bumps `updated_at` |
+| `'5'` or `19.99` on a decimal column | Accepted, `revenue` went up by 19.99 |
+| `'abc'` or `null` | Throws `InvalidArgumentException` before any query |
+| `'1; drop table articles'` | Throws, nothing runs |
+| A list, `incrementEach([1, 2])` | Throws "Non-associative array passed to incrementEach method." |
+| Empty array | `UPDATE` that only sets `updated_at` |
+| A `NULL` counter | Stays `NULL`, because `NULL + 1` is `NULL` |
+| No rows match | Returns `0` |
+
+Only numeric values reach the SQL, and the column name is wrapped by the grammar. Still, column names come from your code. Never take them from user input.
+
+### Don't oversell
+
+`decrementEach()` has no floor. On our signed `stock` column, `decrementEach(['stock' => 15])` from 10 left **-5**. Put the guard in the `where`:
+
+```php title="app/Actions/ReserveStock.php"
+$reserved = Article::where('slug', $slug)
+    ->where('stock', '>=', $qty)
+    ->decrementEach(['stock' => $qty, 'shares' => 0]);
+
+if ($reserved === 0) {
+    // not enough stock, nothing was changed
+}
+```
+
+With `stock = 2` and `$qty = 3` it returned `0` and left the row alone. With `$qty = 2` it returned `1` and the stock went to 0.
+
+<TryIt title="Try it yourself">
+
+```php
+// php artisan tinker
+DB::enableQueryLog();
+
+Article::where('slug', 'alpha')->incrementEach(['views' => 1, 'clicks' => 1], ['last_activity_at' => now()]);
+
+DB::getQueryLog(); // one update, three columns plus updated_at
+
+$article = Article::where('slug', 'alpha')->first();
+$article->incrementEach(['views' => 1]);
+$article->updated_at; // still the old value
+$article->refresh()->updated_at; // now the new one
+```
+
+</TryIt>
+
+## Recap
+
+- `incrementEach()` and `decrementEach()` = several counters and any extra columns in one atomic `UPDATE`.
+- Always scope it. `Article::incrementEach([...])` without a `where` hits every row.
+- On an instance it needs Laravel 13.3.0 or newer. Before that, it updated every row.
+- `incrementQuietly()` and `incrementEachQuietly()` (13.20.0+) mute events, not `updated_at`.
+- The in-memory counter is a guess and `updated_at` is stale in memory. Call `refresh()` when you need the truth.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Is incrementEach() atomic?', a: 'Yes. It sends one UPDATE with column = column + n, so the database does the arithmetic. Two stale copies of the same row each added 1 and the row ended at 2, while read-add-write ended at 1.' },
+  { q: 'Does incrementEach() fire model events?', a: 'On a model instance it fires updating and updated, not saving or saved. On a query (Article::where(...)->incrementEach(...)) it fires no events. incrementEachQuietly() mutes them on an instance.' },
+  { q: 'Does incrementEach() update updated_at?', a: 'Yes in the database, on the Eloquent builder and on an instance, since Laravel 13.3.0. Pass your own updated_at in the second argument to pin it, or wrap the call in withoutTimestamps() to skip it. The in-memory updated_at on an instance stays old until refresh().' },
+  { q: 'Why did incrementEach() update every row?', a: 'Either you called it statically or on a query with no where, or you are on Laravel 13.2.0 or older, where an instance call was forwarded to an unscoped query. Add a where, or upgrade to 13.3.0 or newer.' },
+  { q: 'Can I decrement below zero?', a: 'Nothing stops it. Add where stock >= n to the query and check that the return value is not 0.' },
+]} />
+
+## Next steps
+
+- [incrementOrCreate()](/laravel-incrementorcreate-counters-vue), when the counter row may not exist yet
+- [withoutTimestamps() vs saveQuietly()](/laravel-withouttimestamps-savequietly), what quiet does and does not skip
+- [loadCount() and loadSum() on paginators](/eloquent-loadcount-loadsum-paginators), the read side of counts
+
+## Sources
+
+- [Laravel docs: increment and decrement](https://laravel.com/docs/13.x/queries#increment-and-decrement)
+- [Laravel docs: Eloquent updates](https://laravel.com/docs/13.x/eloquent#updates)
+- [Laravel docs: saving a single model without events](https://laravel.com/docs/13.x/eloquent#saving-a-single-model-without-events)
+- [PR 45577: add incrementEach to the query builder](https://github.com/laravel/framework/pull/45577) (Laravel 9.48.0)
+- [PR 59376: scope incrementEach and decrementEach to the model instance](https://github.com/laravel/framework/pull/59376) (Laravel 13.3.0)
+- [PR 60720: incrementEachQuietly and decrementEachQuietly](https://github.com/laravel/framework/pull/60720) and [PR 60737: dynamic call fix](https://github.com/laravel/framework/pull/60737) (Laravel 13.20.0)
