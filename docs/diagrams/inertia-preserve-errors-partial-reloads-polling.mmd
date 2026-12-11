@@ -1,0 +1,8 @@
+flowchart TD
+  A["Failed submit: redirect back, errors in the session"] --> B["Page shows the error"]
+  B --> C["Partial reload or poll: response has errors = {}"]
+  C --> D{"preserveErrors?"}
+  D -->|"false (router.reload default)"| E["Empty bag replaces page errors: message gone"]
+  D -->|"true (usePoll default)"| F{"Page has errors and incoming bag is empty?"}
+  F -->|"yes"| G["Keep the current errors"]
+  F -->|"no: server sent new errors"| H["New errors replace the old ones"]

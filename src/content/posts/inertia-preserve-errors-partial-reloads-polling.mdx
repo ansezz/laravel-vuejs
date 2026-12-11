@@ -1,0 +1,212 @@
+---
+id: 246
+title: "Inertia preserveErrors: keep errors on reloads and polls"
+seoTitle: "Inertia preserveErrors: Keep Validation Errors on Reloads"
+excerpt: "A partial reload or a poll can wipe the validation error your user is reading. We tested preserveErrors in a real browser: the default for router.reload, usePoll, useForm and error bags."
+date: 2026-12-11T13:00:00Z
+snippet: "router.reload({ only: ['serverTime'], preserveErrors: true })"
+categories: [vuejs, laravel]
+tags: [vuejs, inertia, laravel, php]
+---
+Your user submits a form, gets "The title field is required.", and starts typing. Meanwhile a small `router.reload({ only: ['notifications'] })` runs in the background. The error message vanishes. The user didn't fix anything; the reload just replaced it with nothing.
+
+That's because Laravel shares validation errors as an **always** prop. Every Inertia response carries `errors`, even a partial reload that asked for one other prop, and an empty `{}` overwrites what the page had. Inertia 3 added `preserveErrors` for exactly this. We built a small Laravel + Inertia + Vue app and clicked through every case in headless Chromium to see when errors survive and when they don't.
+
+<TLDR
+  audience="Laravel + Inertia + Vue developers with forms on pages that reload or poll"
+  learn={['Why a partial reload wipes page.props.errors', 'When preserveErrors keeps them and when it lets them go', 'Why usePoll already keeps errors, and how to turn that off', 'How useForm errors and named error bags behave']}
+  tested="Laravel 13.46.0 · inertia-laravel 3.8.0 · @inertiajs/vue3 3.11.0 · Vue 3.5.47 · Vite 8.4.2 · Chromium 157 via Playwright (10 scenarios, 3 identical runs) · Pest 4 (5 tests, 30 assertions, 3 runs)"
+>
+
+- `router.reload({ only: ['serverTime'] })` got `errors: {}` from the server, and the page error disappeared.
+- With `preserveErrors: true`, the same response kept "The title field is required." on screen.
+- `usePoll` already passes `preserveErrors: true` in 3.11.0. The error stayed through several polls. `preserveErrors: false` in the poll options brought the wipe back.
+- `useForm` errors are separate. A plain reload cleared `page.props.errors` but `form.errors.title` stayed.
+- A real new error still replaces the preserved one, and a valid submit clears it.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+One Vue page with a title input, a few buttons (submit, reload, reload with `preserveErrors`, two polls) and three outputs: `page.props.errors.title`, the `createPost` error bag and `form.errors.title`. A Python Playwright script drove it in headless Chromium 157 against `php artisan serve` with a production Vite build, and recorded each Inertia response. Pest checked the server side. We only tested the Vue adapter.
+
+</Callout>
+
+## Why the error disappears
+
+The Laravel adapter's middleware shares `errors` with `Inertia::always()`. Partial reloads skip props you didn't ask for, but never `always` props. Our reload asked for one prop and got two:
+
+```json
+{
+  "component": "Posts",
+  "props": { "errors": {}, "serverTime": "13:25:41.498" }
+}
+```
+
+The validation errors were flashed to the session for **one** request: the redirect right after the failed submit. Our Pest test showed it: the GET after the failed POST had `errors.title`, and the next partial reload had `errors: []`. The client then merged that empty bag into the page, and Vue showed nothing.
+
+<Diagram
+  name="inertia-preserve-errors-partial-reloads-polling"
+  alt="How preserveErrors decides. A failed submit redirects back with errors in the session, so the page shows the error. A later partial reload or poll returns errors as an empty object, because errors is an always prop. If preserveErrors is false, the empty bag replaces the page errors and the message disappears. If preserveErrors is true, Inertia checks: are there current errors, and is the incoming bag empty? If both are true, it keeps the current errors. If the server sent new errors, they replace the old ones."
+  caption="preserveErrors only keeps old errors when the server sends an empty bag."
+/>
+
+## Keep them on a reload
+
+```js
+import { router } from '@inertiajs/vue3'
+
+router.reload({
+  only: ['serverTime'],
+  preserveErrors: true,
+})
+```
+
+In the browser, the reload still updated `serverTime` and the error stayed. The response was the same `errors: {}`. The decision happens on the client.
+
+Here's the rule from `@inertiajs/core` 3.11.0. Errors are kept only when **all three** are true:
+
+1. The visit has `preserveErrors: true`.
+2. The page currently has errors.
+3. The response's `errors` is empty.
+
+So it can't hide a real problem. After a preserved reload, we submitted `abc` and the error changed to "The title field must be at least 5 characters." A valid title cleared it.
+
+## Polling already keeps them
+
+`usePoll` and `router.poll()` call `reload` with `preserveErrors: true` **before** your options, so you get it by default:
+
+```js
+import { usePoll } from '@inertiajs/vue3'
+
+usePoll(5000, { only: ['notifications'] })
+```
+
+We polled every 400 ms with an error on screen and a half-typed value in the input. After several polls, `serverTime` had changed and the error was still there. The input kept "Half typed" too.
+
+To get the old behaviour back, override it:
+
+```js
+usePoll(5000, { only: ['notifications'], preserveErrors: false })
+```
+
+With that, the first poll wiped the error.
+
+<Callout type="tip" title="Same default elsewhere">
+
+In 3.11.0, deferred props, `<WhenVisible>`, infinite scroll and live props also reload with `preserveErrors: true`. A plain `router.reload()` or `router.visit()` does not. We covered the [WhenVisible case here](/inertia-whenvisible-buffer-vue).
+
+</Callout>
+
+## useForm errors live somewhere else
+
+```js
+const form = useForm({ title: '' })
+form.post('/posts')
+```
+
+After a failed `form.post`, both `page.props.errors.title` and `form.errors.title` showed the message. Then a plain `router.reload({ only: ['serverTime'] })`:
+
+| | before | after the reload |
+|---|---|---|
+| `page.props.errors.title` | The title field is required. | *(empty)* |
+| `form.errors.title` | The title field is required. | The title field is required. |
+
+The form keeps its own copy of the errors from its last submit, so a reload doesn't touch them. If your template reads `form.errors`, you didn't have this bug. If it reads `$page.props.errors` (common with `router.post` or a shared error component), you did.
+
+<Callout type="gotcha" title="Two sources of truth">
+
+Mixing them means one part of the page clears and another doesn't. Pick one per form. For `useForm`, read `form.errors`. For `router.post`, read `page.props.errors` and add `preserveErrors` to your reloads.
+
+</Callout>
+
+## Named error bags
+
+```js
+router.post('/posts', data, { errorBag: 'createPost' })
+```
+
+The bag nests the errors: `page.props.errors.createPost.title`, with nothing at `errors.title`. A plain reload wiped the bag too, because the response was `errors: {}`. With `preserveErrors: true` it stayed.
+
+<Callout type="heads-up" title="The bag name is applied on the way back">
+
+The middleware nests errors when it **reads** them from the session, using the `X-Inertia-Error-Bag` header of that request. In the browser the redirect after the POST carries the header, so it just works. In a Pest test, send the header on the follow-up GET too, or you'll find the errors at `errors.title` instead.
+
+</Callout>
+
+## Test it with Pest
+
+The server side is easy to pin down: `errors` is always in a partial reload.
+
+```php
+function partialHeaders(string $only): array
+{
+    return [
+        'X-Inertia' => 'true',
+        'X-Inertia-Version' => (string) app(HandleInertiaRequests::class)->version(request()),
+        'X-Inertia-Partial-Component' => 'Posts',
+        'X-Inertia-Partial-Data' => $only,
+    ];
+}
+
+it('shares errors as an always prop, even on partial reloads', function () {
+    $this->get('/posts', partialHeaders('serverTime'))
+        ->assertOk()
+        ->assertJsonPath('props.errors', [])
+        ->assertJsonMissingPath('props.posts')
+        ->assertJsonStructure(['props' => ['errors', 'serverTime']]);
+});
+```
+
+Without the version header, Inertia answered `409` and the test failed. Send the version your middleware returns.
+
+The client side needs a browser. A Playwright check is short:
+
+<TryIt title="Does the error survive a reload?">
+
+```python
+page.goto('http://127.0.0.1:8000/posts')
+page.click('#submit-router')                      # empty title -> error
+page.wait_for_function("document.querySelector('#page-error').innerText !== ''")
+
+old = page.inner_text('#time')
+page.click('#reload-preserve')                    # router.reload({ only, preserveErrors: true })
+page.wait_for_function(f"document.querySelector('#time').innerText !== '{old}'")
+
+assert page.inner_text('#page-error') == 'The title field is required.'
+```
+
+Swap `#reload-preserve` for a button calling `router.reload({ only: ['serverTime'] })` and the assert fails: the text is empty.
+
+</TryIt>
+
+## Recap
+
+- `errors` is an always prop, so every partial reload sends it, usually empty.
+- `preserveErrors: true` keeps the current errors only when the incoming bag is empty.
+- `usePoll`, deferred props and `<WhenVisible>` already default to it in 3.11. `router.reload` doesn't.
+- `useForm` keeps its own `form.errors`, untouched by reloads.
+- Error bags behave the same, and are nested by the request that reads them.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Why do my Inertia validation errors disappear after router.reload?', a: 'The Laravel adapter shares errors as an always prop, so a partial reload returns errors: {} and it replaces the page errors. Pass preserveErrors: true to keep them when the server sends an empty bag.' },
+  { q: 'Does usePoll clear validation errors?', a: 'Not in Inertia 3.11. usePoll and router.poll pass preserveErrors: true by default. Set preserveErrors: false in the poll options if you want each poll to clear them.' },
+  { q: 'Can preserveErrors hide a new validation error?', a: 'No. It only keeps the old errors when the response has none. In our test, a new error after a preserved reload replaced the old one, and a valid submit cleared it.' },
+  { q: 'Do I need preserveErrors with useForm?', a: 'Not for form.errors. useForm keeps its own errors, and a plain reload did not clear them in our test. It does clear page.props.errors, so add preserveErrors if you read those.' },
+  { q: 'Which Inertia version added preserveErrors?', a: 'Inertia 3.0.0, in PR #2819. We tested @inertiajs/vue3 3.11.0 with inertia-laravel 3.8.0.' },
+]} />
+
+## Next steps
+
+- [Inertia partial reloads in Vue](/inertia-partial-reloads), `only`, `except` and lazy props
+- [Pause polling in background tabs](/inertia-3-9-background-polling-navigate-type), the other polling gem
+- [The Form component, useForm, errors and resets](/inertia-form-component-vue)
+
+## Sources
+
+- [Inertia v3 docs: preserving errors](https://laravel.com/inertia/docs/partial-reloads#preserving-errors)
+- [Inertia v3 docs: polling](https://laravel.com/inertia/docs/polling)
+- [Inertia v3 docs: validation and error bags](https://laravel.com/inertia/docs/validation#error-bags)
+- [PR #2819: Add the preserveErrors option](https://github.com/inertiajs/inertia/pull/2819)
