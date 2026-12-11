@@ -1,0 +1,426 @@
+---
+id: 244
+title: "Laravel MCP: resources, prompts and OAuth 2.1"
+seoTitle: "Laravel MCP Resources, Prompts and OAuth 2.1 with Passport"
+excerpt: "Give AI clients read-only context and reusable prompts from your Laravel app, then lock the server behind Passport OAuth 2.1. We ran the full discovery, registration and PKCE flow over real HTTP."
+date: 2026-12-11T00:30:00Z
+snippet: "Mcp::oauthRoutes(); Mcp::web('/mcp/docs', DocsServer::class)->middleware('auth:api');"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, php]
+---
+In [the first MCP post](/laravel-mcp-server-vue) we gave an AI client **tools** and a Sanctum token you paste by hand. That works, but most MCP clients would rather do the "Sign in with your app" dance themselves. They also want more than tools: a style guide to read, project notes, a ready-made review prompt.
+
+This post adds the other two MCP building blocks, **resources** and **prompts**, and swaps the pasted token for **OAuth 2.1 with Laravel Passport**. We built it in a fresh Laravel app and drove the whole thing with raw HTTP: the 401, discovery, client registration, the login and consent screen, the PKCE token exchange and every MCP call.
+
+<TLDR
+  audience="Laravel developers who already expose (or want to expose) an MCP server to AI clients"
+  learn={['Static resources and resource templates with URI variables', 'Prompts with arguments, validation and assistant messages', 'How Mcp::oauthRoutes() and auth:api turn your app into an OAuth 2.1 server', 'What the discovery documents and dynamic registration return', 'Gotchas: prompt names, SSE responses, throttling and token lifetime']}
+  tested="Laravel 13.46.0 · laravel/mcp 1.4.0 · laravel/passport 13.13.0 · PHP 8.4.28 · Pest 4 (11 tests, 59 assertions, 3 runs in a row) plus a Python script doing the full flow against php artisan serve"
+>
+
+- A request with no token got `401` and `WWW-Authenticate: Bearer realm="mcp", resource_metadata=".../.well-known/oauth-protected-resource/mcp/docs"`. That URL is how a client finds your OAuth server.
+- `POST /oauth/register` created a public client with the `mcp:use` scope and no secret. Then login, consent, code + PKCE and `/oauth/token` gave a bearer token that worked on `/mcp/docs`.
+- A wrong PKCE verifier got `invalid_grant`. A bad or revoked token got `401` again.
+- Prompt names in laravel/mcp 1.4.0 kept the `Prompt` suffix (`review-pull-request-prompt`). Pin them with `#[Name]`.
+- A prompt that returns several messages came back as Server-Sent Events, not plain JSON.
+- `throttle:10,1` around `Mcp::oauthRoutes()` also counts the discovery GETs.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+A fresh `laravel/laravel` app with a tiny session login form and a `DocsServer`. Everything below was run, either in Pest feature tests or by a Python script talking to `php artisan serve` with `requests`. We did **not** connect a desktop client like Claude Desktop, Cursor or VS Code, and we did not render the Vue page in a browser: we tested the JSON it reads.
+
+</Callout>
+
+## Resources: context the client can read
+
+Tools *do* things. Resources are things the client can *read*: docs, notes, schemas. A static resource has a fixed URI:
+
+```php
+// app/Mcp/Resources/StyleGuideResource.php
+#[Description('The team PHP and Vue style guide.')]
+#[Uri('docs://team/style-guide')]
+#[MimeType('text/markdown')]
+class StyleGuideResource extends Resource
+{
+    public function handle(Request $request): Response
+    {
+        return Response::text("# Style guide\n- Controllers stay thin.");
+    }
+}
+```
+
+`resources/list` returned it with the name `style-guide-resource`, our URI and `text/markdown`. Without `#[Uri]` and `#[MimeType]` the docs say you get a URI built from the class name and `text/plain`.
+
+### Resource templates: one class, many URIs
+
+Implement `HasUriTemplate` and the resource becomes a template. The URI variables land on the request:
+
+```php
+// app/Mcp/Resources/ProjectNotesResource.php
+#[Description('Notes for one of your projects.')]
+#[MimeType('text/markdown')]
+class ProjectNotesResource extends Resource implements HasUriTemplate
+{
+    public function uriTemplate(): UriTemplate
+    {
+        return new UriTemplate('projects://{projectId}/notes');
+    }
+
+    public function handle(Request $request): Response
+    {
+        $project = Project::find($request->get('projectId'));
+
+        if (! $project || $project->user_id !== $request->user()?->id) {
+            return Response::error('Project not found.');
+        }
+
+        return Response::text("# {$project->name}\n\n{$project->notes}");
+    }
+}
+```
+
+It showed up in `resources/templates/list`, not in `resources/list`. Reading `projects://1/notes` returned our own project's notes. Reading `projects://2/notes`, which belongs to another user, returned a JSON-RPC error `"Project not found."` and none of the notes.
+
+<Callout type="gotcha" title="A template is a public URL pattern">
+
+Any authenticated client can guess `projects://2/notes`. The `$request->user()` check is what stops it. Over HTTP the error came back with status `500` and code `-32603`, so don't treat a 500 here as a crash in your logs.
+
+</Callout>
+
+## Prompts: reusable instructions with arguments
+
+A prompt is a template the user picks in their client ("Review this PR"). It declares arguments, validates them and returns one or more messages:
+
+```php
+// app/Mcp/Prompts/ReviewPullRequestPrompt.php
+#[Name('review-pr')]
+#[Description('Review a diff against the team style guide.')]
+class ReviewPullRequestPrompt extends Prompt
+{
+    public function arguments(): array
+    {
+        return [
+            new Argument(name: 'diff', description: 'The unified diff to review.', required: true),
+            new Argument(name: 'tone', description: 'friendly or strict', required: false),
+        ];
+    }
+
+    public function handle(Request $request): array
+    {
+        $validated = $request->validate([
+            'diff' => 'required|string|max:20000',
+            'tone' => 'nullable|in:friendly,strict',
+        ], [
+            'diff.required' => 'Pass the diff you want reviewed.',
+        ]);
+
+        $tone = $validated['tone'] ?? 'friendly';
+
+        return [
+            Response::text("You are a {$tone} Laravel reviewer. Follow docs://team/style-guide.")->asAssistant(),
+            Response::text("Review this diff:\n\n{$validated['diff']}"),
+        ];
+    }
+}
+```
+
+`prompts/get` with a diff returned two messages: role `assistant`, then role `user`. Without a diff it returned error `-32602` with our message, `Pass the diff you want reviewed.`
+
+<Callout type="gotcha" title="Pin the prompt name">
+
+The docs say `DescribeWeatherPrompt` gets the name `describe-weather`. In laravel/mcp 1.4.0, before we added `#[Name]`, our class was listed as `review-pull-request-prompt`, and `prompts/get` with `review-pull-request` said `Prompt [review-pull-request] not found.` Set `#[Name]` yourself so the name doesn't change with a package update.
+
+</Callout>
+
+<Callout type="heads-up" title="Several messages arrive as SSE">
+
+The prompt above returns an array, and the HTTP response was `text/event-stream` with one `data: {...}` line. A single `Response` came back as plain JSON. MCP clients handle both. Your own `curl` scripts and tests need to read the stream.
+
+</Callout>
+
+Register both in the server:
+
+```php
+// app/Mcp/Servers/DocsServer.php
+#[Name('Team Docs')]
+#[Version('1.0.0')]
+class DocsServer extends Server
+{
+    protected array $resources = [
+        StyleGuideResource::class,
+        ProjectNotesResource::class,
+    ];
+
+    protected array $prompts = [
+        ReviewPullRequestPrompt::class,
+    ];
+}
+```
+
+`initialize` then advertised `resources` and `prompts` capabilities.
+
+## Protect it with Passport OAuth 2.1
+
+Install Passport and the MCP views:
+
+```bash
+composer require laravel/mcp laravel/passport
+php artisan install:api --passport
+php artisan vendor:publish --tag=ai-routes
+php artisan vendor:publish --tag=mcp-views
+```
+
+Then three small edits. The user model:
+
+```php
+use Laravel\Passport\Contracts\OAuthenticatable;
+use Laravel\Passport\HasApiTokens;
+
+class User extends Authenticatable implements OAuthenticatable
+{
+    use HasApiTokens, HasFactory, Notifiable;
+}
+```
+
+An `api` guard in `config/auth.php`:
+
+```php
+'api' => [
+    'driver' => 'passport',
+    'provider' => 'users',
+],
+```
+
+And the MCP consent screen in `AppServiceProvider::boot()`:
+
+```php
+Passport::authorizationView(function ($parameters) {
+    return view('mcp.authorize', $parameters);
+});
+```
+
+Now the routes:
+
+```php
+// routes/ai.php
+Route::middleware('throttle:10,1')->group(function () {
+    Mcp::oauthRoutes();
+});
+
+Mcp::web('/mcp/docs', DocsServer::class)
+    ->middleware('auth:api');
+```
+
+<Callout type="gotcha" title="install:api runs Composer with your default php">
+
+Passport pulls `lcobucci/jwt`, which needs the `sodium` extension. Our default PHP binary did not have it, so Composer could not resolve Passport at all. We switched to a PHP build with sodium. If `install:api --passport` fails on Composer, run `php -m | grep sodium` first.
+
+</Callout>
+
+## The flow, step by step
+
+<Diagram
+  name="laravel-mcp-resources-prompts-oauth-passport"
+  alt="The MCP OAuth flow we ran. The client posts to /mcp/docs without a token and gets 401 with a WWW-Authenticate header pointing to the protected resource metadata. It reads that document, then the authorization server metadata. It registers itself at /oauth/register and gets a client_id. It sends the user to /oauth/authorize with a PKCE challenge; the user logs in and approves on the MCP consent screen. The app redirects back with a code. The client exchanges code and verifier at /oauth/token for a bearer token and calls /mcp/docs with it."
+  caption="401, discovery, registration, consent, PKCE, bearer token."
+/>
+
+Here is what each step returned in our run.
+
+**1. No token.** `POST /mcp/docs` → `401`:
+
+```http
+WWW-Authenticate: Bearer realm="mcp", resource_metadata="http://127.0.0.1:8461/.well-known/oauth-protected-resource/mcp/docs"
+```
+
+**2. Discovery.** That URL returned:
+
+```json
+{
+  "resource": "http://127.0.0.1:8461/mcp/docs",
+  "authorization_servers": ["http://127.0.0.1:8461"],
+  "scopes_supported": ["mcp:use"]
+}
+```
+
+`/.well-known/oauth-authorization-server` listed the `/oauth/authorize`, `/oauth/token` and `/oauth/register` endpoints, `code_challenge_methods_supported: ["S256"]`, the `authorization_code` and `refresh_token` grants, and `none` among the token auth methods.
+
+**3. Registration.** `POST /oauth/register` with a name and `http://localhost:9999/callback` → `201`, a `client_id`, `scope: "mcp:use"` and `token_endpoint_auth_method: "none"`. It's a public client: no secret, so PKCE does the work.
+
+**4. Consent.** `/oauth/authorize` with a S256 challenge redirected to `/login` first. After logging in, it showed the MCP view: "Authorize Lab Agent" and "You will be redirected to http://localhost:9999/callback". Approving it redirected to the callback with a `code` and our `state`.
+
+**5. Token.** `/oauth/token` with the code and the right verifier → `200`, a `Bearer` token and a refresh token. With the wrong verifier → `400 invalid_grant`.
+
+**6. MCP calls.** With `Authorization: Bearer ...`, `initialize`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and `prompts/get` all worked. A made-up token got the same `401` and header as step 1.
+
+<Callout type="gotcha" title="Tokens live for a year by default">
+
+Our token came back with `expires_in: 31536000`, Passport's default of one year. For AI clients, shorter is better. Set `Passport::tokensExpireIn()` and `Passport::refreshTokensExpireIn()` in `boot()`. We didn't test other values.
+
+</Callout>
+
+### Redirect URIs and desktop clients
+
+`config/mcp.php` (publish it with `--tag=mcp-config`) controls who may register:
+
+```php
+'redirect_domains' => [
+    '*',
+],
+
+'custom_schemes' => [
+    // 'claude',
+    // 'cursor',
+    // 'vscode',
+],
+```
+
+The default `'*'` accepts any http(s) redirect domain. Registering `cursor://callback` was refused with `400 invalid_redirect_uri` until the scheme is in `custom_schemes`. Tighten `redirect_domains` and add the schemes of the desktop clients you support.
+
+### Throttle the public routes
+
+Registration is public on purpose: any client can create a row in `oauth_clients`. In our run with `throttle:10,1`, ten GETs to the discovery documents were enough for the next registration to get `429`. The whole group shares one budget, and a client makes discovery calls before it registers. Pick a number with room for that.
+
+If your clients are configured by hand, turn registration off:
+
+```php
+Mcp::oauthRoutes(registration: false);
+```
+
+We read this one in the docs and the source, but did not run it.
+
+## A Vue page for connected clients
+
+Users should see which AI clients can read their data and kick them out. Two routes behind the session `auth` middleware give a Vue page what it needs:
+
+```php
+// routes/web.php
+Route::middleware('auth')->group(function () {
+    Route::get('/settings/mcp', fn (Request $request) => [
+        'endpoint' => url('/mcp/docs'),
+        'connections' => $request->user()->tokens()->with('client')
+            ->where('revoked', false)->latest()->get()
+            ->map(fn (Token $token) => [
+                'id' => $token->id,
+                'client' => $token->client->name,
+                'scopes' => $token->scopes,
+                'expires_at' => $token->expires_at?->toIso8601String(),
+            ]),
+    ]);
+
+    Route::delete('/settings/mcp/{tokenId}', function (Request $request, string $tokenId) {
+        $token = $request->user()->tokens()->findOrFail($tokenId);
+        $token->revoke();
+        $token->refreshToken?->revoke();
+
+        return response()->noContent();
+    });
+});
+```
+
+After the OAuth run, `/settings/mcp` returned the endpoint and one connection: client `Lab Agent`, scopes `["mcp:use"]`, expiry a year out. The `DELETE` returned `204`, and the same bearer token then got `401` from `/mcp/docs`.
+
+The page itself, with Inertia you would return these as props instead of JSON:
+
+```vue
+<!-- resources/js/pages/settings/McpConnections.vue -->
+<script setup lang="ts">
+import { router } from '@inertiajs/vue3'
+
+defineProps<{
+  endpoint: string
+  connections: { id: string; client: string; scopes: string[]; expires_at: string | null }[]
+}>()
+
+const revoke = (id: string) =>
+  router.delete(`/settings/mcp/${id}`, { preserveScroll: true })
+</script>
+
+<template>
+  <section>
+    <h2>MCP server</h2>
+    <code>{{ endpoint }}</code>
+
+    <h3>Connected AI clients</h3>
+    <p v-if="!connections.length">No clients yet.</p>
+    <ul>
+      <li v-for="c in connections" :key="c.id">
+        {{ c.client }} · {{ c.scopes.join(', ') }} · until {{ c.expires_at }}
+        <button @click="revoke(c.id)">Disconnect</button>
+      </li>
+    </ul>
+  </section>
+</template>
+```
+
+<Callout type="heads-up" title="Not browser-tested">
+
+We tested the JSON and the revoke route. We did not render this component in a browser. With Inertia, the `DELETE` should redirect back instead of returning `204`.
+
+</Callout>
+
+## Try it yourself
+
+<TryIt title="The 401 that starts it all">
+
+```php
+it('rejects a request without a token and points to the metadata', function () {
+    $this->postJson('/mcp/docs', [
+        'jsonrpc' => '2.0', 'id' => 1, 'method' => 'resources/list', 'params' => [],
+    ], ['Accept' => 'application/json, text/event-stream', 'MCP-Protocol-Version' => '2025-06-18'])
+        ->assertUnauthorized()
+        ->assertHeader('WWW-Authenticate', 'Bearer realm="mcp", resource_metadata="'
+            .url('/.well-known/oauth-protected-resource/mcp/docs').'"');
+});
+
+it('reads a template resource only for its owner', function () {
+    $me = User::factory()->create();
+    $theirs = Project::create(['user_id' => User::factory()->create()->id, 'name' => 'Secret', 'notes' => 'Nope']);
+    Passport::actingAs($me, ['mcp:use']);
+
+    $this->postJson('/mcp/docs', [
+        'jsonrpc' => '2.0', 'id' => 1, 'method' => 'resources/read',
+        'params' => ['uri' => "projects://{$theirs->id}/notes"],
+    ], ['Accept' => 'application/json, text/event-stream', 'MCP-Protocol-Version' => '2025-06-18'])
+        ->assertJsonPath('error.message', 'Project not found.')
+        ->assertDontSee('Nope');
+});
+```
+
+For single primitives, the server test helpers are quicker: `DocsServer::prompt(ReviewPullRequestPrompt::class, ['diff' => '+ y'])->assertOk()`.
+
+</TryIt>
+
+## Recap
+
+- Resources are read-only context. Templates add `{variables}`, and you check ownership with `$request->user()`.
+- Prompts declare arguments, validate them and can return assistant + user messages.
+- `Mcp::oauthRoutes()` + `auth:api` give you a 401 with discovery, dynamic registration and the `mcp:use` scope. Passport does code + PKCE.
+- Pin prompt names, expect SSE for multi-message prompts, size the throttle for discovery calls and shorten token lifetimes.
+- Give users a page to see and revoke connected clients.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'What is the difference between MCP tools, resources and prompts?', a: 'Tools are actions the AI can call. Resources are read-only content it can load, by fixed URI or by a URI template. Prompts are reusable message templates with arguments that the user picks in their client.' },
+  { q: 'How does an MCP client find my OAuth server?', a: 'The 401 from your MCP route has a WWW-Authenticate header with resource_metadata. That document lists your authorization server, and /.well-known/oauth-authorization-server lists the authorize, token and register endpoints.' },
+  { q: 'Do I need Passport, or is Sanctum enough?', a: 'Sanctum works if users paste a token into their client. Passport is needed for the OAuth 2.1 flow that most MCP clients expect. The docs suggest staying on Sanctum until you need an OAuth-only client.' },
+  { q: 'Why does registering a cursor:// redirect fail?', a: 'Custom schemes are refused until you list them in custom_schemes in config/mcp.php. We got 400 invalid_redirect_uri for cursor://callback with the default config.' },
+  { q: 'Why is my prompt not found?', a: 'In laravel/mcp 1.4.0 the default name kept the Prompt suffix, for example review-pull-request-prompt. Check prompts/list, or set the name with the #[Name] attribute.' },
+]} />
+
+## Next steps
+
+- [Laravel MCP server with Sanctum and a Vue token page](/laravel-mcp-server-vue), tools and the simpler token setup
+- [Laravel Octane with Inertia: state leaks](/laravel-octane-inertia-state-leaks), if your MCP server runs on Octane
+
+## Sources
+
+- [Laravel 13 docs: MCP authentication](https://laravel.com/docs/13.x/mcp#authentication)
+- [Laravel 13 docs: MCP prompts](https://laravel.com/docs/13.x/mcp#prompts)
+- [Laravel 13 docs: MCP resources](https://laravel.com/docs/13.x/mcp#resources)
+- [Laravel 13 docs: MCP testing](https://laravel.com/docs/13.x/mcp#testing-servers)
+- [Laravel 13 docs: Passport installation](https://laravel.com/docs/13.x/passport#installation)
+- [Laravel 13 docs: Passport token lifetimes](https://laravel.com/docs/13.x/passport#token-lifetimes)

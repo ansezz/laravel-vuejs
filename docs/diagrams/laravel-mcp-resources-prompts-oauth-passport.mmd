@@ -1,0 +1,11 @@
+flowchart TD
+  A["Client: POST /mcp/docs with no token"] --> B["401 + WWW-Authenticate with resource_metadata"]
+  B --> C["GET protected resource metadata"]
+  C --> D["GET authorization server metadata"]
+  D --> E["POST /oauth/register: public client_id"]
+  E --> F["GET /oauth/authorize with S256 challenge"]
+  F --> G["User logs in and approves on the MCP consent screen"]
+  G --> H["Redirect back with code and state"]
+  H --> I["POST /oauth/token with code + verifier"]
+  I --> J["Bearer token with mcp:use scope"]
+  J --> K["MCP calls: resources, templates, prompts"]
