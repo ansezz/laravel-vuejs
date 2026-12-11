@@ -1,0 +1,330 @@
+---
+id: 245
+title: "Laravel Scout: from the database engine to Meilisearch"
+seoTitle: "Laravel Scout: Move From the Database Engine to Meilisearch"
+excerpt: "Same Searchable model, a different engine. We ran Scout's database engine and a real Meilisearch side by side on the same products: typos, ranking, filters, facets, highlights and queued indexing."
+date: 2026-12-11T11:30:00Z
+snippet: "SCOUT_DRIVER=meilisearch && php artisan scout:sync-index-settings && php artisan scout:import \"App\\Models\\Product\""
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia, php]
+---
+In [the database engine post](/laravel-scout-database-engine-vue) we built search with no search server at all. It's a great start. Then a user types `lapotp`, gets nothing, and asks for "filters on the left, like a real shop".
+
+That's the moment to switch to a search engine. Scout makes the switch small: the `Searchable` model stays the same, and you change the driver, sync the index settings and import. We ran a real Meilisearch next to the database engine on the same 10 products and wrote Pest tests for every difference we found.
+
+<TLDR
+  audience="Laravel + Vue developers already using Scout's database engine who want typo tolerance, facets and relevance"
+  learn={['What changes and what stays the same when you switch engines', 'Typo tolerance and relevance ranking, side by side', 'Why Meilisearch needs filterableAttributes and scout:sync-index-settings', 'Facets and highlighting through the search callback', 'How SCOUT_QUEUE=true delays indexing until a worker runs', 'A Vue instant-search page with brand facets']}
+  tested="Laravel 13.46.0 · laravel/scout 11.11.0 · meilisearch-php 1.17.0 · Meilisearch 1.60.1 (real server) · PHP 8.4.28 · SQLite for the database engine · Pest 4 (10 tests, 29 assertions, 3 runs in a row)"
+>
+
+- The model didn't change. With `scout.driver` set to `database` or `meilisearch`, the same `Product::search('laptop')` returned 6 results.
+- `lapotp` and `keybord` found nothing on the database engine. Meilisearch found the 6 laptops-related products and the Mechanical Keyboard.
+- The database engine put `4K Monitor 27` first for "laptop" (newest id first). Meilisearch put `Laptop Pro 14` first.
+- `where('brand', 'Acme')` and `orderBy('price')` worked on both. `where('name', ...)` threw on Meilisearch until the field is filterable.
+- Facets and `<mark>` highlights came from Meilisearch through the search callback.
+- With `SCOUT_QUEUE=true`, a new product was in the `jobs` table and not searchable until `queue:work` ran.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+A fresh Laravel app, a `Product` model with 10 rows, and Meilisearch 1.60.1 running locally as a real server. Each Pest test seeds the products, waits for Meilisearch's task queue to be empty, then switches `scout.driver` between `database` and `meilisearch`. The database engine ran on SQLite with plain `LIKE`, not the MySQL/Postgres full-text setup from the first post. **We did not run Typesense**: everything below is Meilisearch. We tested the Vue page's JSON endpoint, not the component in a browser.
+
+</Callout>
+
+## What stays the same
+
+The model from the database engine post works as it is:
+
+```php
+// app/Models/Product.php
+class Product extends Model
+{
+    use HasFactory, Searchable;
+
+    public function toSearchableArray(): array
+    {
+        return [
+            'id' => (int) $this->id,
+            'name' => $this->name,
+            'description' => $this->description,
+            'brand' => $this->brand,
+            'category' => $this->category,
+            'price' => (int) $this->price,
+        ];
+    }
+}
+```
+
+Cast `id` and `price` to `int`. Meilisearch filters and sorts on the types you send it.
+
+So do your queries: `search()`, `where()`, `whereIn()`, `orderBy()`, `get()` and `paginate()` all ran on both engines in our tests. If you used `#[SearchUsingPrefix]` or `#[SearchUsingFullText]`, those attributes only matter to the database engine.
+
+## Switch the engine
+
+```bash
+composer require meilisearch/meilisearch-php
+```
+
+```dotenv
+SCOUT_DRIVER=meilisearch
+MEILISEARCH_HOST=http://127.0.0.1:7700
+MEILISEARCH_KEY=your-master-key
+```
+
+<Callout type="gotcha" title="The docs' second package didn't install">
+
+The Scout docs say `composer require meilisearch/meilisearch-php http-interop/http-factory-guzzle`. In our fresh Laravel 13.46 app, Composer couldn't resolve `http-factory-guzzle` next to the locked `guzzlehttp/psr7` 3.6.1, even with `-W`. Without it, `meilisearch-php` 1.17.0 installed and every test passed. If Composer refuses, try leaving it out.
+
+</Callout>
+
+Then tell Meilisearch what it can filter and sort on, and import what's already in the table:
+
+```php
+// config/scout.php, inside 'meilisearch'
+'index-settings' => [
+    Product::class => [
+        'filterableAttributes' => ['brand', 'category', 'price'],
+        'sortableAttributes' => ['price'],
+        'searchableAttributes' => ['name', 'brand', 'description'],
+    ],
+],
+```
+
+```bash
+php artisan scout:sync-index-settings
+php artisan scout:import "App\Models\Product"
+```
+
+The sync printed `Settings for the [products] index synced successfully.` and the index settings then had exactly our three lists.
+
+<Callout type="gotcha" title="Put the settings in the right block">
+
+`config/scout.php` has an `index-settings` key under **both** `algolia` and `meilisearch`. We first pasted ours into the Algolia one, and `scout:sync-index-settings` said `No index settings found for the "meilisearch" engine.` Check with `php artisan config:show scout.meilisearch`.
+
+</Callout>
+
+<Diagram
+  name="laravel-scout-meilisearch-from-database-engine"
+  alt="Moving a Scout model to Meilisearch. The Product model with Searchable stays unchanged. Set SCOUT_DRIVER to meilisearch, add index-settings to config/scout.php, run scout:sync-index-settings, then scout:import. When a model is saved, Scout sends an index task during the request, or with SCOUT_QUEUE=true it pushes a job that waits for a queue worker. Meilisearch applies the task asynchronously, then search gets typo tolerance, ranking, filters, facets and highlights."
+  caption="Config, sync, import. Then two delays: the queue and Meilisearch's own tasks."
+/>
+
+<Diagram
+  name="laravel-scout-meilisearch-from-database-engine"
+  alt="Moving a Scout model to Meilisearch. The Product model with Searchable stays unchanged. Set SCOUT_DRIVER to meilisearch, add index-settings to config/scout.php, run scout:sync-index-settings, then scout:import. When a model is saved, Scout sends an index task during the request, or with SCOUT_QUEUE=true it pushes a job that waits for a queue worker. Meilisearch applies the task asynchronously, then search gets typo tolerance, ranking, filters, facets and highlights."
+  caption="Config, sync, import. Then two delays: the queue and Meilisearch's own tasks."
+/>
+
+## Side by side: what you get
+
+| Query | Database engine | Meilisearch |
+|---|---|---|
+| `laptop` | 6 results, `4K Monitor 27` first | 6 results, `Laptop Pro 14` first |
+| `lapotp` (typo) | nothing | the same 6 |
+| `keybord` (typo) | nothing | `Mechanical Keyboard` |
+| `where('brand', 'Acme')` | works | works |
+| `where('name', ...)` | works on any column | throws until `name` is filterable |
+| facets, highlights | no | yes, through the callback |
+
+### Typos
+
+Meilisearch's typo tolerance is on by default. That's the single biggest reason to switch. The database engine's `LIKE '%lapotp%'` can't match `laptop`.
+
+### Ranking
+
+On the database engine, the first "laptop" result was `4K Monitor 27`, because "laptop" is in its description and it has the highest id of the matches. Meilisearch ranks by words, typos, proximity and which attribute matched. With `name` first in `searchableAttributes`, the products with "Laptop" in the name came first.
+
+### Filters need permission
+
+```php
+Product::search('laptop')->where('name', 'Laptop Stand')->get();
+```
+
+On the database engine this is just SQL. On Meilisearch it threw:
+
+```text
+Meilisearch\Exceptions\ApiException: Index `products`: Attribute `name` is not filterable.
+Available filterable attribute patterns are: `brand`, `category`, `price`.
+```
+
+Every field you use in `where()`, `whereIn()` or `orderBy()` has to be in `filterableAttributes` or `sortableAttributes`, then synced.
+
+<Callout type="pro-tip" title="Run sync on every deploy">
+
+Settings live in Meilisearch, not in your app. Add `php artisan scout:sync-index-settings` to your deploy script so a new filter in `config/scout.php` doesn't throw in production.
+
+</Callout>
+
+## Facets and highlights
+
+Scout's builder has no facets method, but the search callback gives you the raw Meilisearch call:
+
+```php
+// routes/web.php
+Route::get('/search', function (Request $request) {
+    $raw = Product::search((string) $request->query('q', ''), function ($index, $query, $options) use ($request) {
+        $options['facets'] = ['brand', 'category'];
+        $options['attributesToHighlight'] = ['name'];
+        $options['highlightPreTag'] = '<mark>';
+        $options['highlightPostTag'] = '</mark>';
+
+        if ($brand = $request->query('brand')) {
+            $options['filter'] = 'brand = "'.addslashes($brand).'"';
+        }
+
+        return $index->search($query, $options);
+    })->raw();
+
+    return [
+        'hits' => collect($raw['hits'])->map(fn ($hit) => [
+            'id' => $hit['id'],
+            'name' => $hit['_formatted']['name'],
+            'brand' => $hit['brand'],
+            'price' => $hit['price'],
+        ]),
+        'facets' => $raw['facetDistribution'] ?? [],
+        'total' => $raw['estimatedTotalHits'] ?? count($raw['hits']),
+    ];
+});
+```
+
+`/search?q=lapotp` returned `facets.brand` = `{"Acme": 2, "Deskly": 2, "Zen": 2}`, `facets.category.laptops` = 3, and the first hit's name as `<mark>Laptop</mark> Pro 14`. With `&brand=Zen`, the total dropped to 2 and the brand facet showed only `Zen: 2`.
+
+<Callout type="gotcha" title="Facets count the filtered results">
+
+Once you filter by brand, the brand facet only shows that brand. For "other brands" counts in a sidebar, run a second search without the brand filter, or use Meilisearch's multi-search.
+
+</Callout>
+
+`raw()` returns Meilisearch's response, not models. That's what you want for an instant-search box: fast, no database query.
+
+## Queued indexing
+
+By default, saving a model updates the index during the request. Set `SCOUT_QUEUE=true` and Scout pushes a job instead:
+
+```dotenv
+SCOUT_QUEUE=true
+QUEUE_CONNECTION=database
+```
+
+In our test, after `Product::create([... 'Webcam 4K' ...])`, the `jobs` table had 1 row and `Product::search('webcam')` returned nothing. After `php artisan queue:work --once`, the table was empty and the search found `Webcam 4K`.
+
+<Callout type="heads-up" title="Two delays, not one">
+
+Even without the queue, Meilisearch applies changes as async tasks. Our tests had to wait for the `/tasks` list to be empty before searching. In a browser this is usually milliseconds, but a "create then redirect to search" test can fail without a wait.
+
+</Callout>
+
+## The Vue page
+
+The endpoint above feeds an instant-search page with brand facets:
+
+```vue
+<!-- resources/js/pages/Search.vue -->
+<script setup lang="ts">
+import { ref, watch } from 'vue'
+
+type Hit = { id: number; name: string; brand: string; price: number }
+
+const q = ref('')
+const brand = ref<string | null>(null)
+const hits = ref<Hit[]>([])
+const facets = ref<Record<string, Record<string, number>>>({})
+let timer: ReturnType<typeof setTimeout>
+
+watch([q, brand], () => {
+  clearTimeout(timer)
+  timer = setTimeout(async () => {
+    const params = new URLSearchParams({ q: q.value })
+    if (brand.value) params.set('brand', brand.value)
+    const res = await fetch(`/search?${params}`, { headers: { Accept: 'application/json' } })
+    const data = await res.json()
+    hits.value = data.hits
+    facets.value = data.facets
+  }, 150)
+}, { immediate: true })
+</script>
+
+<template>
+  <input v-model="q" type="search" placeholder="Search products">
+
+  <aside>
+    <button :class="{ active: !brand }" @click="brand = null">All brands</button>
+    <button v-for="(count, name) in facets.brand" :key="name" @click="brand = name">
+      {{ name }} ({{ count }})
+    </button>
+  </aside>
+
+  <ul>
+    <!-- name contains only Meilisearch's <mark> tags around your own data -->
+    <li v-for="hit in hits" :key="hit.id">
+      <span v-html="hit.name" /> · {{ hit.brand }} · ${{ hit.price }}
+    </li>
+  </ul>
+</template>
+```
+
+<Callout type="gotcha" title="v-html and highlights">
+
+`_formatted` includes your stored text with `<mark>` tags added. If product names come from users, escape them before indexing, or rebuild the highlight in Vue from Meilisearch's match positions instead of using `v-html`.
+
+</Callout>
+
+We tested the JSON this page reads (facets, highlights, the brand filter). We did not render the component in a browser.
+
+## Try it yourself
+
+<TryIt title="Same model, two engines">
+
+```php
+function useEngine(string $driver): void
+{
+    config(['scout.driver' => $driver]);
+    app(EngineManager::class)->forgetDrivers();
+}
+
+it('only forgives typos on Meilisearch', function () {
+    useEngine('database');
+    expect(Product::search('lapotp')->get())->toBeEmpty();
+
+    useEngine('meilisearch');
+    expect(Product::search('lapotp')->get())->toHaveCount(6);
+});
+```
+
+Seed the same rows, run `scout:sync-index-settings`, and wait until Meilisearch's `/tasks?statuses=enqueued,processing` total is 0 before you assert.
+
+</TryIt>
+
+## Recap
+
+- Switching engines is config, not code: driver, settings, import.
+- Meilisearch adds typo tolerance, relevance ranking, facets and highlights.
+- Fields used in `where()` and `orderBy()` must be filterable or sortable, then synced. Sync on every deploy.
+- `SCOUT_QUEUE=true` means nothing is searchable until a worker runs.
+- Use `raw()` and the search callback for an instant-search Vue page.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Do I need to change my model to move from the database engine to Meilisearch?', a: 'No. The same Searchable model and toSearchableArray() worked on both engines in our tests. Only the database-engine attributes like #[SearchUsingFullText] stop mattering.' },
+  { q: 'Why does Meilisearch say an attribute is not filterable?', a: 'Meilisearch only filters or sorts on fields listed in filterableAttributes and sortableAttributes. Add them to index-settings in config/scout.php and run php artisan scout:sync-index-settings.' },
+  { q: 'How do I get facets with Laravel Scout?', a: 'Pass a callback to search() and set $options[\'facets\'] before calling $index->search(). Then use raw() to read facetDistribution.' },
+  { q: 'Why is my new record not in the search results?', a: 'With SCOUT_QUEUE=true, a queue worker must run the indexing job first. Even without the queue, Meilisearch applies changes asynchronously, so tests should wait for its tasks to finish.' },
+  { q: 'Did you test Typesense?', a: 'No. Everything in this post ran on Meilisearch 1.60.1. Typesense also needs its own collection schema in config/scout.php.' },
+]} />
+
+## Next steps
+
+- [Scout database engine + Vue search page](/laravel-scout-database-engine-vue), where this starts
+- [Laravel Horizon: balancing, tags and metrics](/laravel-horizon-balancing-tags-metrics), for the queue worker behind `SCOUT_QUEUE`
+
+## Sources
+
+- [Laravel 13 docs: Scout driver prerequisites](https://laravel.com/docs/13.x/scout#driver-prerequisites)
+- [Laravel 13 docs: Scout queueing](https://laravel.com/docs/13.x/scout#queueing)
+- [Laravel 13 docs: Meilisearch index settings](https://laravel.com/docs/13.x/scout#meilisearch-index-settings)
+- [Laravel 13 docs: customizing engine searches](https://laravel.com/docs/13.x/scout#customizing-engine-searches)
+- [Meilisearch docs: faceted search](https://www.meilisearch.com/docs/learn/filtering_and_sorting/search_with_facet_filters)
