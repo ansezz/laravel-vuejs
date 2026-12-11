@@ -1,0 +1,259 @@
+---
+id: 247
+title: "Inertia usePoll with dynamic data: filters that stay fresh"
+seoTitle: "Inertia usePoll With Dynamic Data: Fresh Filters and Cursors"
+excerpt: "Pass usePoll a function and it rebuilds the request on every tick, so filters and cursors stay current. We tested it in Chromium, plus the URL rewrite, only and the overlap, cancel and rest modes."
+date: 2026-12-11T14:00:00Z
+snippet: "usePoll(5000, () => ({ only: ['events'], data: { status: status.value } }))"
+categories: [vuejs, laravel]
+tags: [vuejs, inertia, laravel, php]
+---
+You add `usePoll` to an incidents page, then a status filter. The user picks "open". The poll keeps asking the server for **all** statuses, every 5 seconds, forever. Nothing errors. The data is just quietly wrong.
+
+That's because a plain object passed to `usePoll` is read **once**. Since Inertia 3.x ([PR #3098](https://github.com/inertiajs/inertia/pull/3098)) you can pass a function instead, and Inertia calls it on every tick. We built a small Laravel + Inertia + Vue page that logs every request the server receives and drove it with Playwright in headless Chromium to see exactly what each tick sends.
+
+<TLDR
+  audience="Laravel + Inertia + Vue developers polling a page that has filters, tabs, search or a cursor"
+  learn={['Why a static usePoll object sends stale filters', 'The function form and what it re-reads on each tick', 'Why the poll rewrites your URL, and preserveUrl', 'Why only decides whether your list actually refreshes', 'What overlap, cancel and rest modes did with slow responses']}
+  tested="Laravel 13.46.0 · inertia-laravel 3.8.0 · @inertiajs/vue3 3.11.0 · Vue 3.5.47 · Vite 8.4.2 · Chromium 157 via Playwright (7 scenarios, 3 identical runs) · Pest 4 (5 tests, 25 assertions, 3 runs)"
+>
+
+- With a plain object, we changed the filter to `status=open&since=2` mid-poll. The server kept receiving `since=0` and no status on every tick.
+- With `() => ({ ... })`, the next tick sent `status=open&since=2`.
+- Each poll rewrote the address bar to `/feed?since=2&status=open`. `preserveUrl: true` kept it at `/feed`.
+- Polling only `echo` left the list stale (5 rows). Adding `events` to `only` filtered it to 2.
+- Slow responses (700 ms) with a 300 ms interval: `overlap` and `cancel` both sent 8 requests in 2.4 s (cancel aborted 7 in the browser, the server still ran them), `rest` sent 2.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+A `/feed` route that filters 5 incidents by `status` and a `since` cursor, and logs every request's query string and `X-Inertia-Partial-Data` header. One Vue page holds the filter inputs and several `usePoll` calls, each started by a button. Playwright clicked them, changed the filter mid-poll and read the server log. `php artisan serve` ran with 4 workers so slow requests could overlap. Vue adapter only.
+
+</Callout>
+
+## The bug: a snapshot
+
+```js
+const status = ref('')
+const since = ref(0)
+
+// Read once, when usePoll() runs.
+usePoll(5000, {
+  only: ['echo'],
+  data: { status: status.value, since: since.value },
+})
+```
+
+`status.value` is read when this line runs, during `setup()`. The object is built once and reused for every tick. In our run, the first and the last request both had `since=0` and an empty status, after we had changed both inputs.
+
+<Callout type="gotcha" title="Reactivity doesn't reach inside the object">
+
+Vue reactivity doesn't help here: `usePoll` never watches the object. It just reuses the same request options until you stop the poll. Use the function form below.
+
+</Callout>
+
+## The fix: pass a function
+
+```js
+usePoll(5000, () => ({
+  only: ['events'],
+  data: { status: status.value, since: since.value },
+}))
+```
+
+Inertia's `router.poll()` checks `typeof requestOptions === 'function'` on every tick and calls it. So anything inside is re-read: refs, computed values, props. Our next tick after the change sent `status=open&since=2`, and the server's echo on screen matched.
+
+The whole request is rebuilt, not just `data`. You can change `only`, headers or callbacks per tick the same way.
+
+<Diagram
+  name="inertia-usepoll-dynamic-data"
+  alt="How usePoll builds each request. Every interval tick, Inertia checks the request options. If you passed a plain object, it reuses the snapshot taken when usePoll ran, so a changed filter is never sent. If you passed a function, it calls it and gets the current filter and cursor. Then it makes a partial reload with only the listed props, puts data in the query string and, unless preserveUrl is true, writes that query string to the address bar. The concurrency mode decides what happens if the previous request is still running: overlap sends anyway, cancel aborts the old one, rest waits for it to finish first."
+  caption="Object: one snapshot. Function: a fresh request every tick."
+/>
+
+## The poll rewrites your URL
+
+A poll is a `router.reload()`, a GET to the current page. `data` becomes the query string, and the visit updates the address bar like any other. After our dynamic poll, the URL was:
+
+```text
+http://127.0.0.1:8473/feed?since=2&status=open
+```
+
+Even the static poll changed it, to `/feed?since=0&status=`. If that's what you want (shareable filter URLs), great. If not:
+
+```js
+usePoll(5000, () => ({
+  only: ['events'],
+  data: { status: status.value, since: since.value },
+  preserveUrl: true,
+}))
+```
+
+With `preserveUrl: true`, the address bar stayed at `/feed` and the server still got the query string.
+
+<Callout type="tip" title="Empty strings arrive as null">
+
+The `all` option sent `status=`. Laravel's `ConvertEmptyStringsToNull` middleware turned it into `null`, so `$request->query('status')` was `null` and the filter was skipped. Our Pest test pins that down.
+
+</Callout>
+
+## `only` decides what refreshes
+
+The server filtered correctly on every tick. But our first poll asked for `only: ['echo']`, so the response didn't include `events` and Vue kept the old list: still 5 rows with the filter on `open` and `since=2`.
+
+With `only: ['echo', 'events']` the list dropped to the 2 matching rows (`Slow queries`, `Queue backlog`). List every prop that depends on the data you send.
+
+```php
+// routes/web.php
+Route::get('/feed', fn (Request $request) => Inertia::render('Feed', [
+    'events' => fn () => Incident::query()
+        ->when($request->query('status'), fn ($q, $status) => $q->where('status', $status))
+        ->where('id', '>', (int) $request->query('since', 0))
+        ->get(),
+]));
+```
+
+Closures matter here: on a partial reload, Inertia only runs the closures for props in `only`.
+
+## Slow responses: pick a mode
+
+What if a tick fires while the last request is still running? `usePoll` has a `mode` option. We set a 300 ms interval and made every response take 700 ms, then polled for 2.4 s:
+
+| `mode` | requests the server got | `onCancel` calls |
+|---|---|---|
+| `overlap` (default) | 8 | 0 |
+| `cancel` | 8 | 7 |
+| `rest` | 2 | 0 |
+
+```js
+usePoll(5000, () => ({ only: ['events'], data: { since: since.value } }), {
+  mode: 'rest',
+})
+```
+
+- **overlap** sends on every tick. Responses can arrive out of order.
+- **cancel** aborts the previous request in the browser. `onCancel` ran 7 times, and `onFinish` still ran for all 8. **The server still received and ran all 8 requests.** Cancel saves you from stale responses, not from server load.
+- **rest** waits for the response, then the full interval, then sends again. For slow endpoints, this is usually the one you want.
+
+<Callout type="gotcha" title="The interval is not the gap in overlap mode">
+
+With `overlap`, a 300 ms interval and 700 ms responses can keep 2 or 3 requests in flight at once. Under a single-worker dev server they queue instead. Test with the concurrency you have in production.
+
+</Callout>
+
+## start, stop and the polling ref
+
+```js
+const { start, stop, polling } = usePoll(5000, () => ({ only: ['events'] }), {
+  autoStart: false,
+})
+```
+
+`polling` is a Vue ref. Ours read `false` before `start()`, `true` after, and `false` after `stop()`. In the second after `stop()`, the server got 0 requests. `usePoll` also destroys the poll when the component unmounts.
+
+Polling also keeps validation errors on screen by default. That's covered in [preserveErrors on reloads and polls](/inertia-preserve-errors-partial-reloads-polling). For pausing in hidden tabs, see [background polling in Inertia 3.9](/inertia-3-9-background-polling-navigate-type).
+
+## A filterable incidents page
+
+```vue
+<script setup lang="ts">
+import { ref } from 'vue'
+import { usePoll } from '@inertiajs/vue3'
+
+defineProps<{ events: { id: number; title: string; status: string }[] }>()
+
+const status = ref<'' | 'open' | 'closed'>('')
+
+usePoll(5000, () => ({
+  only: ['events'],
+  data: { status: status.value || undefined },
+  preserveUrl: true,
+}), { mode: 'rest' })
+</script>
+
+<template>
+  <select v-model="status">
+    <option value="">All</option>
+    <option value="open">Open</option>
+    <option value="closed">Closed</option>
+  </select>
+
+  <ul>
+    <li v-for="event in events" :key="event.id">{{ event.title }}</li>
+  </ul>
+</template>
+```
+
+The list catches up on the next tick after the filter changes. To update right away, also call `router.reload({ only: ['events'], data: { ... } })` from a `watch` on `status`.
+
+<Callout type="heads-up" title="What we didn't test">
+
+This page component is the shape of our lab page, not a copy of it. We didn't test React or Svelte, Inertia's `keepAlive` or `background` options together with dynamic data, or a page with a real database behind the cursor.
+
+</Callout>
+
+## Test it
+
+The server side is a normal partial reload. Pest can pin the contract:
+
+```php
+it('filters the list with the data the poll sends', function () {
+    $this->get('/feed?status=open&since=2', pollHeaders('echo,events'))
+        ->assertOk()
+        ->assertJsonCount(2, 'props.events')
+        ->assertJsonPath('props.events.0.title', 'Slow queries');
+});
+```
+
+`pollHeaders()` sends `X-Inertia`, the middleware's asset version and the two partial-reload headers. Without the version, Inertia answers `409`.
+
+What each tick **sends** only shows up in a browser:
+
+<TryIt title="Does the next tick use the new filter?">
+
+```python
+page.goto('http://127.0.0.1:8000/feed')
+page.click('#dynamic')                 # starts usePoll(300, () => ({ ... }))
+page.wait_for_timeout(750)
+page.select_option('#status', 'open')
+page.wait_for_timeout(900)
+page.click('#stop')
+
+last = requests_seen_by_server()[-1]
+assert last['query']['status'] == 'open'
+```
+
+Swap `#dynamic` for the plain-object poll and the assert fails: the status is still empty.
+
+</TryIt>
+
+## Recap
+
+- A plain object is a snapshot. A function is rebuilt on every tick.
+- `data` goes into the query string and the URL. Add `preserveUrl: true` to keep the address bar clean.
+- Put every prop that depends on `data` in `only`.
+- `mode: 'rest'` for slow endpoints. `cancel` doesn't reduce server load.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Why does usePoll keep sending old filter values?', a: 'A plain object passed to usePoll is built once, when the component sets up. Pass a function, usePoll(5000, () => ({ data: { status: status.value } })), and Inertia calls it on every tick.' },
+  { q: 'Which Inertia version supports a function in usePoll?', a: 'It arrived in the 3.x line with PR #3098, merged on 13 May 2026. We tested @inertiajs/vue3 3.11.0, where it works.' },
+  { q: 'Why does polling change my URL?', a: 'A poll is a reload of the current page, and data is sent as the query string, which the visit writes to the address bar. Set preserveUrl: true in the poll options to keep the URL.' },
+  { q: 'Does mode cancel stop the server from doing the work?', a: 'No. In our test, cancel aborted 7 of 8 requests in the browser but the server received and ran all 8. Use mode rest to send fewer requests.' },
+  { q: 'Why does my list not change when the filter changes?', a: 'Check only. If the list prop is not in only, the server does not send it and Vue keeps the old one.' },
+]} />
+
+## Next steps
+
+- [preserveErrors on reloads and polls](/inertia-preserve-errors-partial-reloads-polling), why polls keep validation errors
+- [Inertia 3.9: background polling](/inertia-3-9-background-polling-navigate-type), pause polls in hidden tabs
+- [Inertia partial reloads in Vue](/inertia-partial-reloads), `only`, `except` and lazy props
+
+## Sources
+
+- [PR #3098: Support dynamic data in usePoll](https://github.com/inertiajs/inertia/pull/3098)
+- [Inertia docs: polling](https://laravel.com/inertia/docs/polling)
+- [Inertia docs: polling concurrency mode](https://laravel.com/inertia/docs/polling#concurrency-mode)
+- [Inertia docs: partial reloads](https://laravel.com/inertia/docs/partial-reloads)
