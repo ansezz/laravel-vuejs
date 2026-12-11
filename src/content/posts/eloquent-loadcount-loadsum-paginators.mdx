@@ -6,7 +6,7 @@ excerpt: "Call loadCount() or loadSum() on a paginator and Laravel runs one aggr
 date: 2026-12-11T19:00:00Z
 snippet: "$orders = Order::paginate(10); $orders->loadCount('items');"
 categories: [laravel]
-tags: [laravel, eloquent, php, performance]
+tags: [laravel, php]
 ---
 Your orders page shows 10 orders and an "items" column. You turned on [automatic eager loading](/laravel-automatic-eager-loading), wrote `{{ $order->items->count() }}`, and the N+1 went away. Nice.
 
