@@ -1,0 +1,282 @@
+---
+id: 248
+title: "Laravel loadCount() on paginators: counts for one page"
+seoTitle: "Laravel loadCount and loadSum on Paginators vs Eager Loading"
+excerpt: "Call loadCount() or loadSum() on a paginator and Laravel runs one aggregate query for just that page's IDs, with zero related models in memory. Compared with automatic eager loading and withCount, measured on Laravel 13.46."
+date: 2026-12-11T19:00:00Z
+snippet: "$orders = Order::paginate(10); $orders->loadCount('items');"
+categories: [laravel]
+tags: [laravel, eloquent, php, performance]
+---
+Your orders page shows 10 orders and an "items" column. You turned on [automatic eager loading](/laravel-automatic-eager-loading), wrote `{{ $order->items->count() }}`, and the N+1 went away. Nice.
+
+But to print ten small numbers, Laravel just loaded **33 full `Item` models** into memory. With a thousand-line order on the page, it loads a thousand.
+
+There's a smaller tool for this: call `loadCount()` on the **paginator**, after `paginate()`. One `count(*)` subquery for the 10 IDs on screen, and zero items hydrated. We measured it on Laravel 13.46 against automatic eager loading and `withCount()`, and found a return-value trap that quietly drops your pagination links.
+
+<TLDR
+  audience="Laravel developers with paginated lists (Blade, API resources or Inertia + Vue) that show counts or totals"
+  learn={['loadCount, loadSum, loadAvg, loadMin, loadMax and loadExists on a paginator', 'The exact SQL, query count and models hydrated vs automatic eager loading', 'When withCount before paginate() is still the right call', 'The return value trap that drops links and meta', 'Types on SQLite, null sums and the per-row items()->count() that nothing catches']}
+  tested="Laravel 13.46.0 · PHP 8.4.23 · SQLite 3.45.2 · Pest 4.7.8 (13 tests, 36 assertions, 3 runs) · 35 orders, 122 items, 4 pages of 10"
+>
+
+- `$page->loadCount('items')` on page 2 added **1 query** with `where "orders"."id" in (11, …, 20)`. It hydrated **0** items.
+- Automatic eager loading with `$order->items->count()` was also 3 queries in total, but it hydrated **33** items to get the same 10 numbers.
+- Without either, the same loop took 12 queries.
+- `loadCount()` works on `paginate()`, `simplePaginate()` and `cursorPaginate()`. It returns the **Eloquent collection**, not the paginator. If you assign it, an API resource has no `links` and `meta`.
+- Sorting by a count across pages still needs `withCount()` before `paginate()`.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+A fresh Laravel 13.46.0 app with `Customer`, `Order` and `Item` models on SQLite. 35 orders with 0–7 items each (122 items, 4 orders with none). Every scenario ran with `DB::enableQueryLog()` and a counter on `eloquent.retrieved` for `Item`, so we have the SQL, the query count and how many `Item` models were built. A Pest suite pins the results.
+
+</Callout>
+
+## The one-liner
+
+```php
+$orders = Order::query()->latest()->paginate(10);
+
+$orders->loadCount('items');
+
+return view('orders.index', ['orders' => $orders]);
+```
+
+Here's what ran for page 2:
+
+```sql
+select count(*) as "aggregate" from "orders"
+select * from "orders" limit 10 offset 10
+select "id", (select count(*) from "items" where "orders"."id" = "items"."order_id") as "items_count"
+  from "orders" where "orders"."id" in (11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+```
+
+The third query is the whole feature. Laravel takes the IDs of the models already on the page, runs one `withCount()` query for just those, and copies `items_count` onto each model. Every order now has an `int`: `[1, 4, 7, 2, 5, 0, 3, 6, 1, 4]`.
+
+How does a paginator know `loadCount()`? It doesn't. `AbstractPaginator` and `AbstractCursorPaginator` forward any unknown method to the page's collection with `ForwardsCalls`, and `loadCount()` lives on `Illuminate\Database\Eloquent\Collection`. So `$orders->loadCount()` and `$orders->getCollection()->loadCount()` ran the exact same SQL.
+
+## The whole family
+
+Everything that works on an Eloquent collection works on the paginator:
+
+```php
+$orders->loadCount('items');               // items_count
+$orders->loadSum('items', 'price');        // items_sum_price
+$orders->loadAvg('items', 'price');        // items_avg_price
+$orders->loadMin('items', 'price');        // items_min_price
+$orders->loadMax('items', 'price');        // items_max_price
+$orders->loadExists('items');              // items_exists
+```
+
+Closures and aliases work too, like with `withCount()`:
+
+```php
+$orders->loadCount([
+    'items',
+    'items as shipped_count' => fn ($query) => $query->where('status', 'shipped'),
+]);
+
+$orders->loadSum([
+    'items as shipped_total' => fn ($query) => $query->where('status', 'shipped'),
+], 'price');
+```
+
+Order #13 came back with `items_count = 7`, `shipped_count = 3`, `shipped_total = 66.5`.
+
+<Callout type="gotcha" title="One call, one query">
+
+Several relations in **one** `loadCount([...])` share one query. But each method call is its own query: `loadCount('items')->loadSum('items', 'price')` was 2 extra queries, and our six-method chain above was 6. `withCount('items')->withSum('items', 'price')` before `paginate()` puts both in the page query, so it's 0 extra.
+
+</Callout>
+
+## vs automatic eager loading
+
+Same page, same 10 numbers, three ways:
+
+| Page 2, 10 orders | Queries | `Item` models hydrated |
+|---|---|---|
+| `$order->items->count()`, nothing enabled | 12 | 33 |
+| `$order->items->count()` + `automaticallyEagerLoadRelationships()` | 3 | 33 |
+| `$orders->loadCount('items')` | 3 | **0** |
+| `withCount('items')` before `paginate()` | 2 | 0 |
+
+Automatic eager loading did its job: the 10 lazy loads became one `select * from "items" where "items"."order_id" in (11, …, 20)`. But that query returns **every column of every item**, and Laravel builds a model for each one, just so `count()` can count them in PHP. `->sum('price')` was the same: correct, and 33 models.
+
+`loadCount()` and `loadSum()` send one number per order instead. With 3 items per order you won't notice. With an order that has 2,000 lines, or a `body` column full of JSON, you will.
+
+<Diagram
+  name="eloquent-loadcount-loadsum-paginators"
+  alt="Choosing how to get a count for a paginated list. If you need to sort or filter by the count across all pages, use withCount before paginate. If you already have the paginator, for example from a shared action, and only this page needs the number, call loadCount or loadSum on it, which runs one aggregate query for the page's IDs and hydrates no related models. If the page also renders the related rows, eager load them with with or automatic eager loading and count the loaded collection. Avoid items()->count() per row: it is one query per row and preventLazyLoading does not catch it."
+  caption="Need the rows? Load them. Need a number? Ask SQL for the number."
+/>
+
+<Callout type="pro-tip" title="When counting the loaded collection is fine">
+
+If the page **also lists the items**, you're loading them anyway. Then `$order->items->count()` is free, and a `loadCount()` would just add a query.
+
+</Callout>
+
+## The trap: it returns the collection
+
+`loadCount()` returns whatever the collection returns, and that's the collection:
+
+```php
+$orders = Order::paginate(10)->loadCount('items');
+
+get_class($orders); // Illuminate\Database\Eloquent\Collection
+```
+
+Same on `simplePaginate()` and `cursorPaginate()`. The page is still correct, but it's no longer a paginator. In an API resource, the difference is the whole pagination block:
+
+```php
+// Lost: JSON keys are ['data']
+return OrderResource::collection(Order::paginate(10)->loadCount('items'));
+
+// Kept: JSON keys are ['data', 'links', 'meta']
+$orders = Order::paginate(10);
+$orders->loadCount('items');
+
+return OrderResource::collection($orders);
+```
+
+The same applies to an Inertia prop: pass the paginator, not the return value. The paginator's `toArray()` kept `current_page`, `links`, `total` and the rest, and each row had `items_count`.
+
+<Callout type="tip" title="loadMorph() is different">
+
+The paginator has its own `loadMorph()` and `loadMorphCount()`, and those **do** return the paginator. The `load*()` aggregates only get forwarded, so they don't.
+
+</Callout>
+
+## whenCounted() picks it up
+
+A resource written with [`whenCounted()` and `whenAggregated()`](/laravel-resource-whencounted-whenaggregated-vue) doesn't care whether the number came from `withCount()` or `loadCount()`:
+
+```php
+class OrderResource extends JsonResource
+{
+    public function toArray(Request $request): array
+    {
+        return [
+            'id' => $this->id,
+            'number' => $this->number,
+            'items_count' => $this->whenCounted('items'),
+            'items_sum_price' => $this->whenAggregated('items', 'price', 'sum'),
+        ];
+    }
+}
+```
+
+After `loadCount('items')` and `loadSum('items', 'price')`, order #13 serialised as `{"id": 13, "number": "ORD-0013", "items_count": 7, "items_sum_price": 152.5}`. Without them, the keys weren't there at all. So one resource serves the list that needs the numbers and the export that doesn't.
+
+## When withCount() still wins
+
+`loadCount()` runs **after** the page is picked. So it can't change which orders are on the page. Here's page 1, five per page, "most items first":
+
+```php
+Order::withCount('items')->orderByDesc('items_count')->paginate(5);
+// #5, #13, #21, #29, #2   (7, 7, 7, 7, 6 items)
+
+Order::paginate(5)->loadCount('items')->sortByDesc('items_count');
+// #5, #2, #4, #1, #3      just the first 5 orders, reshuffled
+```
+
+Use `withCount()` / `withSum()` before `paginate()` when:
+
+- you sort or filter by the number,
+- the query is yours and every caller wants the number (it's 1 query less).
+
+Use `loadCount()` / `loadSum()` on the paginator when:
+
+- the paginator comes from somewhere else (a shared action, a repository, a package),
+- only one branch needs it: the HTML page but not the CSV, or one Inertia page that reuses an index action,
+- the number is expensive and you only want it for the 10 rows on screen.
+
+## Gotchas we measured
+
+**Types on SQLite.** `items_count` was an `int` (`0` for an order with no items). `loadExists()` gave a real `bool`. `loadSum('items', 'price')` on a `decimal(10,2)` column gave a `float` (`152.5`), and `loadSum('items', 'quantity')` on an integer column gave an `int` (`14`). The `decimal:2` cast on `Item` doesn't apply, because the value lives on `Order`.
+
+<Callout type="gotcha" title="Sums over no rows are null, not 0">
+
+Order #16 has no items. `items_count` was `0`, but `items_sum_price`, `items_avg_price`, `items_min_price` and `items_max_price` were all `null`. In Blade use `{{ $order->items_sum_price ?? 0 }}`. In Vue, don't call `.toFixed()` on it without a fallback.
+
+</Callout>
+
+**Other databases.** We ran this lab on SQLite only. In our [withSum() tests](/laravel-withsum-withexists-aggregates), PostgreSQL returned decimal sums as strings (`"200.00"`), and counts and exists stayed int and bool. `loadSum()` builds the same subquery, so expect the same. Add a cast if Vue does math with it.
+
+**`items()->count()` per row is invisible.** With `Model::preventLazyLoading()` on, reading `$order->items` threw a `LazyLoadingViolationException`. But `$order->items()->count()` in the loop ran **10 count queries** and nothing complained. It's not lazy loading, it's a new query. Automatic eager loading didn't help it either: still 12 queries. A [query count test](/laravel-expects-database-query-count-inertia-vue) is what catches it.
+
+**A missing count is silent too.** Forget the `loadCount()` and `$order->items_count` is just `null`. Turn on `Model::preventAccessingMissingAttributes()` and it throws a `MissingAttributeException` instead.
+
+**An empty page costs nothing.** On `?page=99`, `loadCount()` saw an empty collection and returned early: 2 queries, no aggregate.
+
+## Test it
+
+The query count is the contract. Pin it:
+
+```php
+// Your app's factories; our lab pinned the same 3 queries without HTTP.
+it('lists orders with item counts in 3 queries', function () {
+    Order::factory()->count(25)->hasItems(3)->create();
+
+    $this->expectsDatabaseQueryCount(3); // count, page, loadCount
+
+    $this->get('/orders')
+        ->assertOk()
+        ->assertSee('ORD-0001');
+});
+```
+
+And if you care about memory, count hydrated models:
+
+```php
+$hydrated = 0;
+Event::listen('eloquent.retrieved: '.Item::class, function () use (&$hydrated) {
+    $hydrated++;
+});
+
+$orders = Order::paginate(10);
+$orders->loadCount('items');
+
+expect($hydrated)->toBe(0);
+```
+
+<TryIt title="Find the hidden hydration">
+
+Turn on `Model::automaticallyEagerLoadRelationships()` in a list that prints `$order->items->count()`. Add the `eloquent.retrieved` counter above and load the page. Then swap in `$orders->loadCount('items')` and `$order->items_count`. The query count stays at 3, and the counter drops to 0.
+
+</TryIt>
+
+## Recap
+
+- `$paginator->loadCount()` / `loadSum()` = one aggregate query for the page's IDs, no related models.
+- Don't assign the return value. Keep the paginator.
+- Automatic eager loading fixes the N+1 but still loads every related row.
+- Sort or filter by a count? `withCount()` before `paginate()`.
+- Sums can be `null`. Postgres can return strings.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Can I call loadCount on a Laravel paginator?', a: 'Yes. LengthAwarePaginator, Paginator and CursorPaginator forward unknown methods to their Eloquent collection, so loadCount, loadSum, loadAvg, loadMin, loadMax and loadExists all work and run one query for the IDs on the current page.' },
+  { q: 'Why did my pagination links disappear after loadCount?', a: 'loadCount returns the Eloquent collection, not the paginator. Call it on its own line and keep using the paginator variable.' },
+  { q: 'Is automatic eager loading enough for counts?', a: 'It removes the N+1, but $order->items->count() still loads every related row. In our test that was 33 Item models for 10 numbers. loadCount loaded none.' },
+  { q: 'loadCount or withCount?', a: 'withCount before paginate when you sort or filter by the count, or when every caller needs it. loadCount after paginate when the paginator comes from shared code or only one page needs the number.' },
+  { q: 'Why is items_sum_price null?', a: 'SQL SUM over no rows is NULL. Counts are 0, but sum, avg, min and max are null for a parent with no related rows.' },
+]} />
+
+## Next steps
+
+- [Automatic eager loading](/laravel-automatic-eager-loading), the one-line N+1 fix this post compares against
+- [withSum() and withExists()](/laravel-withsum-withexists-aggregates), the query-builder side, plus PostgreSQL types
+- [whenCounted() and whenAggregated()](/laravel-resource-whencounted-whenaggregated-vue), optional count keys in one resource
+- [expectsDatabaseQueryCount()](/laravel-expects-database-query-count-inertia-vue), fail the build when queries creep back
+- [Laravel and Vue pagination](/laravel-vue-pagination), what each paginator sends to Vue
+
+## Sources
+
+- [Laravel docs: deferred count loading](https://laravel.com/php/docs/13.x/eloquent-relationships#deferred-count-loading)
+- [Laravel docs: other aggregate functions](https://laravel.com/php/docs/13.x/eloquent-relationships#other-aggregate-functions)
+- [Laravel docs: automatic eager loading](https://laravel.com/php/docs/13.x/eloquent-relationships#automatic-eager-loading)
+- [Laravel docs: pagination](https://laravel.com/php/docs/13.x/pagination)

@@ -1,0 +1,10 @@
+flowchart TD
+  A["A paginated list needs a count or total"] --> B{"Sort or filter by it across pages?"}
+  B -->|"yes"| C["withCount / withSum before paginate()"]
+  B -->|"no"| D{"Does the page also render the related rows?"}
+  D -->|"yes"| E["with() or automatic eager loading, count the loaded collection"]
+  D -->|"no"| F["paginator->loadCount / loadSum"]
+  F --> G["1 aggregate query for the page IDs, 0 related models"]
+  E --> H["1 query, every related row hydrated"]
+  C --> I["0 extra queries, number is in the page query"]
+  A -.-> X["items()->count() per row: 1 query per row, preventLazyLoading misses it"]
