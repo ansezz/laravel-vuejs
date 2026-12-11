@@ -1,0 +1,11 @@
+flowchart TD
+  A["Product model with Searchable: unchanged"] --> B["SCOUT_DRIVER=meilisearch"]
+  B --> C["index-settings in config/scout.php"]
+  C --> D["php artisan scout:sync-index-settings"]
+  D --> E["php artisan scout:import"]
+  E --> F["Model saved"]
+  F -->|"SCOUT_QUEUE=false"| G["Index task sent during the request"]
+  F -->|"SCOUT_QUEUE=true"| H["Job waits for a queue worker"]
+  H --> G
+  G --> I["Meilisearch applies the task (async)"]
+  I --> J["Search: typos, ranking, filters, facets, highlights"]
