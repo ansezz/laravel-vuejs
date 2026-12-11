@@ -1,0 +1,16 @@
+flowchart TD
+  A["Interval tick"] --> B{"Request options"}
+  B -->|"plain object"| C["Snapshot from setup: old filter"]
+  B -->|"function"| D["Called now: current filter and cursor"]
+  C --> E{"Previous request still running?"}
+  D --> E
+  E -->|"overlap"| F["Send anyway"]
+  E -->|"cancel"| G["Abort the old one in the browser, send"]
+  E -->|"rest"| H["Wait for it, then the full interval"]
+  F --> I["Partial reload: only listed props"]
+  G --> I
+  H --> I
+  I --> J["data in the query string"]
+  J --> K{"preserveUrl?"}
+  K -->|"no"| L["Address bar shows the query"]
+  K -->|"yes"| M["Address bar unchanged"]
