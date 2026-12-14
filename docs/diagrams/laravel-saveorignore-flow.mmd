@@ -1,0 +1,9 @@
+flowchart TD
+  A["new Model, then saveOrIgnore(uniqueBy)"] --> B{"Model already exists?"}
+  B -- "Yes" --> X["LogicException"]
+  B -- "No" --> C["saving, then creating events. Timestamps and UUID set on the model"]
+  C --> D["ONE query: INSERT ... ON CONFLICT (uniqueBy) DO NOTHING RETURNING *"]
+  D --> E{"Row returned?"}
+  E -- "Yes" --> F["id set, exists = true, created and saved fire, return true"]
+  E -- "No, conflict" --> G["Return false. exists = false, id = null, no created or saved"]
+  D -. "conflict on another unique index or NOT NULL" .-> H["Exception, as with save()"]
