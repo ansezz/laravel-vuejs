@@ -1,0 +1,357 @@
+---
+id: 250
+title: "This week in Laravel & Inertia: Rust and Go 0.3, AI SDK 1.6, Reverb 1.15, Dec 14, 2026"
+seoTitle: "This week in Laravel & Inertia: Rust, Go 0.3, AI 1.6, Dec 14"
+excerpt: "Rust and Go 0.3 swap 419 for a 403 header, AI SDK 1.6 stops treating a dropped stream as done, Reverb 1.15 speeds up disconnects, and Laravel 12.77 fixes exclude."
+date: 2026-12-14T08:40:00Z
+snippet: "composer update laravel/ai laravel/framework"
+categories: [laravel]
+tags: [laravel, release, upgrade]
+---
+Five releases landed since the last roundup, and none of them got a post of its own. One of them quietly changes what your Vue code should check when a form goes stale. Another stops a half-finished AI answer from being saved as if it were complete.
+
+This is the quick tour of what slipped past you, and what to do about it on Monday morning.
+
+<TLDR
+  audience="Laravel 12 and 13 developers using the AI SDK or Reverb, and anyone trying the Laravel Rust and Go betas with Inertia and Vue"
+  learn={['What the 0.3 starters change: CSRF failures become a 403 with an X-CSRF-Error header, plus a new database API in Rust and a new user interface in Go', 'Why AI SDK 1.6 throws when a stream ends without its finish event, and the audio and Cloud gateway changes', 'How Reverb 1.15 makes mass disconnects cheap and fixes the empty channels list', 'The two Laravel 12.77 fixes you can test in a minute: exclude rules with dotted keys and a faster strict unique()']}
+  tested="Laravel 12.77.0 · PHP 8.4 · Pest. The exclude and unique() examples were run on 12.74 (failing) and 12.77 (passing). The Reverb, AI SDK, Rust and Go changes come from release notes, pull requests and upgrade guides, and were not run."
+>
+
+- **Rust and Go 0.3** replace the non-standard **419** with a plain **403**, the header `X-CSRF-Error: token-mismatch`, and a typed error you can match. Frontend code that checks for `419` stops working.
+- **AI SDK 1.6** throws when a stream ends before its finish event on the Anthropic, OpenRouter, DeepSeek, Groq, Mistral, Cohere and OpenAI-compatible gateways. Before, you got the partial text as a finished answer.
+- **Reverb 1.15** only unsubscribes a dropping connection from the channels it joined, and returns `{}` instead of `[]` for an empty channels list.
+- **Laravel 12.77** makes `exclude` rules work on array keys that contain a dot or an asterisk, and speeds up `unique(null, true)` on strings.
+
+</TLDR>
+
+## The week at a glance
+
+| Package | Version | Released (UTC) | Should you hurry? |
+|---|---|---|---|
+| `laravel/rust` | 0.3.0 | Dec 8 | Only if you run the beta. It has breaking changes |
+| `laravel/go` | 0.3.0 | Dec 8 | Only if you run the beta. It has breaking changes |
+| `laravel/ai` | 1.6.0 | Dec 8 | **Yes** if you stream, use Anthropic or OpenRouter, or send audio |
+| `laravel/reverb` | 1.15.0 | Dec 8 | **Yes** if many clients connect and drop at once |
+| `laravel/framework` (12.x line) | 12.77.0 | Dec 10 | Soon, if you use `exclude` on wildcard rules |
+
+Laravel 13.46 and 12.76 came out on December 8 too, and have their own post: [Laravel 13.46: the where-operator trap, usingReadPdo() and quieter job errors](/laravel-13-46-where-operator-trap-read-pdo-report-using). Inertia and Inertia Laravel had no new releases this week.
+
+## Rust and Go 0.3: 419 becomes a 403
+
+Both starter apps moved to 0.3 on December 8 and need the matching framework version. Most of the release notes are small ("redesigned welcome page", "each checkout gets its own build directory"). The upgrade guides hold the real story, and the first item matters to anyone with a Vue page in front of it.
+
+### CSRF failures stop using 419
+
+Laravel for PHP answers a stale CSRF token with `419 Page Expired`. Rust and Go 0.3 no longer do. The upgrade guides explain why: 419 is not a standard status, and an IETF draft assigns it to `Purpose Declined`. A missing or mismatched token now gets:
+
+- status **403 Forbidden**
+- the typed error `laravel::http::middleware::TokenMismatch` in Rust, or `middleware.ErrCSRFTokenMismatch` in Go
+- a response header `X-CSRF-Error: token-mismatch`
+
+So a bare "is it a 403?" check is too broad, because policy denials are 403s too. Match the typed error on the server and the header in the browser. Here is the Go version from the guide, for the "send the user back with a message" pattern:
+
+```go title="bootstrap/app.go"
+func renderError(r *web.Request, err error) *web.Response {
+	if errors.Is(err, middleware.ErrCSRFTokenMismatch) && r.Header.Get("X-Inertia") != "" {
+		return web.Back().
+			WithStatus(http.StatusSeeOther).
+			With("status", "The page expired. Please try again.")
+	}
+
+	return nil
+}
+```
+
+And the Rust version:
+
+```rust title="src/app.rs"
+use laravel::http::middleware::TokenMismatch;
+use laravel::prelude::*;
+
+Application::configure()
+    .with_errors(|errors, _| {
+        errors.render(|_: &TokenMismatch, request, _| {
+            if request.header("X-Inertia").is_some() {
+                return Some(
+                    Redirect::back()
+                        .status(303)
+                        .with("status", "The page expired. Please try again."),
+                );
+            }
+
+            None
+        });
+    })
+```
+
+On the frontend, replace any `status === 419` check with the header. A plain `fetch` handler looks like this:
+
+```ts title="resources/js/lib/http.ts"
+const response = await fetch('/posts', { method: 'POST', body })
+
+const expired =
+  response.status === 403 &&
+  response.headers.get('x-csrf-error') === 'token-mismatch' // [!code highlight]
+
+if (expired) {
+  // show "The page expired. Please try again." and reload the form
+}
+```
+
+<Callout type="heads-up" title="This is the Rust and Go frameworks, not Laravel for PHP">
+
+The change is in the 0.3 upgrade guides for the Rust and Go frameworks. Laravel for PHP still uses 419, and the [deploy guide](/deploy-laravel-vue#419-page-expired-after-a-deploy) is still right for it. If you share one Vue codebase between a PHP app and a Go or Rust app, check for both.
+
+</Callout>
+
+### Rust 0.3: one database API, no sqlx
+
+The Rust framework dropped `sqlx` for its own driver layer over `tokio-postgres`, `mysql_async` and `rusqlite`. The dual `Any*` and generic `Connection<DB>` types collapsed into one set under `laravel::db`. The starter's users migration changed with it:
+
+```rust title="database/migrations/0001_01_01_000000_create_users_table.rs"
+use laravel::db::AnyTransaction; // [!code --]
+use laravel::db::Transaction; // [!code ++]
+
+pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> { // [!code --]
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> { // [!code ++]
+    tx.schema().create("users", |table| {
+        table.id();
+        table.string("email").unique();
+    }).await?;
+
+    Ok(())
+}
+```
+
+| Before | After |
+|---|---|
+| `laravel::db::AnyConnection` | `laravel::db::Connection` |
+| `laravel::db::AnyRow` | `laravel::db::Row` |
+| `laravel::db::connection_for::<DB>(name)` | `laravel::db::connection(name)` |
+| `laravel::db::default_connection_for::<DB>()` | `laravel::db::default_connection()` |
+| `laravel::db::sqlx::AssertSqlSafe` | `laravel::db::AssertSqlSafe` |
+
+The guide lists what to search for: `AnyConnection`, `AnyTransaction`, `connection_for`, `db::sqlx` and `sqlx::` across `src/`, `database/` and `tests/`.
+
+### Go 0.3: your user type has a contract now
+
+Authentication no longer reads `ID`, `Password` and friends by field name. Your `User` implements `auth.Authenticatable`, so a missing method stops the build instead of panicking at runtime:
+
+```go title="models/user.go"
+func (u User) AuthIdentifier() string {
+	return strconv.FormatInt(u.ID, 10)
+}
+
+func (u User) AuthPassword() string {
+	return u.Password
+}
+
+func (u User) AuthRememberToken() string {
+	if u.RememberToken == nil {
+		return ""
+	}
+
+	return *u.RememberToken
+}
+```
+
+Keep value receivers, because a pointer receiver does not satisfy the interface. `AuthIdentifier` must return the same text as before, or existing sessions and remember cookies stop matching their users. If you use email verification, also implement `auth.MustVerifyEmail`.
+
+Go 0.3 also **removes maintenance mode**: the `down` and `up` commands, `laravel.IsDownForMaintenance` and `middleware.PreventRequestsDuringMaintenance` are gone. Use your load balancer or host to take an app offline during a deploy.
+
+### Changes in both
+
+| Change | What to check |
+|---|---|
+| Fallback routes handle only `GET` and `HEAD` | A form posted to a URL that does not exist now gets a plain 404, not a 403 from the CSRF middleware |
+| Generated ULIDs are lowercase | Tests and regexes that expect uppercase. In Go, stored uppercase keys still match |
+| Welcome page redesigned | Nothing, unless you edited it |
+
+Rust adds three more: unknown `/api` URIs return a JSON 404, a wrong method on an API route returns a JSON 405, and idle connections close after 75 seconds. If a reverse proxy sits in front, keep `SERVER_IDLE_TIMEOUT` above the proxy's upstream idle timeout. For the background on both betas, read [Laravel Rust, Converse and Agent Kit](/laravel-rust-converse-agent-kit) and [Laravel Go with Vue](/laravel-go-beta-inertia-vue).
+
+## AI SDK 1.6: a dropped stream is no longer a finished answer
+
+Most of 1.6 is gateway fixes. One of them changes behaviour you may be relying on without knowing it.
+
+### Throw when the stream ends early
+
+When a streamed response ended without its finish event (a dropped connection, a proxy or server restart), the Anthropic, OpenAI-compatible, OpenRouter, DeepSeek, Groq, Mistral and Cohere gateways returned the partial text as a **completed step**. The OpenAI gateway already reported this case. Now they follow the same rule: no finish reason, no step, and the loop throws `StreamErrorException` with the message "The provider ended the stream without completing the step." ([#1279](https://github.com/laravel/ai/pull/1279)).
+
+That is the right call, because half a sentence saved as an answer is worse than an error. It also means a code path that never threw before can now throw while you iterate the stream:
+
+```php title="app/Http/Controllers/ChatController.php"
+use Laravel\Ai\Exceptions\StreamErrorException;
+
+$response = $agent->stream($request->string('message'));
+
+try {
+    foreach ($response as $event) {
+        // forward the event to the browser
+    }
+} catch (StreamErrorException $e) {
+    report($e);
+
+    // tell the client the answer was cut off, and do not save the partial text // [!code highlight]
+}
+```
+
+<Callout type="gotcha" title="Check your tests, not just your catch blocks">
+
+The PR had to rewrite five Anthropic tests, because they answered a streamed request with a non-stream JSON body, and the old behaviour accepted that as an empty step. If your own fakes do something similar, they will fail on 1.6.
+
+</Callout>
+
+### Audio on the OpenAI-compatible driver
+
+The `openai-compatible` driver used to throw for any non-image attachment. It now maps audio to Chat Completions `input_audio` parts, the same way the OpenRouter driver does ([#1291](https://github.com/laravel/ai/pull/1291)):
+
+```php title="app/Actions/TranscribeCall.php"
+use Laravel\Ai\Files\Audio;
+
+$response = (new CallTranscriber)->prompt('Transcribe this call.', attachments: [
+    Audio::fromStorage('calls/123.wav', 'recordings'),
+], provider: 'openai-compatible');
+```
+
+Remote audio is downloaded and sent as base64, since `input_audio` takes no URL. The format comes from the MIME type. Cohere shares the mapping code but has no audio input, so it keeps rejecting audio, and documents still throw everywhere.
+
+### The rest of 1.6
+
+| Change | What it does | PR |
+|---|---|---|
+| Laravel Cloud gateway | `Image::fromUrl()` and `Document::fromUrl()` now throw, since the gateway rejects URL sources. Skipped provider tools such as `WebSearch` log a warning. A streamed 4xx keeps the response body in the message | [#1285](https://github.com/laravel/ai/pull/1285) |
+| Ollama | A tool step's thinking is sent back with its tool calls. In the PR's test with qwen3.5:9b, 5 of 7 agent turns finished, against none before | [#1281](https://github.com/laravel/ai/pull/1281) |
+| ElevenLabs | `RemoteAudio` is sent as `source_url`, so the file is not downloaded and uploaded again | [#1284](https://github.com/laravel/ai/pull/1284) |
+| Reranking fake | A fake response that is not a ranking throws a `RuntimeException` that lists what is accepted | [#1286](https://github.com/laravel/ai/pull/1286) |
+| Bedrock | Repeated document names become `report`, `report (2)`, `report (3)` instead of failing the request | [#1270](https://github.com/laravel/ai/pull/1270) |
+| Conversation titles | The generated title is trimmed before it is limited to 100 characters | [#1287](https://github.com/laravel/ai/pull/1287) |
+| Gemini audio | Audio that is already WAV is no longer wrapped in a second WAV header, which sounded like noise at the end | [#1290](https://github.com/laravel/ai/pull/1290) |
+
+<Callout type="heads-up" title="Two behaviour changes to know about">
+
+`Document::fromUrl()` on non-Claude Laravel Cloud models used to fetch the file and now throws `InvalidArgumentException`. Attach the contents instead. And with ElevenLabs, a URL that only your app can reach (a tailnet machine, or a host that only accepts your IP) no longer works, because ElevenLabs fetches it. The PR author offered a follow-up for hosts in `allowed_hosts`.
+
+</Callout>
+
+If you are still on 1.4, read [Laravel AI SDK 1.5](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway) first, and the [roundup from December 7](/this-week-in-laravel-inertia-2026-12-07) for 1.4.3.
+
+## Reverb 1.15: cheap disconnects
+
+Two small PRs, one of them a real scaling fix.
+
+### Unsubscribe only from your own channels
+
+On every disconnect, `unsubscribeFromAll()` looped through **every channel in the app** and called `unsubscribe()` on each one, even channels the connection never joined. Reverb runs on a single event loop, so a wave of disconnects could block the server ([#427](https://github.com/laravel/reverb/pull/427)).
+
+A connection already tracks its own channels (that came with #423). 1.15 uses that list. The PR author measured it with each connection on its own channel plus one of 200 shared channels:
+
+| Connections | Disconnects | Before | After |
+|---|---|---|---|
+| 5,000 | 1,000 | 1.01 s | 0.005 s |
+| 10,000 | 1,000 | 3.45 s | 0.004 s |
+| 30,000 | 5,000 | 48.1 s | 0.025 s |
+
+Those are the author's numbers from one ECS setup, not ours, but the shape is clear: the cost used to grow with the number of connections and now stays flat. If your chat or dashboard drops many clients at once (a deploy, a mobile network blip), this is the release to take.
+
+### An empty channels list is an object
+
+`GET /apps/{app_id}/channels` returned `{"channels":[]}` when nothing was occupied, because PHP encodes an empty array as a JSON array. The Pusher HTTP API says `channels` is always an object, and per the PR, `Pusher::getChannels()` from `pusher/pusher-php-server` threw a `TypeError` on PHP 8 when it got `[]` ([#426](https://github.com/laravel/reverb/pull/426)). Reverb now returns `{}`, matching its other controllers. If you poll channel counts from a health check, that check stops failing on a quiet server.
+
+For the Vue side of Reverb, see [Listen for Laravel events in Vue with Reverb](/laravel-reverb-vue).
+
+## Laravel 12.77: two fixes you can test in a minute
+
+12.77.0 is a 12.x patch. It also backports the short-form `where` operator fix ([#62883](https://github.com/laravel/framework/pull/62883)), which the [13.46 post](/laravel-13-46-where-operator-trap-read-pdo-report-using) explains. The other two changes are new.
+
+### exclude rules and dotted keys
+
+With a wildcard rule, the `exclude` family (`exclude`, `exclude_if`, `exclude_unless`, `exclude_with`, `exclude_without` and `Rule::excludeIf()`) did not remove an attribute when the matched array key contained a `.` or a `*`. The excluded value still showed up in `validated()` and `safe()` ([#62859](https://github.com/laravel/framework/pull/62859)).
+
+```php title="tests/Feature/ExcludeDottedKeyTest.php"
+use Illuminate\Support\Facades\Validator;
+
+it('drops an excluded attribute under a dotted wildcard key', function () {
+    $validated = Validator::make(
+        ['users' => ['a.b' => ['name' => 'n', 'role' => 'admin']]],
+        ['users.*.name' => 'string', 'users.*.role' => 'exclude'],
+    )->validated();
+
+    expect($validated)->toBe(['users' => ['a.b' => ['name' => 'n']]]);
+});
+```
+
+We ran it. On Laravel 12.74.0 it fails, because `role` is still in the result. On 12.77.0 it passes. A second test with a `*` key and `exclude_if` failed and passed the same way.
+
+<Callout type="gotcha" title="This one can leak a field">
+
+If you pass `validated()` to `create()` and rely on `exclude` to keep a field like `role` out, a user-controlled key such as `v1.2` could let it through. Update, and add a test like the one above for any form with user-controlled array keys.
+
+</Callout>
+
+### Faster unique(null, true) on strings
+
+`Collection::unique()` in strict mode now takes a fast path when every item is a string and uses native `array_unique()` ([#57501](https://github.com/laravel/framework/pull/57501)). Mixed collections keep the old path, so `1` and `'1'` stay different. We checked that part, not the speed:
+
+```php
+collect(['5', '10', '5', '3A', '5', '05'])->unique(null, true)->values()->all();
+// ['5', '10', '3A', '05']
+
+collect([1, '1', 1])->unique(null, true)->values()->all();
+// [1, '1']
+```
+
+SKUs, email addresses and file paths are the typical beneficiaries. The PR links a benchmark from its author, and we did not re-run it.
+
+<TryIt title="Try it yourself">
+
+Check which versions you are on, update, then run the exclude test above against your own validation rules:
+
+```bash
+composer show laravel/framework laravel/ai laravel/reverb | grep -E "^(name|versions)"
+composer update laravel/framework laravel/ai laravel/reverb
+php artisan test --filter=Exclude
+```
+
+</TryIt>
+
+## Upgrade notes
+
+- **Laravel 12:** `composer update laravel/framework` to 12.77.0. Re-test forms that use `exclude` on wildcard rules with user-controlled keys.
+- **Laravel AI SDK:** `composer update laravel/ai` to 1.6.x. Catch `StreamErrorException` where you stream, and re-run tests that fake streams. Attach file contents instead of URLs on Laravel Cloud non-Claude models.
+- **Reverb:** `composer update laravel/reverb` to 1.15.0, then restart the server so the new code is running.
+- **Rust and Go starters:** upgrade the framework and the starter together and follow the 0.3 upgrade guide. Search your frontend for `419` and switch to the `X-CSRF-Error` header.
+
+## Recap
+
+- Rust and Go 0.3 answer a CSRF failure with a 403, a typed error and `X-CSRF-Error: token-mismatch`, so frontend `419` checks need to change.
+- Rust 0.3 drops `sqlx` for one `laravel::db` API, and Go 0.3 asks your user type to implement `auth.Authenticatable`.
+- AI SDK 1.6 throws when a stream ends early instead of returning partial text as a finished answer.
+- Reverb 1.15 makes disconnects cheap and returns a JSON object for an empty channels list.
+- Laravel 12.77 fixes `exclude` rules on dotted and asterisk keys and speeds up strict `unique()` on strings.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does Laravel for PHP stop returning 419 too?', a: 'Not in anything released this week. The 403 and X-CSRF-Error change is in the Rust and Go 0.3 upgrade guides. Laravel for PHP still answers a stale CSRF token with 419.' },
+  { q: 'Will AI SDK 1.6 break my streaming chat?', a: 'Only when a stream actually ends early. Then you get a StreamErrorException instead of a truncated answer saved as complete. Catch it, show a retry message, and check that your test fakes send a real stream with a finish event.' },
+  { q: 'Do I need to restart Reverb after updating?', a: 'Yes. Reverb is a long-running process, so it keeps running the old code until you restart it. Clients reconnect on their own.' },
+  { q: 'Is the Laravel 12.77 exclude fix a security fix?', a: 'It is not labelled as one in the release notes, and we found no advisory. It can still leak a field you meant to remove, so treat it as an update-soon release and test your forms.' },
+  { q: 'Should I move a production app to the Rust or Go starter?', a: 'No. Both are betas that ship breaking changes in every minor version. Try them on a side project and keep production on Laravel for PHP.' },
+]} />
+
+## Next steps
+
+- [Laravel 13.46: the where-operator trap, usingReadPdo() and quieter job errors](/laravel-13-46-where-operator-trap-read-pdo-report-using)
+- [Laravel AI SDK 1.5: Open Responses and the Laravel Cloud gateway](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway)
+- [Listen for Laravel events in Vue with Reverb](/laravel-reverb-vue)
+- [Laravel Go is in beta: what it is, and running it with Vue](/laravel-go-beta-inertia-vue)
+- [This week in Laravel & Inertia, Dec 7: AI SDK 1.4.3 and Laravel 12.75](/this-week-in-laravel-inertia-2026-12-07)
+
+## Sources
+
+- [laravel/rust v0.3.0 release](https://github.com/laravel/rust/releases/tag/v0.3.0) and the [laravel-rust upgrade guide](https://github.com/laravel/rust-framework/blob/0.x/docs/upgrade.md)
+- [laravel/go v0.3.0 release](https://github.com/laravel/go/releases/tag/v0.3.0) and the [go.laravel.com upgrade guide](https://github.com/laravel/go-framework/blob/0.x/docs/upgrade.md)
+- [laravel/ai v1.6.0 release notes](https://github.com/laravel/ai/releases/tag/v1.6.0): [#1279](https://github.com/laravel/ai/pull/1279), [#1291](https://github.com/laravel/ai/pull/1291), [#1285](https://github.com/laravel/ai/pull/1285), [#1281](https://github.com/laravel/ai/pull/1281), [#1284](https://github.com/laravel/ai/pull/1284), [#1286](https://github.com/laravel/ai/pull/1286), [#1270](https://github.com/laravel/ai/pull/1270), [#1287](https://github.com/laravel/ai/pull/1287), [#1290](https://github.com/laravel/ai/pull/1290)
+- [laravel/reverb v1.15.0 release notes](https://github.com/laravel/reverb/releases/tag/v1.15.0): [#426](https://github.com/laravel/reverb/pull/426), [#427](https://github.com/laravel/reverb/pull/427)
+- [laravel/framework v12.77.0 release notes](https://github.com/laravel/framework/releases/tag/v12.77.0): [#62859](https://github.com/laravel/framework/pull/62859), [#57501](https://github.com/laravel/framework/pull/57501), [#62883](https://github.com/laravel/framework/pull/62883)
