@@ -1,0 +1,297 @@
+---
+id: 251
+title: "Laravel saveOrIgnore(): insert once, no try/catch"
+seoTitle: "Laravel saveOrIgnore(): idempotent inserts"
+excerpt: "Same webhook twice? saveOrIgnore() inserts the row once and returns false on a duplicate. One query, no exception, plus the MySQL and Postgres traps."
+date: 2026-12-14T10:45:00Z
+snippet: "$event->saveOrIgnore(uniqueBy: ['provider', 'external_id']);"
+categories: [laravel]
+tags: [laravel, php]
+---
+Stripe sends the same webhook twice, a user double-clicks "Join waitlist", a queue retries a job. Your unique index does its job and throws, and now you have a `try/catch` around `save()` and an error in your database logs that is not really an error.
+
+Laravel 13 ships a model method for exactly this, and the docs don't mention it: `saveOrIgnore()`. It inserts the row if it is new and returns `false` if it already exists. One query, no exception.
+
+<TLDR
+  audience="Laravel developers who handle webhooks, retries, double submits, likes, follows or any insert-once row"
+  learn={['What saveOrIgnore() does and the exact SQL it sends', 'How it compares with try/catch, firstOrCreate() and createOrFirst()', 'The model state and events after an ignored insert', 'Why it fails on MySQL and what uniqueBy really controls', 'Why it keeps a PostgreSQL transaction alive when try/catch kills it']}
+  tested="Laravel 13.46.0 · PHP 8.4.23 · SQLite 3.45.2 · PostgreSQL 17.12 · Pest 4.7.8 (15 tests, 42 assertions, 3 runs)"
+>
+
+- `$model->saveOrIgnore(uniqueBy: ['provider', 'external_id'])` sends **one** `INSERT ... ON CONFLICT (...) DO NOTHING RETURNING *`. It returns `true` when the row was inserted and `false` on a duplicate.
+- On `false` the model stays unsaved: `exists` is `false`, `id` is `null`, and only `saving` and `creating` fired. Put side effects in `created`, never in `creating`.
+- It works on **PostgreSQL and SQLite**, and on MariaDB 10.5+ since Laravel 13.46 (without `uniqueBy`). On **MySQL it throws** a `RuntimeException`.
+- `uniqueBy` must match a real unique index. Leave it out and a conflict on *any* unique index is ignored.
+- On PostgreSQL, a caught unique violation aborts the whole transaction. `saveOrIgnore()` does not.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+The Laravel 13.46.0 scratch app on SQLite (in memory) plus a local PostgreSQL 17 server. A `webhook_events` table with a unique `(provider, external_id)` index, a second unique `slug` column and a `status` column with a database default. A model with listeners on `saving`, `creating`, `created` and `saved`. Every scenario logs the SQL, and a Pest suite pins the results. The race test fires 8 PHP processes at PostgreSQL at the same time.
+
+</Callout>
+
+## What saveOrIgnore() is
+
+```php title="app/Http/Controllers/StripeWebhookController.php"
+$event = new WebhookEvent([
+    'provider' => 'stripe',
+    'external_id' => $payload['id'],
+    'payload' => $payload,
+]);
+
+if (! $event->saveOrIgnore(uniqueBy: ['provider', 'external_id'])) {
+    return response()->noContent(); // already handled, say 2xx so Stripe stops retrying
+}
+
+ProcessStripeEvent::dispatch($event);
+```
+
+Here is the SQL that ran on SQLite and PostgreSQL:
+
+```sql
+insert into "webhook_events" ("provider", "external_id", "updated_at", "created_at")
+values (?, ?, ?, ?)
+on conflict ("provider", "external_id") do nothing
+returning *
+```
+
+The database decides, in one statement, whether the row is new. `RETURNING *` hands back the inserted row, so Laravel knows the new `id` without a second query. When nothing comes back, there was a conflict, and the method returns `false`.
+
+It landed in Laravel 13.0.0 ([PR 59026](https://github.com/laravel/framework/pull/59026)), built on the query builder's `insertOrIgnoreReturning()` ([PR 59025](https://github.com/laravel/framework/pull/59025), made `uniqueBy` optional in [PR 59187](https://github.com/laravel/framework/pull/59187)).
+
+## Why most people miss it
+
+It is not in the Eloquent docs. The 13.x pages cover `save()`, `firstOrCreate()`, `createOrFirst()` and `upsert()`, but `saveOrIgnore()` lives only in the framework source and the PR. And most of us learned the try/catch pattern years ago and never looked again.
+
+## The usual way vs saveOrIgnore()
+
+<CodeCompare before="try/catch" after="saveOrIgnore()">
+
+```php title="app/Http/Controllers/StripeWebhookController.php"
+try {
+    $event->save();
+} catch (UniqueConstraintViolationException) {
+    return response()->noContent();
+}
+
+ProcessStripeEvent::dispatch($event);
+```
+
+```php title="app/Http/Controllers/StripeWebhookController.php"
+if (! $event->saveOrIgnore(uniqueBy: ['provider', 'external_id'])) {
+    return response()->noContent();
+}
+
+ProcessStripeEvent::dispatch($event);
+```
+
+</CodeCompare>
+
+Same line count, so why bother? Because the try/catch version makes the database raise an error every time, and on PostgreSQL that error has a nasty side effect (see [the transaction trap](#postgresql-trycatch-kills-the-transaction)).
+
+The other usual suspects:
+
+| Approach | Queries for a new row | On a duplicate | Race safe? |
+|---|---|---|---|
+| `exists()` then `save()` | 2 | Skips, unless two requests race | **No** |
+| `firstOrCreate()` | 2 (SELECT, INSERT) | Returns the existing row | **No**, the INSERT can still throw |
+| `createOrFirst()` | INSERT in a savepoint | Catches the violation, then SELECTs | Yes |
+| try/catch around `save()` | 1 | Database error, you catch it | Yes |
+| `saveOrIgnore()` | **1** | Returns `false`, no error | **Yes** |
+
+We measured the first column with `DB::enableQueryLog()`: `firstOrCreate()` ran 2 queries for a new row, `saveOrIgnore()` ran 1. When you need the existing row back, `createOrFirst()` is still the right tool. When you only need "was this new?", `saveOrIgnore()` is the cheapest answer.
+
+<Diagram name="laravel-saveorignore-flow" alt="Flow of saveOrIgnore. If the model already exists, it throws a LogicException. Otherwise saving and creating fire, and timestamps and UUIDs are set on the model. Then one INSERT ON CONFLICT DO NOTHING RETURNING query runs. If a row comes back, the id is set, exists becomes true, created and saved fire, and it returns true. If no row comes back, it returns false, exists stays false, id stays null, and created and saved never fire. A conflict on another unique index or a NOT NULL violation still throws, as with save()." caption="One query decides. Everything after it depends on whether a row came back." />
+
+## Real-world example: a webhook and a Vue button
+
+The webhook above is the classic. The second classic is a button in Vue that must only count once, however often it is clicked.
+
+```php title="app/Http/Controllers/WaitlistController.php"
+public function store(Request $request, Product $product)
+{
+    $entry = new WaitlistEntry([
+        'user_id' => $request->user()->id,
+        'product_id' => $product->id,
+    ]);
+
+    $joined = $entry->saveOrIgnore(uniqueBy: ['user_id', 'product_id']);
+
+    if ($joined) {
+        $product->increment('waitlist_count');
+    }
+
+    return back()->with('toast', $joined ? 'You are on the list.' : 'You were already on the list.');
+}
+```
+
+```vue title="resources/js/pages/Products/Show.vue"
+<script setup lang="ts">
+import { router } from '@inertiajs/vue3'
+
+const props = defineProps<{ product: { id: number; waitlist_count: number } }>()
+
+const join = () => router.post(`/products/${props.product.id}/waitlist`, {}, { preserveScroll: true })
+</script>
+
+<template>
+  <button type="button" @click="join">Join the waitlist ({{ product.waitlist_count }})</button>
+</template>
+```
+
+Five quick clicks send five requests. One gets `true` and bumps the counter, four get `false` and a friendly toast. The migration needs the matching index, `$table->unique(['user_id', 'product_id'])`, or `uniqueBy` has nothing to point at.
+
+<Callout type="pro-tip" title="It really is race safe">
+
+We started 8 PHP processes at the same moment, each sending the same `INSERT ... ON CONFLICT DO NOTHING RETURNING id` to PostgreSQL. Exactly one got a row back, the other seven got an empty result, and the table had one row. No locks, no retries.
+
+</Callout>
+
+## Gotchas
+
+### It throws on MySQL
+
+The MySQL grammar has no `compileInsertOrIgnoreReturning()`, because MySQL has no `RETURNING`. On a MySQL connection the call fails before it reaches the server:
+
+```text
+RuntimeException: This database engine does not support insert or ignore with returning.
+```
+
+| Database | `saveOrIgnore()` | With `uniqueBy` |
+|---|---|---|
+| PostgreSQL | Works | Works |
+| SQLite (3.35+) | Works | Works |
+| MariaDB 10.5+ | Works since 13.46.0 ([PR 62748](https://github.com/laravel/framework/pull/62748)) | Throws `RuntimeException` |
+| MySQL | Throws `RuntimeException` | Throws |
+| SQL Server | Throws `RuntimeException` | Throws |
+
+On MySQL, keep `createOrFirst()` or the query builder's `insertOrIgnore()` (which returns the affected row count but no model).
+
+### uniqueBy must match a real unique index
+
+`uniqueBy: 'external_id'` on our table, where only `(provider, external_id)` is unique, threw:
+
+```text
+ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+```
+
+PostgreSQL says the same thing in its own words. The columns must be exactly the columns of one unique index.
+
+### No uniqueBy means every unique index
+
+Without `uniqueBy`, Laravel sends a bare `ON CONFLICT DO NOTHING`. We inserted a row with a different `external_id` but a `slug` that was already taken, and `saveOrIgnore()` returned `false`. With `uniqueBy: ['provider', 'external_id']` the same insert threw `UniqueConstraintViolationException` instead.
+
+That is usually what you want: ignore only the duplicate you expect, and let any other conflict scream. Always pass `uniqueBy` where your database supports it.
+
+### An ignored model is a half-built model
+
+After `false`, the model is not what it looks like:
+
+| After an ignored insert | Value |
+|---|---|
+| `$model->exists` | `false` |
+| `$model->id` | `null` |
+| `$model->wasRecentlyCreated` | `false` |
+| `$model->created_at` | **Set**, the timestamps were stamped before the query |
+| UUID key (with `HasUuids`) | **Set** to a fresh UUID that is not in the table |
+| `$model->isDirty()` | `true` |
+| Events fired | `saving`, `creating` (not `created`, `saved`) |
+
+So don't send the welcome email in a `creating` listener, because it runs for the duplicate too. Use `created`. And to get the existing row, query it: `WebhookEvent::where(...)->first()`. Calling `save()` on the same instance would try the insert again and throw.
+
+### Database defaults are not loaded
+
+The query says `RETURNING *`, but Laravel only copies the primary key from the result. Our `status` column has a database default of `pending`. After a successful `saveOrIgnore()`, `$event->status` was `null` and `$event->fresh()->status` was `pending`. That matches `save()`, so set defaults in `$attributes` on the model if you need them in memory.
+
+### Three smaller ones
+
+- On an existing model it throws `LogicException: Cannot use saveOrIgnore on an existing model.` It is insert only.
+- NOT NULL and foreign key violations still throw. Only unique conflicts are ignored.
+- On PostgreSQL an ignored insert still uses up a sequence value. Our rows got ids 1 and 3: the duplicate burned 2. Never rely on gap-free ids anyway.
+
+## PostgreSQL: try/catch kills the transaction
+
+This is the gotcha that makes `saveOrIgnore()` more than sugar. On PostgreSQL, any error inside a transaction marks the whole transaction as failed, even if PHP catches it.
+
+```php title="app/Actions/RecordEvent.php"
+DB::transaction(function () {
+    try {
+        (new WebhookEvent([...]))->save(); // duplicate
+    } catch (UniqueConstraintViolationException) {
+        // "already processed, carry on"
+    }
+
+    WebhookEvent::count(); // [!code highlight]
+});
+```
+
+The highlighted line failed with:
+
+```text
+SQLSTATE[25P02]: In failed sql transaction: current transaction is aborted,
+commands ignored until end of transaction block
+```
+
+The same block with `saveOrIgnore()` instead of try/catch ran to the end and returned the count. `ON CONFLICT DO NOTHING` is not an error, so the transaction never breaks. (`createOrFirst()` dodges this with a savepoint. `saveOrIgnore()` doesn't need one.)
+
+<TryIt title="Try it yourself">
+
+```php
+// php artisan tinker, on SQLite or PostgreSQL, with a unique index on (provider, external_id)
+DB::enableQueryLog();
+
+$a = new WebhookEvent(['provider' => 'stripe', 'external_id' => 'evt_1']);
+$a->saveOrIgnore(uniqueBy: ['provider', 'external_id']); // true, $a->id is set
+
+$b = new WebhookEvent(['provider' => 'stripe', 'external_id' => 'evt_1']);
+$b->saveOrIgnore(uniqueBy: ['provider', 'external_id']); // false, $b->exists is false
+
+DB::getQueryLog(); // two INSERT ... ON CONFLICT DO NOTHING RETURNING *, no SELECT
+```
+
+</TryIt>
+
+## How useful is this?
+
+| | Score |
+|---|---|
+| Time saved per use | ★★★★☆ Replaces a try/catch or a SELECT-then-INSERT with one honest return value |
+| How often you'll reach for it | ★★★★☆ Webhooks, retries, likes, follows, waitlists, "seen" flags, anything insert once |
+| Risk if misused | ★★★☆☆ Throws on MySQL, and a `creating` listener runs even for the duplicate |
+| **Overall** | **4 / 5**: on PostgreSQL or SQLite, the cleanest idempotent insert Laravel has |
+
+## Recap
+
+- `saveOrIgnore(uniqueBy: [...])` = one `INSERT ... ON CONFLICT DO NOTHING RETURNING *`. `true` means inserted, `false` means duplicate.
+- PostgreSQL and SQLite only, plus MariaDB without `uniqueBy` since 13.46. MySQL throws.
+- Pass `uniqueBy` and match it to a real unique index, so other conflicts still throw.
+- After `false` the model is unsaved but has timestamps (and a UUID). Side effects belong in `created`.
+- On PostgreSQL it keeps your transaction alive where a caught exception would abort it.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'What does saveOrIgnore() return?', a: 'true when the row was inserted, false when a unique conflict meant nothing was inserted. Other errors, like NOT NULL violations, still throw.' },
+  { q: 'Does saveOrIgnore() work on MySQL?', a: 'No. MySQL has no RETURNING, so Laravel throws "This database engine does not support insert or ignore with returning." Use createOrFirst() or the query builder insertOrIgnore() there. MariaDB 10.5+ works since Laravel 13.46 without uniqueBy.' },
+  { q: 'How is saveOrIgnore() different from createOrFirst()?', a: 'createOrFirst() tries the insert inside a savepoint and, on a conflict, selects and returns the existing row. saveOrIgnore() runs one statement and only tells you whether the row was new. Use createOrFirst() when you need the existing model.' },
+  { q: 'Do model events fire on a duplicate?', a: 'saving and creating fire before the query, so they run for duplicates too. created and saved fire only when the row was really inserted.' },
+  { q: 'Is saveOrIgnore() safe when two requests race?', a: 'Yes. The database resolves the conflict inside one INSERT. In our test, 8 concurrent processes sent the same insert to PostgreSQL and exactly one got a row back.' },
+]} />
+
+## Next steps
+
+- [incrementOrCreate()](/laravel-incrementorcreate-counters-vue), when the row should exist once and count up
+- [incrementEach()](/laravel-incrementeach-decrementeach), several counters in one atomic `UPDATE`
+- [Unique jobs](/laravel-unique-jobs-until-processing), the queue side of "only once"
+
+## Sources
+
+- [PR 59026: add saveOrIgnore to Eloquent models](https://github.com/laravel/framework/pull/59026) (Laravel 13.0.0)
+- [PR 59025: insertOrIgnoreReturning on the query builder](https://github.com/laravel/framework/pull/59025) and [PR 59187: optional uniqueBy](https://github.com/laravel/framework/pull/59187)
+- [PR 62748: insertOrIgnoreReturning on MariaDB](https://github.com/laravel/framework/pull/62748) (Laravel 13.46.0)
+- [Laravel 13 source: Model::saveOrIgnore](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Eloquent/Model.php)
+- [Laravel docs: Eloquent, inserting and updating models](https://laravel.com/docs/13.x/eloquent#inserting-and-updating-models)
+- [PostgreSQL docs: INSERT, ON CONFLICT clause](https://www.postgresql.org/docs/current/sql-insert.html#SQL-ON-CONFLICT)
+- [SQLite docs: UPSERT](https://www.sqlite.org/lang_upsert.html)
