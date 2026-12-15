@@ -1,0 +1,285 @@
+---
+id: 252
+title: "Laravel #[WithoutRelations]: keep loaded relations out of queued jobs"
+seoTitle: "Laravel #[WithoutRelations] for queued jobs"
+excerpt: "Dispatch a job with a model that has relations loaded? The worker re-fetches them in full and forgets your constraints. #[WithoutRelations] stops that."
+date: 2026-12-15T20:30:00Z
+snippet: "#[WithoutRelations]"
+categories: [laravel]
+tags: [laravel, php]
+---
+You load a podcast with its comments to render a page, then dispatch a job with that same podcast. Nothing looks wrong. But the job you queued now carries the names of those relations, and when a worker picks it up, it loads every comment again, even if you only loaded the approved ones.
+
+Laravel has a small attribute for this, `#[WithoutRelations]`, plus the `withoutRelations()` method it is built on. Both tell the queue: store the model, not its relations.
+
+<TLDR
+  audience="Laravel developers who dispatch jobs or events with Eloquent models that already have relations loaded"
+  learn={['What a queued job really stores for a model with loaded relations', 'Why the worker re-fetches relations in full and drops your constraints', 'withoutRelations(), withoutRelation() and the #[WithoutRelations] attribute, per property or per class', 'How collections, plain arrays and queued listeners behave', 'The one case where relations really do bloat the payload']}
+  tested="Laravel 13.46.0 · PHP 8.4.23 · SQLite 3.45.2 · database queue · Pest 4.7.8 (22 tests, 78 assertions, 3 runs)"
+>
+
+- A job stores a model as a `ModelIdentifier`: class, id, connection and the **names** of its loaded relations. Not the related rows. With 200 comments loaded, our payload grew by only 38 bytes.
+- On the worker, those relations are loaded again **in full**. We loaded 180 approved comments before dispatch, and the job saw all 200.
+- `#[WithoutRelations]` on a promoted property, or on the whole job class, leaves the relation names out. So does `$podcast->withoutRelations()` in the constructor.
+- Collections restore a relation only when **every** model in the collection has it loaded. `$collection->map->withoutRelations()` drops them.
+- The real payload bloat: models inside a **plain array**, or an event **without** `SerializesModels`, are serialized in full, relations included. Our 250 comments turned a 769-byte payload into 394,777 bytes.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+A Laravel 13.46.0 scratch app on SQLite, with the `database` queue so every payload lands in the `jobs` table where we can read it. A podcast with 200 comments (180 approved) and a host, plus two more podcasts for the collection tests. Jobs run with `php artisan queue:work --once`, and we log the SQL the worker runs. A Pest suite pins every result.
+
+</Callout>
+
+## What a queued job stores for a model
+
+When you dispatch a job, Laravel serializes it. Thanks to the `SerializesModels` trait (included in `Queueable`), a model property is not stored as the whole model. It becomes a `ModelIdentifier`:
+
+```php title="app/Jobs/PublishPodcast.php"
+class PublishPodcast implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Podcast $podcast) {}
+}
+```
+
+Here is what landed in the `jobs` table for a podcast with `comments` and `host` loaded:
+
+```text
+O:10:"PublishPodcast":1:{s:7:"podcast";O:45:"Illuminate\Contracts\Database\ModelIdentifier":5:{
+  s:5:"class";s:7:"Podcast";
+  s:2:"id";i:1;
+  s:9:"relations";a:2:{i:0;s:8:"comments";i:1;s:4:"host";}
+  s:10:"connection";s:6:"sqlite";
+  ...
+}}
+```
+
+Only the relation **names** are stored. None of the 200 comment bodies were in the payload, and it went from 706 bytes (nothing loaded) to 744 bytes (200 comments and the host loaded). For a single model property, loaded relations barely change the payload size.
+
+Nested relations are stored as dotted names. With `comments.podcast` loaded, the list was `['comments', 'comments.podcast']`.
+
+## What the worker does with those names
+
+The worker re-reads the model by id, then eager loads each named relation. And it loads them with no memory of what you did before dispatch.
+
+```php title="app/Http/Controllers/PodcastController.php"
+$podcast = Podcast::find($id);
+$podcast->load(['comments' => fn ($q) => $q->where('approved', true)]); // 180 comments
+
+PublishPodcast::dispatch($podcast);
+```
+
+```php title="app/Jobs/PublishPodcast.php"
+public function handle(): void
+{
+    $this->podcast->comments->count(); // 200, not 180
+}
+```
+
+The SQL on the worker shows why:
+
+```sql
+select * from "podcasts" where "podcasts"."id" = ? limit 1
+select * from "comments" where "comments"."podcast_id" in (1)
+```
+
+The `approved` filter is gone. The queue docs say the same: relations "will be retrieved in their entirety", and any constraint applied before the job was queued "will not be applied" on the worker.
+
+There is an upside: the data is fresh. We deleted 50 comments between dispatch and processing, and the job saw 150. The job sees the database as it is **now**, not as it was when you dispatched.
+
+<Diagram name="laravel-withoutrelations-flow" alt="Flow of a queued job that holds a model with loaded relations. Without WithoutRelations, the payload is a ModelIdentifier with class, id and relation names, and the worker re-reads the model and eager loads each named relation in full, so constraints applied before dispatch are lost. With WithoutRelations on the class or property, or after calling withoutRelations(), the payload holds only class and id, and the worker re-reads the model only, leaving the job to load what it needs." caption="Relation names in the payload mean extra queries on the worker, with your constraints dropped." />
+
+## The fix: leave the relations out
+
+### withoutRelations() on the model
+
+`withoutRelations()` returns a **clone** of the model with no loaded relations, so the original keeps its relations for the rest of the request.
+
+<CodeCompare before="Relations travel with the job" after="withoutRelations()">
+
+```php title="app/Jobs/PublishPodcast.php"
+public function __construct(public Podcast $podcast) {}
+```
+
+```php title="app/Jobs/PublishPodcast.php"
+public function __construct(Podcast $podcast)
+{
+    $this->podcast = $podcast->withoutRelations(); // [!code highlight]
+}
+```
+
+</CodeCompare>
+
+If you need one relation on the worker but not another, `withoutRelation('comments')` drops just that one. In our test the stored list went from `['comments', 'host']` to `['host']`.
+
+### #[WithoutRelations] on a promoted property
+
+With constructor property promotion there is no constructor body to call a method in, so Laravel gives you an attribute:
+
+```php title="app/Jobs/PublishPodcast.php"
+use Illuminate\Queue\Attributes\WithoutRelations;
+
+public function __construct(
+    #[WithoutRelations] // [!code highlight]
+    public Podcast $podcast,
+    public Host $host,
+) {}
+```
+
+Only `$podcast` loses its relations. In our test the host, loaded with its podcasts, kept `['podcasts']` in the payload.
+
+### #[WithoutRelations] on the class
+
+Put it on the class and every model property is stored without relations:
+
+```php title="app/Jobs/PublishPodcast.php"
+use App\Models\Host;
+use App\Models\Podcast;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\WithoutRelations;
+
+#[WithoutRelations] // [!code highlight]
+class PublishPodcast implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(
+        public Podcast $podcast,
+        public Host $host,
+    ) {}
+}
+```
+
+Both properties were stored with an empty relation list, and the worker ran just two queries: one for the podcast, one for the host. The attribute is also inherited: a child class of an abstract job with `#[WithoutRelations]` got the same treatment.
+
+| Approach | Scope | Stored relations for our podcast |
+|---|---|---|
+| Nothing | none | `['comments', 'host']` |
+| `$podcast->withoutRelations()` | that model | `[]` |
+| `$podcast->withoutRelation('comments')` | one relation | `['host']` |
+| `#[WithoutRelations]` on a property | that property | `[]` for it, others unchanged |
+| `#[WithoutRelations]` on the class | every model property, child classes too | `[]` |
+
+<Callout type="tip" title="The job loads what it needs">
+
+Dropping relations does not stop the job from using them. It just means the job decides: `$this->podcast->load(['comments' => fn ($q) => $q->where('approved', true)])` inside `handle()` gives you the approved comments, with your constraint intact.
+
+</Callout>
+
+## Collections, arrays and queued listeners
+
+### Collections of models
+
+A collection of models is stored as one `ModelIdentifier` with a list of ids. Its relation list is the **intersection** of the relations loaded on every model.
+
+- All 3 podcasts loaded with `comments`: the payload listed `['comments']`, and the worker restored comments on all 3.
+- Only 2 of the 3 had `comments` loaded: the payload listed nothing, and no comments were restored.
+
+So a collection *can* bring relations along, as long as every model has them. To be sure they stay out, map over it:
+
+```php
+PublishPodcasts::dispatch($podcasts->map->withoutRelations());
+```
+
+The payload then listed no relations, and the worker restored none.
+
+### Plain arrays are the real payload trap
+
+`SerializesModels` only converts a property when the property itself is a model or an Eloquent collection. A plain PHP array of models is serialized as is, and every loaded relation goes in with it.
+
+```php
+public function __construct(public array $podcasts) {} // models serialized in full
+```
+
+| Same 3 podcasts, 250 comments loaded | Payload size | Comment bodies in payload? |
+|---|---|---|
+| Eloquent collection | 769 bytes | No |
+| Plain array | **394,777 bytes** | **Yes** |
+
+And because the array carries a snapshot, the worker saw the dispatch-time comments even after we deleted them. Pass an Eloquent collection, or call `withoutRelations()` on each model, instead of a plain array.
+
+### Queued listeners
+
+A queued listener is wrapped in `CallQueuedListener`, which stores the event. If the event uses `SerializesModels` (the default event stub does), its model becomes a `ModelIdentifier` and the attribute works on the event's property too:
+
+```php title="app/Events/PodcastPublished.php"
+class PodcastPublished
+{
+    use Dispatchable, SerializesModels;
+
+    public function __construct(
+        #[WithoutRelations] // [!code highlight]
+        public Podcast $podcast,
+    ) {}
+}
+```
+
+Without the attribute, our queued listener received the podcast with all 200 comments restored. With it, the comments were not loaded.
+
+If the event does **not** use `SerializesModels`, the whole model is serialized with its relations: 316,889 bytes against 1,633 bytes with the trait, comment bodies included. The listener then gets the dispatch-time snapshot. Keep `SerializesModels` on events that carry models.
+
+## Gotchas
+
+- **Deleted models fail the job.** If the model is deleted before the worker runs, restoring it throws `ModelNotFoundException` and the job lands in `failed_jobs`. `WithoutRelations` does not change that. Use `$deleteWhenMissingModels = true` if that should be silent.
+- **The sync driver serializes too.** `sync` builds a payload and restores it like any other driver, so relations are re-fetched there as well. Don't assume local behaviour differs.
+- **Constraints are never stored.** Even without the attribute, a filtered relation comes back unfiltered. If the job needs a subset, filter inside `handle()`.
+- **Fresh, not frozen.** Re-fetched relations reflect the database at processing time. If the job must act on the state at dispatch time, pass the values it needs as plain properties.
+
+<TryIt title="Try it yourself">
+
+```php
+// php artisan tinker, with QUEUE_CONNECTION=database
+$podcast = Podcast::with('comments')->first();
+
+PublishPodcast::dispatch($podcast);
+DB::table('jobs')->latest('id')->value('payload'); // contains "relations" with "comments"
+
+PublishPodcast::dispatch($podcast->withoutRelations());
+DB::table('jobs')->latest('id')->value('payload'); // "relations" is empty
+```
+
+</TryIt>
+
+## How useful is this?
+
+| | Score |
+|---|---|
+| Time saved per use | ★★★☆☆ One attribute, but the win is correctness and fewer queries, not less typing |
+| How often you'll reach for it | ★★★★☆ Any job or queued listener that receives a model loaded for a page or API response |
+| Risk if misused | ★★☆☆☆ Low: the job just has to load what it needs itself |
+| **Overall** | **4 / 5**: a cheap habit that stops jobs from silently working on different data than you loaded |
+
+## Recap
+
+- Jobs store relation **names**, not relation data, for model and Eloquent collection properties.
+- The worker re-fetches those relations in full, drops earlier constraints and sees fresh data.
+- `withoutRelations()`, `withoutRelation()`, and `#[WithoutRelations]` on a property or the class keep the names out of the payload.
+- Collections restore a relation only if every model has it loaded. `map->withoutRelations()` drops them.
+- Plain arrays of models and events without `SerializesModels` serialize relations in full, and payloads get huge.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does #[WithoutRelations] make my job payload smaller?', a: 'For a single model, barely: only the relation names are removed, 38 bytes in our test with 200 comments loaded. The bigger wins are fewer queries on the worker and no surprise re-fetch of relations you had filtered. Payloads do get huge when models sit in a plain array or an event without SerializesModels.' },
+  { q: 'Why does my queued job see all comments when I only loaded the approved ones?', a: 'The payload stores the relation name, not the query. The worker eager loads the relation again with no constraints, so it gets every related row. Re-apply the filter inside handle().' },
+  { q: 'What is the difference between WithoutRelations on a property and on the class?', a: 'On a promoted property it affects only that property. On the class it affects every model property, and child classes inherit it.' },
+  { q: 'Does WithoutRelations work for queued listeners?', a: 'Yes, if the event uses SerializesModels. Put the attribute on the event property or the event class.' },
+  { q: 'Are relations restored for a collection of models?', a: 'Yes, when every model in the collection has that relation loaded. If one model lacks it, no model gets it restored. Use map->withoutRelations() to drop them.' },
+]} />
+
+## Next steps
+
+- [Unique jobs](/laravel-unique-jobs-until-processing), another queue detail that is easy to get wrong
+- [Debounced jobs](/laravel-debounced-jobs-debouncefor), for jobs that should wait for the last dispatch
+- [Context and request ids in queued jobs](/laravel-context-request-id-logs-queued-jobs), what else travels with a job
+
+## Sources
+
+- [Laravel docs: Queues, Queued Relationships](https://laravel.com/docs/13.x/queues#handling-relationships)
+- [PR 47989: add the WithoutRelations attribute for model serialization](https://github.com/laravel/framework/pull/47989) (Laravel 10.x)
+- [PR 48068: WithoutRelations on the whole class](https://github.com/laravel/framework/pull/48068) (Laravel 10.x)
+- [Laravel source: SerializesModels](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/SerializesModels.php) and [SerializesAndRestoresModelIdentifiers](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/SerializesAndRestoresModelIdentifiers.php)

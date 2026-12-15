@@ -1,0 +1,7 @@
+flowchart TD
+  A["Job or event holds a model with loaded relations"] --> B{"#[WithoutRelations] on the class or property, or withoutRelations() called?"}
+  B -- "No" --> C["Payload: ModelIdentifier with class, id and relation names"]
+  B -- "Yes" --> D["Payload: ModelIdentifier with class and id only"]
+  C --> E["Worker re-reads the model, then eager loads each named relation in full"]
+  D --> F["Worker re-reads the model only. The job loads what it needs"]
+  E -. "Constraints applied before dispatch are gone" .-> G["Job sees all related rows, fresh from the database"]
