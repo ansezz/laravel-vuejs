@@ -1,0 +1,7 @@
+flowchart TD
+  A["Request A and request B both bind the product: stock 1"] --> B["Request B sells the last item and commits: stock 0"]
+  B --> C{"Request A, inside DB::transaction()"}
+  C -- "Checks its bound copy" --> D["Sees stock 1, decrements"]
+  D --> E["Row ends at -1: sold twice"]
+  C -- "Calls refreshForUpdate() first" --> F["select ... for update re-reads the row, waiting if B still holds it"]
+  F --> G["Sees stock 0, answers 409 sold out"]

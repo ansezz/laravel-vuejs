@@ -1,0 +1,207 @@
+---
+id: 253
+title: "Laravel refreshForUpdate(): lock the model you already have"
+seoTitle: "Laravel refreshForUpdate(): lock a route-bound model"
+excerpt: "Route model binding reads your model before the transaction starts. refreshForUpdate() re-reads it with a row lock, so stock checks stop selling the last item twice."
+date: 2026-12-17T09:00:00Z
+snippet: "$product->refreshForUpdate()"
+categories: [laravel]
+tags: [laravel, php]
+---
+Route model binding hands you a ready `$product` before your controller even starts. You open a transaction, check `$product->stock`, decrement it, done. But that stock number was read **before** the transaction, with no lock, and another buyer may have taken the last mug in between.
+
+Laravel 13.27 added a one-call fix: `refreshForUpdate()`. It re-reads the model you already have, with a `FOR UPDATE` row lock, right inside the transaction.
+
+<TLDR
+  audience="Laravel developers who check stock, balances or seats on a route-bound model before updating it"
+  learn={['Why a route-bound model is stale inside your transaction', 'How refreshForUpdate() re-reads and locks the same instance', 'What it does to unsaved changes, loaded relations, scopes and deleted rows', 'Which databases really lock (PostgreSQL and MySQL yes, SQLite no)']}
+  tested="Laravel 13.46.0 · PHP 8.4.23 · PostgreSQL 17.12 · SQLite 3.45.2 · Pest 4.7.8 (17 tests, 47 assertions, 3 runs)"
+>
+
+- Route model binding loads the model **before** your `DB::transaction()`. Checking `$product->stock` inside the transaction checks an old, unlocked value. In our lab, that sold the last item twice: stock ended at **-1**.
+- Call `$product->refreshForUpdate()` as the first line of the transaction. It runs `select ... for update` on that row and refills the **same** instance.
+- On PostgreSQL, a second buyer holding the row made our request wait about **1 second**, then it saw stock 0 and answered "sold out".
+- It locks only the model's own row. Loaded relations are reloaded **without** a lock, and on SQLite there is no row lock at all.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+A Laravel 13.46.0 scratch app with a Pest suite. The HTTP tests run on SQLite with real route model binding. The lock tests run on a local PostgreSQL 17.12, with a second database session (and a second PHP process for the race) playing the other buyer. MySQL, MariaDB and SQL Server were **not** run: for those we only checked the SQL Laravel compiles.
+
+</Callout>
+
+## The bug: your model was read before the transaction
+
+Here is the checkout you have probably written. Nothing looks wrong:
+
+```php title="app/Http/Controllers/BuyController.php"
+public function __invoke(Product $product)
+{
+    return DB::transaction(function () use ($product) {
+        if ($product->stock < 1) {
+            return response()->json(['error' => 'sold out'], 409);
+        }
+
+        $product->decrement('stock');
+
+        return response()->json(['stock' => $product->stock]);
+    });
+}
+```
+
+The `Product` was loaded by route model binding, in middleware, before the closure ran. The transaction does not re-read it. So when two people hit "buy" on the last mug:
+
+1. Request A binds the product: stock 1.
+2. Request B binds the product: stock 1, then sells it. Stock is now 0.
+3. Request A opens its transaction, checks its **own copy** (still 1), and decrements.
+
+In our lab that left the row at **-1**, on SQLite and on PostgreSQL. The transaction was fine. The data it checked was not.
+
+<Diagram name="laravel-refreshforupdate-flow" alt="Two requests buy the last item. Both load the product through route model binding with stock 1. Without refreshForUpdate, request A checks its stale copy inside the transaction, sees 1 and decrements after request B already sold it, so stock ends at -1. With refreshForUpdate, request A re-reads the row with FOR UPDATE inside the transaction, waits until request B commits, then sees stock 0 and answers sold out." caption="The check is only as fresh as the read it is based on." />
+
+## The fix: refreshForUpdate() as the first line
+
+<CodeCompare before="Checks a stale copy" after="Re-reads with a row lock">
+
+```php title="app/Http/Controllers/BuyController.php"
+return DB::transaction(function () use ($product) {
+    if ($product->stock < 1) {
+        return response()->json(['error' => 'sold out'], 409);
+    }
+
+    $product->decrement('stock');
+});
+```
+
+```php title="app/Http/Controllers/BuyController.php"
+return DB::transaction(function () use ($product) {
+    $product->refreshForUpdate(); // [!code highlight]
+
+    if ($product->stock < 1) {
+        return response()->json(['error' => 'sold out'], 409);
+    }
+
+    $product->decrement('stock');
+});
+```
+
+</CodeCompare>
+
+On PostgreSQL the call runs exactly this:
+
+```sql
+select * from "rfu_products" where "id" = ? limit 1 for update
+```
+
+Then it copies the fresh attributes into `$product` and returns the same object, so you can chain it. With the fix, our HTTP test got a **409 sold out** and the stock stayed at 0.
+
+### What the lock does on PostgreSQL
+
+We held a `refreshForUpdate()` inside an open transaction and tried things from a second session (with a 500 ms lock timeout):
+
+| Second session runs | While A holds the lock | After A commits |
+|---|---|---|
+| `update ... set stock = 0` | blocked | goes through |
+| `select ... for update` | blocked | goes through |
+| plain `select stock ...` | goes through (reads 1) | goes through |
+
+Then the real race. A second PHP process locked the row, sold the last item and held its transaction for one second. Our request, with a model bound at stock 1, called `refreshForUpdate()`, **waited 1,001 ms**, then read stock 0 and returned "sold out". No overselling.
+
+<Callout type="gotcha" title="No transaction, no lock">
+
+Outside a transaction, each statement commits on its own, so the lock is released the moment the select finishes. We checked: right after a bare `refreshForUpdate()`, another session updated the row without waiting. Always call it inside `DB::transaction()`.
+
+</Callout>
+
+## What it does to your model
+
+It is `refresh()` with `lockForUpdate()` added to the query. That means it shares all of `refresh()`'s habits, and we pinned each one in a test:
+
+- **Same instance.** It returns `$this`, so every other reference to that model sees the fresh values too.
+- **Unsaved changes are thrown away.** We set `stock = 99` without saving. After the call, stock was back to the database value and `isDirty()` was false.
+- **Global scopes are ignored.** A soft-deleted product still reloaded (and stayed `trashed()`).
+- **Deleted row?** It throws `ModelNotFoundException`. In a controller, that becomes a 404, which is usually what you want.
+- **Never saved?** On a `new Product` it does nothing and runs no query.
+- **Loaded relations are reloaded, but not locked.** With `variants` loaded, it ran two queries, and only the first had `for update`. Another session updated a variant row with no wait.
+
+<Callout type="pro-tip" title="Lock the rows you check">
+
+If your check reads a relation (say, the stock of a variant), lock **that** row too: `$product->variants()->whereKey($id)->lockForUpdate()->first()`. `refreshForUpdate()` only covers the model's own row.
+
+</Callout>
+
+## refreshForUpdate() vs the other ways to re-read
+
+| Call | Runs a query | Locks the row | Updates your `$product` |
+|---|---|---|---|
+| `$product->refresh()` | yes | no | yes |
+| `$product->fresh()` | yes | no | no, returns a new model |
+| `Product::lockForUpdate()->find($product->id)` | yes | yes | no, returns a new model |
+| `$product->refreshForUpdate()` | yes | yes | **yes** |
+
+Before 13.27 you wrote the third line and had to remember to use the new variable. In our test, the old `$product` still said stock 1 after it. With `refreshForUpdate()` there is only one object, so there is nothing stale left to read by mistake.
+
+## Which databases really lock
+
+The lock clause comes from your database's query grammar:
+
+| Driver | SQL Laravel adds | Real row lock? |
+|---|---|---|
+| PostgreSQL | `for update` | yes, tested |
+| MySQL / MariaDB (InnoDB) | `for update` | yes, SQL checked, not run |
+| SQL Server | `with(rowlock,updlock,holdlock)` | SQL checked, not run |
+| SQLite | nothing | no row locks: it re-reads only |
+
+<Callout type="heads-up" title="Green tests on SQLite prove less">
+
+SQLite drops the lock clause, so on SQLite `refreshForUpdate()` is just `refresh()`. It still fixes the stale read in a single-process test, but it can't show you what happens under real concurrency. If production runs PostgreSQL or MySQL, run your race tests there.
+
+</Callout>
+
+Two habits keep locks cheap: lock as late as possible (first line of the transaction, not before a slow API call), and when you lock several rows, lock them in the same order everywhere, so two requests don't wait on each other forever.
+
+<TryIt title="Try it yourself">
+
+Open two terminals with `php artisan tinker` on a PostgreSQL or MySQL app. In the first:
+
+```php
+DB::beginTransaction();
+$p = App\Models\Product::first()->refreshForUpdate();
+```
+
+In the second, run `AppModelsProduct::first()->decrement('stock');` and watch it hang. Back in the first, run `DB::commit();` and the second one finishes.
+
+</TryIt>
+
+## Recap
+
+- A route-bound model is read before your transaction, without a lock. Don't base a stock or balance check on it.
+- Put `$model->refreshForUpdate()` on the first line of the transaction. It re-reads with `FOR UPDATE` and refills the same instance.
+- It discards unsaved changes, ignores global scopes, throws on a deleted row and reloads relations without locking them.
+- Real locks on PostgreSQL, MySQL and MariaDB. None on SQLite, and none outside a transaction.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'When was refreshForUpdate() added to Laravel?', a: 'In Laravel 13.27.0, released in August 2026 (pull request 61247). It is a method on every Eloquent model.' },
+  { q: 'Does refreshForUpdate() work without a transaction?', a: 'It runs, but the lock is released as soon as the select finishes, so it protects nothing. Call it inside DB::transaction().' },
+  { q: 'Does refreshForUpdate() lock the loaded relations?', a: 'No. It reloads loaded relations, but only the query for the model itself has FOR UPDATE. Lock related rows yourself with lockForUpdate().' },
+  { q: 'Does refreshForUpdate() lock anything on SQLite?', a: 'No. The SQLite grammar drops the lock clause, so it behaves like refresh(). Test concurrency on PostgreSQL or MySQL.' },
+  { q: 'Is refreshForUpdate() better than atomic decrements?', a: 'They solve different problems. A conditional update like where stock > 0 then decrement is one statement and needs no lock. Use refreshForUpdate() when you must read the row, run PHP logic, then write.' },
+]} />
+
+## Next steps
+
+- [Laravel 13.44: lockForNoKeyUpdate()](/laravel-13-44-form-request-model-no-key-lock), a lighter PostgreSQL row lock and alerts for long transactions
+- [Laravel incrementEach()](/laravel-incrementeach-decrementeach), several counters in one UPDATE
+- [Cache::lock() owner tokens](/laravel-cache-lock-owner-refresh-queued-job-vue), when the thing to lock is not a row
+- [Laravel docs: Refreshing Models](https://laravel.com/docs/13.x/eloquent#refreshing-models)
+
+## Sources
+
+- [Laravel docs: Eloquent, Refreshing Models](https://laravel.com/docs/13.x/eloquent#refreshing-models)
+- [Laravel docs: Queries, Pessimistic Locking](https://laravel.com/docs/13.x/queries#pessimistic-locking)
+- [PR 61247: add refreshForUpdate() to Eloquent models](https://github.com/laravel/framework/pull/61247)
+- [Laravel v13.27.0 release](https://github.com/laravel/framework/releases/tag/v13.27.0)
+- [Laravel source: Model::refreshForUpdate()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Eloquent/Model.php)
