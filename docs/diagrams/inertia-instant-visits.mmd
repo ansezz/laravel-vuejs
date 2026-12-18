@@ -1,0 +1,10 @@
+flowchart TD
+  A["Click: Link or router.visit with component"] --> B["Swap now: target component, target URL,<br/>shared props or your pageProps"]
+  B --> C["Request runs in the background"]
+  C --> D{"Server response"}
+  D -->|"Inertia page"| E["Real props fill in,<br/>same component instance,<br/>history entry replaced"]
+  D -->|"redirect to another page"| E
+  D -->|"validation error: back"| F["Back to the form page<br/>with errors"]
+  D -->|"404 / 500 HTML"| G["Error dialog on top.<br/>Placeholder stays, even after closing"]
+  D -->|"network error"| H["Placeholder stays"]
+  D -->|"Inertia error page (404)"| I["Your error page replaces the placeholder"]

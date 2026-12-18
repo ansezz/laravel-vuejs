@@ -1,0 +1,235 @@
+---
+id: 255
+title: "Inertia instant visits: show the next page before the server answers"
+seoTitle: "Inertia Instant Visits: component and pageProps in Vue"
+excerpt: "Add component to a Link and Inertia swaps to the target page right away, while the request runs. We timed it in Chromium and checked what breaks on errors, redirects and forms."
+date: 2026-12-18T16:45:00Z
+snippet: "<Link href=\"/posts/1\" component=\"Posts/Show\">"
+categories: [vuejs, laravel]
+tags: [inertia, vuejs, laravel]
+---
+You click a post in your list. The server takes two seconds. For those two seconds the user stares at the old page and wonders if the click worked.
+
+Inertia 3 has a quiet fix for this: **instant visits** ([PR #2907](https://github.com/inertiajs/inertia/pull/2907)). Tell the link which component the target page uses, and Inertia renders that page right away, while the request runs in the background. We built a small Laravel + Inertia + Vue app, slowed the server down on purpose, and drove it with Playwright in headless Chromium to see exactly what shows up, and when.
+
+<TLDR
+  audience="Laravel + Inertia + Vue developers whose page changes feel slow because the UI waits for the server"
+  learn={['How component turns a Link, router.visit() or Form into an instant visit', 'What the intermediate page gets: shared props, pageProps objects and pageProps callbacks', 'What happens when the server redirects, returns a validation error, a 404, a 500 or nothing at all', 'Why a failed instant visit leaves the placeholder on screen, and how to recover', 'How the instant flag works with Wayfinder route objects']}
+  tested="Laravel 13.46.0 · inertia-laravel 3.8.0 · @inertiajs/vue3 3.12.0 · Vue 3.5.47 · Vite 8.4.2 · PHP 8.4 · Chrome 157 via Playwright (timings: median of 7 runs)"
+>
+
+- Add `component="Posts/Show"` to a `<Link>`, or `component: 'Posts/Show'` to `router.visit()`. The target page appeared a median **11 ms** after the click. A plain link showed it after **2,153 ms**, once the server (slowed to 2 s) answered.
+- The intermediate page only gets **shared props**. Page props like `post` are `undefined` until the response arrives, so guard them with optional chaining or a skeleton.
+- `pageProps` fills those gaps. An **object** replaces everything, shared props included (`auth` was `undefined` mid-visit). A **callback** receives the current props and the shared props, so you can spread the shared ones back in.
+- Failures are not rolled back. After an HTML 404 or 500, or a network error, the placeholder stayed on screen, even after closing the error dialog.
+- A `<Form component="...">` swaps on submit. If validation fails, Inertia goes back to the form and shows the errors.
+
+</TLDR>
+
+<Callout type="heads-up" title="How we tested">
+
+A home page lists 3 posts. Each `/posts/{id}` route sleeps 2 seconds before answering, and query flags make it return an HTML 404, an HTML 500, an Inertia `NotFound` page with status 404, or a redirect to the dashboard. `HandleInertiaRequests::share()` shares `auth`, `appName` and a `plans` once prop. Playwright clicked links and buttons, sampled the DOM every 25 ms, and recorded Inertia's router events. Vue adapter only.
+
+</Callout>
+
+## Before and after: one attribute
+
+```vue title="resources/js/Pages/Home.vue"
+<Link href="/posts/1">Read post</Link> <!-- [!code --] -->
+<Link href="/posts/1" component="Posts/Show">Read post</Link> <!-- [!code ++] -->
+```
+
+The programmatic form takes the same option:
+
+```ts
+import { router } from '@inertiajs/vue3'
+
+router.visit('/posts/1', { component: 'Posts/Show' })
+```
+
+Here is what the page showed, measured from the click to the first frame with the new page:
+
+| Visit | New page visible after (median) | Real post title visible after (median) |
+|---|---|---|
+| Plain `<Link>` | 2,153 ms | 2,153 ms |
+| `<Link component="Posts/Show">` | 11 ms | 2,144 ms |
+
+The data does not arrive any sooner. The difference is that the user sees the next page's layout immediately instead of a frozen list.
+
+<Diagram
+  name="inertia-instant-visits"
+  alt="Lifecycle of an instant visit. A click on a Link or router.visit with a component makes Inertia swap right away to the target component at the target URL, with shared props or your pageProps. The request then runs in the background. When the server returns an Inertia page or redirects to another page, the real props fill in, the component instance stays the same and the history entry is replaced. A validation error redirects back to the form page with the errors. An HTML 404 or 500 opens the error dialog, and the placeholder stays even after closing it. A network error also leaves the placeholder. An Inertia error page, such as a 404 rendered with Inertia, replaces the placeholder."
+  caption="Swap first, then let the response decide what replaces the placeholder."
+/>
+
+## What the intermediate page receives
+
+Right after the swap, our `Posts/Show` page had these props: `errors`, `auth` and `appName`. Nothing else. The page-specific `post` and `related` were `undefined`, so the title showed our fallback "(no title yet)".
+
+```vue title="resources/js/Pages/Posts/Show.vue"
+<script setup lang="ts">
+defineProps<{
+  post?: { id: number; title: string; body: string }
+  related?: { id: number; title: string }[]
+}>()
+</script>
+
+<template>
+  <h1>{{ post?.title ?? 'Loading…' }}</h1> <!-- [!code highlight] -->
+  <p v-if="post">{{ post.body }}</p>
+  <div v-else class="skeleton" aria-busy="true"></div>
+</template>
+```
+
+Shared props come from `HandleInertiaRequests::share()`. The Laravel adapter lists their keys in a `sharedProps` field of the page object, and Inertia copies those props from the current page to the intermediate one.
+
+Three more things changed at the same moment:
+
+- **The URL.** The address bar showed `/posts/1` immediately, not when the response arrived.
+- **History.** The visit added one history entry. The response then replaced that entry instead of adding another, so one Back press returned to the list.
+- **Flash.** Flash data from the previous page is cleared. After saving settings, `page.flash` held `{"toast":"Settings saved"}`. 400 ms into an instant visit to the dashboard it was `{}`.
+
+<Callout type="tip" title="Local state survives the response">
+
+We typed "typed while waiting" into an input on the placeholder page. When the real props arrived, the text was still there and the component had mounted only once. Inertia keeps the component instance and fills in the props.
+
+</Callout>
+
+## pageProps: fill in placeholders
+
+`pageProps` gives the intermediate page props you already have, or placeholder values.
+
+### An object replaces everything
+
+```vue
+<Link
+  href="/posts/2"
+  component="Posts/Show"
+  :page-props="{ post: { id: 2, title: posts[1].title, body: '' } }"
+>
+  Second post
+</Link>
+```
+
+The title "Second post" showed immediately, taken from the list on the home page. But the intermediate props were only `post` and `errors`. `auth` and `appName` were `undefined` until the server answered. When you pass an object, shared props are not carried over.
+
+### A callback keeps shared props
+
+```ts
+router.visit('/posts/2', {
+  component: 'Posts/Show',
+  pageProps: (currentProps, sharedProps) => {
+    const post = currentProps.posts.find((p) => p.id === 2)
+    return { ...sharedProps, post: { ...post, body: '' } }
+  },
+})
+```
+
+The callback receives the current page's props and the shared props. In our run, `sharedProps` held `errors`, `auth` and `appName`. With `...sharedProps` spread in, the placeholder showed the post title from the list **and** the user's name. Without the spread, `auth` was `undefined` again.
+
+| Intermediate props | Page props | Shared props (`auth`, `appName`) |
+|---|---|---|
+| No `pageProps` | `undefined` | Present |
+| `pageProps` object | Your values | `undefined` |
+| Callback without `...sharedProps` | Your values | `undefined` |
+| Callback with `...sharedProps` | Your values | Present |
+
+### Once props survive all of these
+
+Our shared `plans` prop is wrapped in `Inertia::once()`. It stayed on screen mid-visit in every case, including the object form that dropped `auth`. Inertia keeps remembered once props on the placeholder page ([PR #3221](https://github.com/inertiajs/inertia/pull/3221), and [#3356](https://github.com/inertiajs/inertia/pull/3356) for once props that are also shared). The background request sent `X-Inertia-Except-Once-Props: plans`, so the server did not send `plans` again.
+
+## When the server answers: redirects and validation
+
+Most of the time the response is the real page, and its props fill in. Other responses behave differently.
+
+**Redirect to another page.** `/posts/1?redirect=1` redirected to the dashboard. The placeholder `Posts/Show` showed first, then the dashboard replaced it once the redirected request finished. The plain visit went straight from home to the dashboard.
+
+**Form submit with a redirect.** We submitted `<Form action="/settings-instant" method="post" component="Dashboard">`. The dashboard appeared immediately, but the address bar showed `/settings-instant`, the form's action URL. After the redirect it changed to `/dashboard`.
+
+**Validation error.** Our invalid form used `component="Dashboard"` too. The dashboard flashed on screen, then Inertia followed the redirect back to settings and showed "The name field is required." The user sees a wrong page for the length of the request, so only use `component` on forms when success leads to that component.
+
+<Callout type="gotcha" title="Instant visits do not make the server faster">
+
+Deferred props still load after the page. Our `comments` prop, wrapped in `Inertia::defer()`, showed its fallback during the placeholder and loaded after the main response, just like a normal visit.
+
+</Callout>
+
+## When the server fails: no automatic rollback
+
+This is the part to plan for. We triggered each failure on an instant visit:
+
+| Failure | Plain visit | Instant visit |
+|---|---|---|
+| HTML 404 | Stays on home, error dialog opens | Stays on placeholder `Posts/Show` at `/posts/1?fail=404`, error dialog opens |
+| HTML 500 | Stays on home, error dialog opens | Stays on placeholder, error dialog opens |
+| Network error | Stays on home | Stays on placeholder at `/posts/1` |
+| Inertia `NotFound` page (404) | Shows `NotFound` | Placeholder, then `NotFound` replaces it |
+
+After an HTML 404 we closed the dialog with Escape. The URL was still `/posts/1?fail=404` and the empty placeholder was still on screen. Inertia does not restore the previous page.
+
+Two ways to handle it:
+
+- Render errors as Inertia pages on the server, for example with `Inertia::render('NotFound', ...)` and a 404 status. In our test that page replaced the placeholder.
+- Listen for failures on the client and navigate back yourself:
+
+```ts
+import { router } from '@inertiajs/vue3'
+
+router.on('networkError', () => {
+  router.visit('/')
+})
+```
+
+That listener is a pattern, not something we ran in the lab. Test it with your own error pages.
+
+## Interrupted visits and wrong names
+
+- **Another click during the wait.** We started an instant visit to a 3-second post, then visited the dashboard 800 ms later. The first request was interrupted, and the dashboard loaded normally.
+- **A second instant visit.** Clicking another post mid-wait swapped straight to the new placeholder, and the late response from the first post never appeared.
+- **Back during the wait.** Pressing Back 800 ms into a 3-second instant visit returned to the home page, and the post never showed.
+- **A misspelled component.** `component: 'Posts/DoesNotExist'` threw `Cannot read properties of undefined (reading 'default')`, sent no request and stayed on the home page. The name must match a file your `resolve` can find, the same name the server returns.
+
+## Wayfinder: the instant flag
+
+With Wayfinder, route helpers can return an object that carries the component name. Then `<Link :href="show(1)" instant>` is enough, and an explicit `component` always wins. We did not install Wayfinder, but we passed the same shape of object by hand:
+
+| Link | At 400 ms |
+|---|---|
+| `href="/posts/1" instant` (string) | Still home: a normal visit |
+| `:href="{ url: '/posts/1', method: 'get', component: 'Posts/Show' }" instant` | `Posts/Show` |
+| Same object with `component: { admin: ..., user: ... }` | Still home, console error suggesting `withComponent()` |
+
+The `instant` flag only does something when the href is a route object with a component. On a plain string href it is silently ignored.
+
+## Recap
+
+- `component` on a `<Link>`, `router.visit()` or `<Form>` renders the target page immediately: 11 ms instead of 2,153 ms in our lab.
+- The placeholder gets shared props only. Use `pageProps` for placeholders, and the callback form with `...sharedProps` to keep shared props.
+- Once props are kept on the placeholder.
+- Errors are not rolled back. Render Inertia error pages, or navigate away on failure.
+- On forms, the placeholder is the component you name, even when validation sends the user back.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Which Inertia version added instant visits?', a: 'Inertia 3.0, in PR #2907. We tested @inertiajs/vue3 3.12.0.' },
+  { q: 'Is an instant visit the same as a client-side visit?', a: 'No. A client-side visit changes the page without a server request. An instant visit still makes the full request and fills in the real props when it arrives.' },
+  { q: 'Why is auth undefined during my instant visit?', a: 'You probably passed pageProps as an object. An object replaces all intermediate props, shared ones included. Use a callback and spread ...sharedProps.' },
+  { q: 'Does Inertia go back to the previous page if an instant visit fails?', a: 'No. In our tests an HTML 404 or 500 and a network error left the placeholder page on screen, even after closing the error dialog.' },
+  { q: 'Why does the instant prop on my Link do nothing?', a: 'instant reads the component from a Wayfinder route object. With a plain string href there is no component to read, so the visit is a normal one. Use the component prop instead.' },
+]} />
+
+## Next steps
+
+- [Inertia deferred props in Vue](/inertia-deferred-props-vue), load slow props after the page
+- [Inertia once props in Vue](/inertia-once-props-vue), props the client remembers between visits
+- [Optimistic updates and useHttp in Inertia 3](/inertia-3-optimistic-updates-usehttp), update the current page before the server answers
+- [Inertia docs: instant visits](https://laravel.com/inertia/docs/3.x/instant-visits)
+
+## Sources
+
+- [Inertia docs: instant visits](https://laravel.com/inertia/docs/3.x/instant-visits)
+- [PR #2907: Instant visits](https://github.com/inertiajs/inertia/pull/2907)
+- [PR #3221: Preserve once props during instant visits](https://github.com/inertiajs/inertia/pull/3221)
+- [PR #3356: Keep shared once props on instant visits](https://github.com/inertiajs/inertia/pull/3356)
+- [PR #3134: Instant visit, only preserve scroll behavior on instant visit](https://github.com/inertiajs/inertia/pull/3134)
