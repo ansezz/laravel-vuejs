@@ -1,0 +1,233 @@
+---
+id: 254
+title: "Inertia 3.12: retry failed infinite scroll loads, and Dates back in GET queries"
+seoTitle: "Inertia 3.12: InfiniteScroll retry and Date query fixes"
+excerpt: "Inertia 3.12 lets InfiniteScroll slots show a retry button after a failed page, and stops dropping Date values from GET query strings. Tested in Vue."
+date: 2026-12-18T08:30:00Z
+snippet: "<template #next=\"{ loading, failed, fetch }\">"
+categories: [vuejs, laravel]
+tags: [inertia, vuejs, laravel, release]
+---
+
+You filter a list with `router.get('/events', { from: new Date() })`, and the date never reaches the server. Or your infinite list stops loading after one bad request, and nothing tells the user why. Inertia **3.12.0** fixes both, adds a React-only helper for custom app shells, and ships a handful of smaller fixes worth knowing about.
+
+<TLDR
+  audience="Laravel + Vue developers on Inertia 3 (with a note for React users)"
+  learn={['How `failed` and `fetch` add a retry button to `<InfiniteScroll>`', 'Why `Date` values vanished from GET visits in 3.x, and that they are back', 'The React-only `renderPage()` helper for custom `App` children', 'Which fixes change behaviour: title callback, optimistic updates, prefetch, anchors']}
+  tested="Laravel 13.46 · inertia-laravel 3.8.0 · @inertiajs/vue3 3.11.0 and 3.12.0 · @inertiajs/react 3.12.0 (types and source) · Vue 3.5 · Vite 8.4 · PHP 8.4 · Chromium"
+>
+
+- **`<InfiniteScroll>`** now exposes `failed` on the `previous` and `next` slots, plus `failedPrevious` and `failedNext` on every slot. Pair it with the existing `fetch` to render a retry button.
+- **`Date` values** in GET visits are serialized with `toISOString()` again, including dates nested in objects and arrays. In 3.11 they were silently dropped.
+- **React only:** the `children` callback of the React `App` now receives `renderPage()`, which renders the page with its persistent layouts and `setLayoutProps()`.
+- Also fixed: the `title` callback gets the decoded title, optimistic props no longer leak to another page, `cacheFor` longer than 24.8 days works, non-ASCII anchors scroll, and Vue `<Form set-defaults-on-success>` no longer throws after navigating away.
+
+</TLDR>
+
+## What's in 3.12 at a glance
+
+Inertia 3.12.0 was published on December 17, 2026 at 21:54 UTC. It is a client release; `inertiajs/inertia-laravel` stays at 3.8.0.
+
+| Change | PR | Who it affects |
+|---|---|---|
+| `failed`, `failedPrevious`, `failedNext` on `<InfiniteScroll>` slots | [#3454](https://github.com/inertiajs/inertia/pull/3454) | Vue, React, Svelte |
+| `Date` values kept in GET query strings | [#3399](https://github.com/inertiajs/inertia/pull/3399) | All adapters |
+| `renderPage()` in the React `App` children callback | [#3420](https://github.com/inertiajs/inertia/pull/3420) | React only |
+| `title` callback receives the decoded title | [#3444](https://github.com/inertiajs/inertia/pull/3444) | All adapters, behaviour change for HTML entities |
+| Optimistic props stay on their page | [#3447](https://github.com/inertiajs/inertia/pull/3447) | All adapters |
+| Prefetch `cacheFor` over 24.8 days | [#3395](https://github.com/inertiajs/inertia/pull/3395) | All adapters |
+| Anchors with non-ASCII ids | [#3381](https://github.com/inertiajs/inertia/pull/3381) | All adapters |
+| Vue/Svelte `<Form>` `getFormData` guard | [#3408](https://github.com/inertiajs/inertia/pull/3408) | Vue 3, Svelte |
+
+<Callout type="heads-up" title="How we tested">
+
+We ran the same Laravel 13.46 + Vue lab twice, once with `@inertiajs/vue3` 3.11.0 and once with 3.12.0, and drove it with Playwright in Chromium. For the React `renderPage()` API we read the 3.12.0 types and built source; we did not run a React app.
+
+</Callout>
+
+## InfiniteScroll: show a retry button when a page fails
+
+Before 3.12, a failed "load more" request left `<InfiniteScroll>` silent. The trigger only tries again after it leaves the viewport and comes back. If the trigger stays in view, for example with a short list or when the user is already at the bottom, the list just stops.
+
+Now the `previous` and `next` slots get a `failed` prop:
+
+```vue title="resources/js/pages/users/index.vue"
+<script setup lang="ts">
+import { InfiniteScroll } from '@inertiajs/vue3'
+
+defineProps<{ users: { data: { id: number; name: string }[] } }>()
+</script>
+
+<template>
+  <InfiniteScroll data="users">
+    <div v-for="user in users.data" :key="user.id">{{ user.name }}</div>
+
+    <template #next="{ loading, failed, fetch }">
+      <p v-if="loading">Loading more users...</p>
+      <button v-else-if="failed" @click="fetch">
+        Couldn't load more users. Retry
+      </button>
+    </template>
+  </InfiniteScroll>
+</template>
+```
+
+Network errors and HTTP error responses count as failures. Cancelled requests don't. `failedPrevious` and `failedNext` are available on every slot, like `loadingPrevious` and `loadingNext`, so a custom trigger element outside the `next` slot can use them too.
+
+In our lab the list had 60 users, 10 per page, and we made the request for page 2 fail:
+
+| | 3.11.0 | 3.12.0 |
+|---|---|---|
+| Page 2 returns HTTP 500 | 10 items, no message, scrolling away and back did not retry | Retry button shown, click loads 20 items |
+| Page 2 request fails on the network | 10 items, stuck | Retry button shown, click loads 20 items |
+| Retry while the server still fails | n/a | Button stays, still 10 items |
+| After a successful retry | n/a | Automatic loading resumes: scrolling loaded page 3 (30 items) |
+
+<Callout type="gotcha" title="The error dialog can cover your retry button">
+
+When page 2 returned **HTTP 500**, Inertia also opened its error dialog (`dialog#inertia-error-dialog`) on top of the page, and it blocked clicks on the retry button until we closed it. A **network** failure did not open the dialog. If you want your own retry UI for server errors, handle the `httpException` event and return `false` to stop the default dialog.
+
+</Callout>
+
+## Date values are back in GET query strings
+
+Since Inertia 3 replaced its query string library, `Date` values disappeared from GET visits:
+
+```ts
+router.get('/events', { from: new Date('2026-01-02T03:04:05Z') })
+// 2.x:    /events?from=2026-01-02T03%3A04%3A05.000Z
+// 3.11.0: /events
+// 3.12.0: /events?from=2026-01-02T03%3A04%3A05.000Z
+```
+
+The query builder treated a `Date` like a plain object and walked its keys. A `Date` has no enumerable keys, so the whole parameter was dropped. Dates nested in objects or arrays were dropped the same way. POST visits that send `FormData` were never affected, because that path already used `toISOString()`.
+
+We sent one GET visit with a top-level date, a date inside an object, and a date inside an array:
+
+```ts title="resources/js/pages/search.vue (lab)"
+router.get('/search', {
+  from: new Date('2026-01-02T03:04:05Z'),
+  filter: { until: new Date('2026-02-03T00:00:00Z'), tags: ['a'] },
+  days: [new Date('2026-03-04T00:00:00Z')],
+  q: 'laravel',
+})
+```
+
+| Query string the server received | |
+|---|---|
+| 3.11.0 | `filter[tags][]=a&q=laravel` |
+| 3.12.0 | `from=2026-01-02T03%3A04%3A05.000Z&filter[until]=2026-02-03T00%3A00%3A00.000Z&filter[tags][]=a&days[]=2026-03-04T00%3A00%3A00.000Z&q=laravel` |
+
+On 3.11 the server saw no `from`, no `filter[until]` and no `days[]`, and no error anywhere. If a date filter "sometimes" looked ignored in your 3.x app, this is probably why.
+
+## React only: renderPage() in the App children callback
+
+This one is for React apps. In Vue, layouts are handled by the Vue adapter, and there is no equivalent callback.
+
+When you pass a `children` callback to the React `App`, you render the page yourself. Rendering `<Component {...props} />` drops the page's persistent layouts, and rebuilding the layouts by hand misses the props pages set with `setLayoutProps()`, because the adapter keeps those in a private store. So adding something next to every page, like a toaster, meant giving up layouts or their dynamic props.
+
+3.12 passes `renderPage` to the callback. It renders the page exactly as `App` does without a callback, layouts and layout props included:
+
+```jsx title="resources/js/app.jsx (React)"
+<App {...props}>
+  {({ renderPage }) => (
+    <>
+      {renderPage()}
+      <Toaster />
+    </>
+  )}
+</App>
+```
+
+The `Component`, `props` and `key` arguments are unchanged, so existing callbacks keep working. In the 3.12.0 types, `renderPage` is typed as `() => ReactNode`.
+
+## Smaller fixes worth knowing
+
+### The title callback gets plain text now
+
+Before 3.12, the `title` callback of `createInertiaApp()` received the HTML-escaped title, and its return value was inserted as HTML. In our lab, `<Head title="Tom & Jerry's" />` arrived as `Tom &amp; Jerry&#39;s` on 3.11.0, and as `Tom & Jerry's` on 3.12.0. So comparing, trimming or prefixing titles as plain strings now works.
+
+<Callout type="gotcha" title="HTML entities in the returned title">
+
+If your callback returns HTML entities such as `&middot;` or `&ndash;`, they are now shown literally. In our lab, a callback returning `Lab &middot; Co` displayed `Lab · Co` on 3.11.0 and `Lab &middot; Co` on 3.12.0. Use the actual characters instead.
+
+</Callout>
+
+### Optimistic props stay on their page
+
+On 3.11.0, if you navigated away while an optimistic update was pending, the new page could receive the pending optimistic values. In our lab we marked a task as done on `/tasks` with `router.optimistic()`, then clicked through to `/other` before the 1.5 s request finished. On 3.11.0, `/other` rendered the task from `/tasks`. On 3.12.0, `/other` rendered its own task. Partial reloads and hash-only changes on the same page keep their optimistic values.
+
+### Prefetch cacheFor longer than 24.8 days
+
+Browsers store timer delays as a 32-bit integer, so a delay above about 24.8 days fired almost immediately. A `cacheFor: '30d'` prefetch was removed from the cache about 1 ms after it arrived. In our lab, after prefetching `/prefetch-b` with `cacheFor: '30d'`, visiting it made a second request on 3.11.0 and used the cached response on 3.12.0.
+
+### Other fixes
+
+- **Non-ASCII anchors** such as `#café` scrolled to the top instead of the element, because the hash is percent-encoded. In our lab, opening `/anchors#caf%C3%A9` stayed at scroll position 0 on 3.11.0 and scrolled to the section (3118 px) on 3.12.0.
+- **Vue `<Form set-defaults-on-success>`** threw `TypeError: Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'` when the submit navigated away, such as a login that redirects. Users didn't see it, but it failed tests that record page errors. Our lab login reproduced it on 3.11.0 and was clean on 3.12.0.
+- **Encrypted history:** when an unreadable history entry reloads to the same page, the URL is now updated, so Back and Forward no longer land on the protected URL ([#3446](https://github.com/inertiajs/inertia/pull/3446)).
+- **`<InfiniteScroll>`** no longer errors in Vue when it unmounts right after a page load ([#3419](https://github.com/inertiajs/inertia/pull/3419)).
+- **SSR:** relative and empty `<Link>` hrefs are kept as written ([#3453](https://github.com/inertiajs/inertia/pull/3453)), and lazy page modules are warmed up in the dev server ([#3421](https://github.com/inertiajs/inertia/pull/3421), [#3427](https://github.com/inertiajs/inertia/pull/3427)).
+- Svelte and React specific fixes: `preserveEqualProps` stability in Svelte, Svelte links after an href change, React form dirtiness from custom controls, and React `Head` fragments during SSR.
+
+## Upgrade notes
+
+```bash
+npm install @inertiajs/vue3@^3.12
+```
+
+There are no breaking API changes. Check two things after upgrading:
+
+1. If your `title` callback returns HTML entities, replace them with the characters.
+2. If you relied on the 3.x behaviour of dropping `Date` objects, your URLs now contain ISO date strings again.
+
+<TryIt title="Try it yourself">
+
+In a 3.x app, open the browser console on any Inertia page and run a GET visit with a date, then read the URL:
+
+```ts
+import { router } from '@inertiajs/vue3'
+
+router.get(window.location.pathname, { from: new Date('2026-01-02T03:04:05Z') })
+// 3.11: the URL has no ?from=...
+// 3.12: ?from=2026-01-02T03%3A04%3A05.000Z
+```
+
+</TryIt>
+
+## Recap
+
+- `<InfiniteScroll>` slots can now show a failed state and retry with `fetch`. Watch out for the error dialog on HTTP errors.
+- `Date` values are serialized into GET query strings again, including nested ones.
+- React apps can use `renderPage()` in the `App` children callback to keep layouts and layout props.
+- The `title` callback now works with plain text, and optimistic props no longer leak between pages.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Do I need to update inertia-laravel for Inertia 3.12?', a: 'No. 3.12.0 is a client release. The latest inertia-laravel is 3.8.0, and it works with it.' },
+  { q: 'Is renderPage() available in Vue?', a: 'No. It is passed to the children callback of the React App component. Vue handles layouts through its own adapter.' },
+  { q: 'Which failures set failed on InfiniteScroll?', a: 'Network errors and HTTP error responses. Cancelled requests do not count as failures.' },
+  { q: 'Why did my date filter stop working after upgrading to Inertia 3?', a: 'Before 3.12, the 3.x query builder dropped Date values from GET visits. Upgrade to 3.12, or send an ISO string yourself.' },
+  { q: 'Does the InfiniteScroll retry button work for server errors?', a: 'Yes, the failed state is set. But an HTTP error response also opens the default Inertia error dialog, which covers the page until it is closed, unless you handle the httpException event.' },
+]} />
+
+## Next steps
+
+- [Inertia infinite scroll in Vue](/inertia-infinite-scroll-vue)
+- [Optimistic updates and useHttp in Inertia 3](/inertia-3-optimistic-updates-usehttp)
+- [Inertia document titles in Vue](/inertia-vue-document-title)
+- [Inertia persistent layouts in Vue](/inertia-vue-persistent-layout)
+
+## Sources
+
+- [Inertia v3.12.0 release](https://github.com/inertiajs/inertia/releases/tag/v3.12.0)
+- [Changelog v3.11.0...v3.12.0](https://github.com/inertiajs/inertia/compare/v3.11.0...v3.12.0)
+- [PR #3454: Expose failed requests to InfiniteScroll slots](https://github.com/inertiajs/inertia/pull/3454)
+- [PR #3399: Keep Date values in GET query strings](https://github.com/inertiajs/inertia/pull/3399)
+- [PR #3420: Pass renderPage to the children callback of the React App](https://github.com/inertiajs/inertia/pull/3420)
+- [PR #3444: Pass the decoded title to the title callback](https://github.com/inertiajs/inertia/pull/3444)
+- [PR #3447: Don't carry optimistic props over to another page](https://github.com/inertiajs/inertia/pull/3447)
+- [PR #3395: Keep prefetched responses cached when cacheFor is longer than 24.8 days](https://github.com/inertiajs/inertia/pull/3395)
+- [PR #3381: Scroll to anchors whose id contains non-ASCII characters](https://github.com/inertiajs/inertia/pull/3381)
+- [PR #3408: Guard Vue and Svelte Form getFormData](https://github.com/inertiajs/inertia/pull/3408)
