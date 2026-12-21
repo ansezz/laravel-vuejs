@@ -1,0 +1,152 @@
+---
+id: 260
+title: "This week in Laravel & Inertia: Laravel 13.47–13.48, Boost 2.11.2, Rust & Go 0.4, Dec 21, 2026"
+seoTitle: "This week in Laravel: 13.47–13.48, Boost 2.11, Rust & Go 0.4"
+excerpt: "Six releases rounded up: Laravel 13.47–13.48 (Bus::assertBatchedJob, 404 route fix, eager loading), Boost 2.11.2, Rust & Go 0.4 SSR, and Roster 1.1.1."
+date: 2026-12-21T21:10:00Z
+snippet: "composer update laravel/framework laravel/boost"
+categories: [laravel]
+tags: [laravel, release, upgrade]
+---
+
+Six ecosystem releases landed over the past week without standalone posts of their own: two Laravel 13 framework point releases (`v13.47.0` and `v13.48.0`), `laravel/boost v2.11.2`, the `v0.4.0` starter bumps for Laravel Rust and Laravel Go, and a `bun.lock` parsing fix in `laravel/roster v1.1.1`.
+
+Meanwhile, the bigger headline releases from the same window got their own deep dives: [Laravel AI SDK 1.7](/laravel-ai-sdk-1-7-cloud-embeddings-cache-messages) (Laravel Cloud embeddings & Clef 2 decisions, `#[CacheMessages]`, queued remote audio) and [Inertia 3.12](/inertia-3-12-infinite-scroll-retry-date-query). Here is everything else worth knowing before you run `composer update`.
+
+<TLDR
+  audience="Laravel 13 developers, teams using Boost for AI coding guidelines, and anyone tracking the Laravel Rust and Go starters"
+  learn={[
+    'What Laravel 13.47.0 adds for tests and queues (Bus::assertBatchedJob, conditionable MailFake, FailOnException for notifications, UniqueJobSkipped for listeners)',
+    'Why Laravel 13.48.0 matters if you use route:cache or cached Eloquent collections with automatic eager loading',
+    'What Boost 2.11.2 brings: log channels in read-log-entries, Laravel 13 guidelines, safer SSL checks, and hex binary query values',
+    'What changed in the Rust 0.4, Go 0.4, and Roster 1.1.1 releases'
+  ]}
+  applies="Laravel 13.47–13.48 · laravel/boost 2.11.2 · laravel/rust 0.4.0 · laravel/go 0.4.0 · laravel/roster 1.1.1"
+>
+
+- **Laravel `v13.47.0`** adds `Bus::assertBatchedJob()` (`#62950`), makes `MailFake` conditionable (`#62861`), fixes `FailOnException` serialization on queued notifications (`#62957`), dispatches `UniqueJobSkipped` for queued listeners (`#62864`), and speeds up MariaDB introspection + large-array validation.
+- **Laravel `v13.48.0`** fixes a route-cache bug that returned a HEAD-only **405** instead of **404** on dot-segment paths (`#62980`) and restores automatic eager loading on unserialized Eloquent collections (`#62970`).
+- **Boost `v2.11.2`** adds log-channel support to `read-log-entries` (`#1115`), ships Laravel 13 guidelines (`#1123`) and `AGENTS.md` (`#1119`), restricts SSL-verify skipping to local `.test` URLs (`#1118`), and formats binary query columns as hex (`#1120`).
+- **Rust & Go `v0.4.0`** bundle production Inertia SSR runtime dependencies and move sessions into clean migrations/macros (Rust also adds Inertia live props and blocks npm install scripts by default); **Roster `v1.1.1`** fixes `bun.lock` parsing with same-line trailing commas (`#78`).
+
+</TLDR>
+
+## The week at a glance
+
+| Package | Version | Released (UTC) | Should you hurry? |
+| --- | --- | --- | --- |
+| `laravel/framework` | `v13.47.0` | Dec 15 | **Soon** if you use queued notifications/listeners, MariaDB JSON, or large-array validation |
+| `laravel/framework` | `v13.48.0` | Dec 16 | **Yes** if you run `route:cache` or cache collections with automatic eager loading |
+| `laravel/boost` | `v2.11.2` | Dec 18 | **Yes** if you use Boost with Laravel 13 or custom log channels |
+| `laravel/rust` | `v0.4.0` | Dec 16 | Only if you run the Rust beta (requires `laravel-rust 0.4`) |
+| `laravel/go` | `v0.4.0` | Dec 16 | Only if you run the Go beta (requires `go.laravel.com v0.4.0`) |
+| `laravel/roster` | `v1.1.1` | Dec 16 | **Yes** if you use Bun (`bun.lock`) with Boost or Roster |
+
+## Laravel `v13.47.0`: cleaner batch assertions, queue fixes, and MariaDB/validation wins
+
+`v13.47.0` is mostly targeted bug fixes and performance improvements, plus two handy test helpers:
+
+- **`Bus::assertBatchedJob()` (`#62950`):** Instead of unpacking nested `$batch->jobs` arrays inside `Bus::assertBatched()`, you can assert directly against batched jobs (alongside a `batchedJobs()` helper).
+- **Conditionable `MailFake` (`#62861`):** `Mail::fake()` now supports `when()` / `unless()` fluent chaining in tests.
+- **`FailOnException` on queued notifications (`#62957`):** `FailOnException` previously stored a raw `Closure`, which broke serialization because `NotificationSender` evaluates `middleware()` at dispatch time rather than on the worker. It now serializes cleanly for queued notifications.
+- **`UniqueJobSkipped` for queued listeners (`#62864`):** Unique queued event listeners now dispatch `UniqueJobSkipped` instead of silently vanishing when a duplicate is already queued or running (and `queue:retry` now refreshes `retryUntil` for queued listeners in `#62898`).
+- **Database, Redis & validation fixes:**
+  - `upsert()` no longer skips `updated_at` when given keyed update values (`#62876`).
+  - `exclude` validation rules now work properly for array keys containing dots or asterisks (`#62858`).
+  - MariaDB JSON selectors now return objects/arrays consistently (`#62871`) and column introspection is faster (`#62870`).
+  - `phpredis` reconnects cleanly if disconnected while connecting (`#62904`).
+  - Faster `Rule::forEach` and unknown-field rejection on large arrays (`#62908`, `#62953`), plus faster strict `Collection::unique()` on string-only collections (`#57501`).
+
+## Laravel `v13.48.0`: 404 vs HEAD-only 405 and cached eager loading
+
+One day after `13.47.0`, `v13.48.0` shipped four crisp fixes you will want in production:
+
+- **Return 404 instead of HEAD-only 405 on compiled routes (`#62980`):** Following a `symfony/routing 8.2` change for paths containing `.` or `..` segments, `CompiledRouteCollection::match()` could fall through into a misleading **405 Method Not Allowed (Allow: HEAD)** instead of **404 Not Found** when `route:cache` was active. `13.48.0` returns a proper 404.
+- **Automatic eager loading after unserialization (`#62970`):** If you enable automatic eager loading and store an Eloquent collection in a serialized cache (Redis, file, database), reading it back previously fell back to N+1 queries. `13.48.0` restores automatic eager loading on unserialized collections.
+- **Validation message casing (`#62971`):** Preserves placeholder case in `missing_unless` and `present_unless` error messages.
+- **`route:cache` subclass compatibility (`#62967`):** Restores the `buildRouteCacheFile()` parameter type for custom commands extending `route:cache`, alongside native type cleanups (`#62874`).
+
+<Callout type="tip" title="Jump straight to 13.48.0">
+Because `v13.48.0` includes every fix from `v13.47.0` plus the `route:cache` 404 and unserialized eager-loading fixes, there is no reason to pin `13.47.0`—run `composer update laravel/framework` to land directly on `v13.48.0`.
+</Callout>
+
+## Boost `v2.11.2`: log channels, Laravel 13 guidelines, and safer SSL
+
+`laravel/boost v2.11.2` is a solid maintenance release for teams using Boost's MCP tools and coding-agent guidelines:
+
+- **Log channels in `read-log-entries` (`#1115`):** You can now target specific Laravel log channels instead of only the default log file.
+- **Laravel 13 guidelines (`#1123`) & agent guidance (`#1119`):** Ships dedicated Laravel 13 guidelines plus an `AGENTS.md` in the repository, and scopes Inertia `search-docs` advice to changes that actually touch Inertia (`#1117`).
+- **Safer SSL verification (`#1118`):** Only skips SSL certificate verification for local `.test` API URLs rather than broadly.
+- **Cleaner tool output:** Binary database query values are now returned as hex (`#1120`), invalid UTF-8 in tool output is handled safely (`#1122`), partial updates keep the skills section (`#1121`), and factories are only mentioned when the project actually has them (`#1113`).
+
+## Laravel Rust `v0.4.0` and Laravel Go `v0.4.0`
+
+Both official starter skeletons bumped to `v0.4.0` on December 16:
+
+- **`laravel/rust v0.4.0`** (requires `laravel-rust 0.4`): adds **Inertia live props** support, bundles runtime dependencies for production Inertia SSR, defines the sessions table via the framework's table macro, adds `robots.txt` / `.editorconfig` / contribution guide, **blocks npm install scripts by default**, and refreshes agent skills.
+- **`laravel/go v0.4.0`** (requires `go.laravel.com v0.4.0`): moves the sessions table into its own migration, bundles runtime dependencies for production Inertia SSR, preserves the server-rendered welcome page title, asserts `User` implements `auth.Authenticatable`, and refreshes agent skills.
+
+## Roster `v1.1.1`: `bun.lock` trailing-comma fix
+
+If your project uses Bun alongside Boost or `laravel/roster`, `v1.1.1` (`#78`) fixes a parser failure on `bun.lock` files that contain same-line trailing commas.
+
+## Also published on Laravel & VueJs this week
+
+If you missed our standalone articles and hidden-gem deep dives over the last few days:
+
+- [Laravel AI SDK 1.7: Cloud embeddings, CacheMessages & remote audio queues](/laravel-ai-sdk-1-7-cloud-embeddings-cache-messages)
+- [Laravel Bus::bulk(): push thousands of jobs in one shot](/laravel-bus-bulk-dispatching)
+- [Laravel Model::replicate(): clone Eloquent records safely](/laravel-eloquent-model-replicate)
+- [Laravel Isolatable Artisan commands: prevent overlapping runs](/laravel-isolatable-artisan-commands)
+
+<TryIt title="Update your PHP stack in one command">
+Pull Laravel `13.48.0`, Boost `2.11.2`, and Roster `1.1.1` together, then re-run your test suite:
+
+```bash
+composer update laravel/framework laravel/boost laravel/roster
+php artisan test
+```
+</TryIt>
+
+## Recap
+
+- **Laravel `13.47.0` + `13.48.0`:** `Bus::assertBatchedJob()`, conditionable `MailFake`, serializable `FailOnException` for queued notifications, `UniqueJobSkipped` for queued listeners, compiled-route 404 fix, and restored automatic eager loading on unserialized collections.
+- **Boost `2.11.2`:** log-channel support in `read-log-entries`, Laravel 13 guidelines, `.test`-only SSL skip, and hex formatting for binary query values.
+- **Rust & Go `0.4.0`:** bundled production Inertia SSR deps and cleaner session migrations (plus Inertia live props and blocked npm install scripts in Rust).
+- **Roster `1.1.1`:** fixes `bun.lock` parsing with same-line trailing commas.
+
+## FAQ
+
+<FAQ items={[
+  {
+    q: "Should I upgrade to Laravel 13.47.0 or go straight to 13.48.0?",
+    a: "Go straight to v13.48.0. It includes all of v13.47.0 plus the compiled-route 404 fix (#62980), restored automatic eager loading on unserialized collections (#62970), and route:cache subclass compatibility (#62967)."
+  },
+  {
+    q: "What caused the 405 Method Not Allowed bug fixed in Laravel 13.48.0?",
+    a: "With route:cache enabled, symfony/routing 8.2 returned no match for decoded paths containing . or .. segments, and CompiledRouteCollection::match() could fall through to a HEAD-only 405 instead of returning a 404 (#62980)."
+  },
+  {
+    q: "Does Laravel Boost 2.11.2 still skip SSL verification for local development?",
+    a: "Yes, for local .test API URLs. PR #1118 tightened the check so SSL verification is only skipped for .test domains rather than arbitrary API URLs."
+  },
+  {
+    q: "Where is the Laravel AI SDK 1.7.0 coverage?",
+    a: "Laravel AI SDK v1.7.0 shipped with major additions (Laravel Cloud embeddings and Clef 2 decisions, #[CacheMessages], queued remote audio transcriptions, and isolated sub-agent threads), so we covered it in its own standalone article."
+  }
+]} />
+
+## Next steps
+
+- [Laravel AI SDK 1.7: Cloud embeddings, CacheMessages & remote audio queues](/laravel-ai-sdk-1-7-cloud-embeddings-cache-messages)
+- [This week in Laravel & Inertia: Rust and Go 0.3, AI SDK 1.6, Reverb 1.15, Dec 14, 2026](/this-week-in-laravel-inertia-2026-12-14)
+- [Laravel Bus::bulk(): push thousands of jobs in one shot](/laravel-bus-bulk-dispatching)
+
+## Sources
+
+- [laravel/framework v13.47.0](https://github.com/laravel/framework/releases/tag/v13.47.0)
+- [laravel/framework v13.48.0](https://github.com/laravel/framework/releases/tag/v13.48.0)
+- [laravel/boost v2.11.2](https://github.com/laravel/boost/releases/tag/v2.11.2)
+- [laravel/rust v0.4.0](https://github.com/laravel/rust/releases/tag/v0.4.0)
+- [laravel/go v0.4.0](https://github.com/laravel/go/releases/tag/v0.4.0)
+- [laravel/roster v1.1.1](https://github.com/laravel/roster/releases/tag/v1.1.1)
