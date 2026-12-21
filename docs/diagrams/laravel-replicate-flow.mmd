@@ -1,0 +1,6 @@
+flowchart LR
+  O["Original Model<br/>id=42, slug='inv-1001'<br/>loaded: items, tags"] --> R["$model->replicate(['slug'])"]
+  R --> S["Stripped automatically<br/>id, timestamps, uniqueIds(),<br/>#[Refreshes], laravel_through_key,<br/>+ $except ('slug')"]
+  R --> K["Copied onto new instance<br/>all other raw attributes<br/>deleted_at (if SoftDeletes!)<br/>loaded relations (in memory only)"]
+  K --> E["fireModelEvent('replicating')<br/>exists = false · unsaved"]
+  E --> U["unsetRelations() + fill() + save()<br/>+ clone hasMany / attach tags in DB::transaction()"]
