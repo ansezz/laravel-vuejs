@@ -1,0 +1,292 @@
+---
+id: 258
+title: "Laravel Bus::bulk(): push thousands of jobs in one shot"
+seoTitle: "Laravel Bus::bulk(): Bulk Dispatch Jobs, Drivers & Gotchas"
+excerpt: "Replace N-query dispatch loops with Bus::bulk() in Laravel 13. Learn how it groups by connection and queue, what each driver does, and why it skips ShouldBeUnique."
+date: 2026-12-21T19:50:00Z
+snippet: "Bus::bulk($rows->map(fn ($row) => new ImportRow($row)));"
+categories: [laravel]
+tags: [laravel, php]
+---
+
+You trigger a CSV import, a nightly invoice sync, or a webhook fan-out for 2,000 customers. The standard instinct is a `foreach` loop calling `ProcessRow::dispatch($row)`. On the database queue driver, that fires **2,000 individual `INSERT` statements** before the request even returns. On Redis or SQS, it pays 2,000 separate network round-trips.
+
+Introduced in Laravel 13.13 (`laravel/framework#60297`), `Bus::bulk()` lets you hand Laravel any iterable of jobs and push them in bulk—without the `job_batches` table writes and per-job completion tracking of `Bus::batch()`. It automatically groups jobs by connection and queue, respects per-job delays and `afterCommit()`, and cuts 50 database queue inserts down to **1**. The trade-off is raw speed: `Bus::bulk()` intentionally skips `ShouldBeUnique` locks and `PreparesForDispatch` hooks.
+
+<TLDR
+  audience="Laravel developers dispatching hundreds or thousands of independent queued jobs"
+  learn={[
+    'How Bus::bulk() groups jobs by connection and queue (including #[Queue], #[Connection], and Queue::route())',
+    'What each queue driver actually executes under the hood (Database, Redis, SQS, Beanstalkd)',
+    'How Bus::bulk() compares to Bus::batch() and Queue::bulk()',
+    'The critical caveats: ShouldBeUnique and PreparesForDispatch are bypassed',
+  ]}
+  tested="Laravel 13.46 · PHP 8.4 · Pest 4.7"
+>
+
+- Pass any `iterable` (array, `Collection`, `LazyCollection`, or PHP generator) to `Bus::bulk($jobs)`.
+- Laravel groups jobs by `(connection, queue)` and calls each driver's `bulk()` method once per group—turning 50 database `INSERT`s into 1.
+- Per-job delays (`delay()` / `#[Delay]`) and transaction safety (`afterCommit()` / `ShouldQueueAfterCommit`) are preserved.
+- **Gotcha:** `Bus::bulk()` skips `ShouldBeUnique`, debounce checks, and `PreparesForDispatch`. Deduplicate your input *before* calling `Bus::bulk()`.
+
+</TLDR>
+
+## Why a `foreach` dispatch loop hurts
+
+When you dispatch jobs inside a loop, every iteration opens a full dispatch lifecycle and sends a separate write to your queue backend:
+
+<CodeCompare before="Dispatch loop (50 INSERT queries)" after="Bus::bulk() (1 INSERT query)">
+
+```php title="app/Actions/ImportRows.php"
+foreach ($rows as $row) {
+    ProcessImportRow::dispatch($row->id); // 50 separate INSERTs
+}
+```
+
+```php title="app/Actions/ImportRows.php"
+use Illuminate\Support\Facades\Bus;
+
+Bus::bulk(
+    $rows->map(fn ($row) => new ProcessImportRow($row->id)) // 1 multi-row INSERT
+);
+```
+
+</CodeCompare>
+
+In our lab test against the database queue driver (`Laravel 13.46.0`), dispatching 50 `ShouldQueue` jobs in a `for` loop executed **50 `INSERT` queries** into `jobs`. Switching to `Bus::bulk()` queued the exact same 50 rows in **1 single multi-row `INSERT`**.
+
+If the iterable is empty (`[]` or `collect()`), `Bus::bulk()` executes **0 queries** and returns immediately—no need to wrap it in an `if ($jobs->isNotEmpty())` guard.
+
+## How `Bus::bulk()` works under the hood
+
+Inside `Illuminate\Bus\Dispatcher::bulk($jobs)`, Laravel iterates once over `$jobs`, buckets every queued job by its resolved `(connection, queue)` pair, and pushes each bucket in one driver call:
+
+```php title="Illuminate/Bus/Dispatcher.php (simplified)"
+public function bulk($jobs)
+{
+    $groups = [];
+
+    foreach ($jobs as $job) {
+        if (! $this->queueResolver || ! $this->commandShouldBeQueued($job)) {
+            $this->dispatchNow($job);
+            continue;
+        }
+
+        $connection = $this->getAttributeValue($job, Connection::class, 'connection')
+            ?? $this->resolveConnectionFromQueueRoute($job)
+            ?? null;
+
+        $queue = $this->getAttributeValue($job, QueueAttribute::class, 'queue')
+            ?? $this->resolveQueueFromQueueRoute($job)
+            ?? null;
+
+        $groups[$connection.':'.$queue]['connection'] = $connection;
+        $groups[$connection.':'.$queue]['queue'] = $queue;
+        $groups[$connection.':'.$queue]['jobs'][] = $job;
+    }
+
+    foreach ($groups as $group) {
+        ($this->queueResolver)($group['connection'])->bulk(
+            $group['jobs'], '', $group['queue']
+        );
+    }
+}
+```
+
+Notice three things right away:
+
+1. **Every routing mechanism works.** Whether a job sets its target via fluent `->onQueue('emails')` / `->onConnection('redis')`, PHP 8 attributes (`#[Queue('billing')]`, `#[Connection('analytics')]`), or `Queue::route(MyJob::class, queue: 'imports', connection: 'secondary')`, `Bus::bulk()` resolves and groups them accurately.
+2. **One bulk push per `(connection, queue)` pair.** Mix 2 default-queue jobs, 2 `emails` jobs, 2 `#[Queue('billing')]` jobs, and 2 secondary-connection jobs in one `Bus::bulk()` call, and Laravel runs exactly **4 bulk writes**—one per unique target.
+3. **Non-`ShouldQueue` commands run immediately.** If a synchronous command (a class not implementing `ShouldQueue`) appears in the iterable, `Bus::bulk()` executes it inline via `dispatchNow()` while still batching the queued jobs.
+
+```php title="app/Actions/DispatchOrderSideEffects.php"
+use App\Jobs\GenerateInvoicePdf;
+use App\Jobs\SendOrderEmail;
+use App\Jobs\SyncAnalyticsMetric;
+use Illuminate\Support\Facades\Bus;
+
+Bus::bulk([
+    (new SendOrderEmail($order))->onQueue('emails'),
+    new GenerateInvoicePdf($order),         // #[Queue('billing')]
+    new SyncAnalyticsMetric($order->id),    // #[Connection('analytics')] #[Queue('metrics')]
+]);
+```
+
+## What each queue driver actually does
+
+`Bus::bulk()` delegates to each driver's `bulk($jobs, $data, $queue)` implementation, so the real speedup depends on your queue backend:
+
+| Queue driver | What `bulk()` executes under the hood | Real speedup |
+|---|---|---|
+| **Database** | Single multi-row `INSERT INTO jobs ...` (partitioned by `afterCommit`) | Massive — N queries drop to 1 |
+| **Redis** | Pipelined `MULTI`/`EXEC` transaction (`pipeline(fn () => transaction(...))`), or single-slot Lua script on PhpRedis Cluster | High — 1 network round-trip per group |
+| **Amazon SQS** | `SendMessageBatch` API calls, automatically chunked to SQS batch limits | High — up to 10x fewer HTTP requests |
+| **Beanstalkd** | Loops internally calling `push()` / `later()` per job | Convenience only (no wire batching) |
+| **Failover** | Loops internally calling `push()` / `later()` per job | Convenience only |
+
+## Delays and `afterCommit` inside `Bus::bulk()`
+
+You do not lose per-job delays or database transaction safety when switching to `Bus::bulk()`.
+
+### Per-job delays (`delay()` and `#[Delay]`)
+
+Both `DatabaseQueue::bulk()` and `SqsQueue::bulk()` inspect each job's `$job->delay` property and `#[Delay(...)]` attribute individually while building the bulk payload:
+
+```php title="app/Actions/ScheduleFollowUps.php"
+use App\Jobs\SendFollowUp;
+use Illuminate\Support\Facades\Bus;
+
+Bus::bulk([
+    new SendFollowUp($lead, step: 1),                   // available immediately
+    (new SendFollowUp($lead, step: 2))->delay(60),      // available in 60s
+    (new SendFollowUp($lead, step: 3))->delay(3600),    // available in 1h
+]);
+```
+
+On the database driver, all three rows still land in **1 single `INSERT` query**, each with its own computed `available_at` timestamp. On Redis, delayed jobs are still pipelined via `later()` inside the same pipeline.
+
+### Database transactions and `afterCommit()`
+
+If you call `Bus::bulk()` inside `DB::transaction()`, the database and SQS drivers partition the jobs into `$immediate` and `$afterCommit` (matching either `->afterCommit()`, `ShouldQueueAfterCommit`, or the connection's `after_commit => true` config):
+
+```php title="app/Actions/CreateBulkOrders.php"
+use App\Jobs\NotifyWarehouse;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
+
+DB::transaction(function () use ($orders) {
+    // 1. Insert orders...
+
+    // 2. Deferred until commit, then inserted in ONE bulk INSERT
+    Bus::bulk(
+        $orders->map(fn ($order) => (new NotifyWarehouse($order->id))->afterCommit())
+    );
+});
+```
+
+If the transaction commits, Laravel flushes all `afterCommit` jobs in a single bulk `INSERT`. If the transaction throws and rolls back, **zero** `afterCommit` jobs are queued.
+
+## Chunking large imports safely
+
+Because `DatabaseQueue::bulk()` builds a single multi-row `INSERT` with bound parameters for every row, pushing 50,000 jobs in a single `Bus::bulk()` call will hit database prepared-statement placeholder limits (MySQL caps at 65,535 placeholders; SQLite defaults to 999–32,766 depending on build) and consume unnecessary PHP memory.
+
+Pair `Bus::bulk()` with `chunk()` or `chunkById()` so each bulk push stays fast and bounded:
+
+```php title="app/Console/Commands/SyncCatalogCommand.php"
+use App\Jobs\SyncProduct;
+use App\Models\Product;
+use Illuminate\Support\Facades\Bus;
+
+Product::query()
+    ->select('id')
+    ->chunkById(200, function ($products) {
+        Bus::bulk(
+            $products->map(fn (Product $product) => new SyncProduct($product->id))
+        );
+    });
+```
+
+In our lab test, chunking 500 jobs at 200 per chunk produced **3 bulk `INSERT` queries** (200 + 200 + 100) and queued all 500 rows cleanly. `Bus::bulk()` also accepts PHP generators (`yield`), so you can stream job instances lazily per chunk without allocating extra arrays.
+
+## `Bus::bulk()` vs `Bus::batch()` vs `Queue::bulk()`
+
+Laravel now has three ways to push multiple jobs at once. Picking the right one avoids either unnecessary database overhead or misrouted jobs:
+
+| Method | Groups by job connection & queue? | Progress, `then()` / `catch()` / `finally()`? | `job_batches` table writes? | Best for |
+|---|---|---|---|---|
+| **`Bus::bulk()`** | **Yes** (`#[Queue]`, `onQueue()`, `Queue::route()`) | No | **None (0 rows)** | High-throughput fan-out of independent jobs |
+| **`Bus::batch()`** | Yes (via `PendingBatch` / job config) | **Yes** | Yes (insert + increment updates) | Workflows that need completion callbacks or UI progress bars |
+| **`Queue::bulk()`** | **No** — forces all jobs onto one explicit queue | No | None | Low-level pushes when you explicitly want to override every job's queue |
+
+In our lab test with 25 jobs on the database driver:
+- `Bus::bulk()` executed **1 query** and created **0 rows** in `job_batches`.
+- `Bus::batch()->dispatch()` executed multiple queries (creating the `job_batches` tracking row, inserting the jobs, and updating pending counts).
+- `Queue::bulk($jobs, '', 'forced-queue')` pushed every job onto `forced-queue`, completely ignoring a job's `#[Queue('billing')]` attribute and `->onQueue('emails')`.
+
+## Critical caveats to know before shipping
+
+<Callout type="gotcha" title="Bus::bulk() trades dispatch middleware for raw throughput">
+
+1. **`ShouldBeUnique` (and debounce) checks are skipped.** If you pass two `new SyncOrder('order-42')` instances into `Bus::bulk()`, **both** are pushed to the queue—even when `SyncOrder` implements `ShouldBeUnique`. Deduplicate your collection (`->unique('id')`) before calling `Bus::bulk()`, or use normal `dispatch()` when cross-request unique locks are required.
+2. **`PreparesForDispatch::prepareForDispatch()` is NOT called.** Because `Bus::bulk()` pushes straight to each queue driver instead of going through `PendingDispatch`, a job's `prepareForDispatch()` hook never runs—returning `false` will not skip the job. Filter your collection before passing it to `Bus::bulk()`.
+3. **Synchronous commands execute immediately.** Any item in the iterable that does not implement `ShouldQueue` is executed in-process via `dispatchNow()` before the queued buckets are pushed.
+4. **Chunk large sets.** On the database driver, always chunk around 200–500 jobs per `Bus::bulk()` call to stay well below SQL placeholder limits.
+
+</Callout>
+
+## Testing `Bus::bulk()` with `Bus::fake()` and `Queue::fake()`
+
+`BusFake::bulk()` simply loops over the iterable and calls `$this->dispatch($job)` for each item, and `QueueFake::bulk()` calls `push()` or `later()` per item. That means your existing Pest and PHPUnit assertions work with zero new helpers to memorize:
+
+```php title="tests/Feature/ImportTest.php"
+use App\Jobs\ProcessImportRow;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Queue;
+
+it('dispatches all import rows in bulk', function () {
+    Bus::fake();
+
+    Bus::bulk([
+        new ProcessImportRow(1),
+        new ProcessImportRow(2),
+    ]);
+
+    Bus::assertDispatchedTimes(ProcessImportRow::class, 2);
+    Bus::assertDispatched(ProcessImportRow::class, fn ($job) => $job->rowId === 2);
+});
+
+it('routes bulk jobs to their configured queues', function () {
+    Queue::fake();
+
+    Bus::bulk([
+        (new ProcessImportRow(1))->onQueue('imports'),
+        (new ProcessImportRow(2))->onQueue('imports')->delay(30),
+    ]);
+
+    Queue::assertPushedOn('imports', ProcessImportRow::class);
+    Queue::assertPushed(ProcessImportRow::class, 2);
+});
+```
+
+<TryIt title="Try it in 2 minutes">
+
+Run this in `php artisan tinker` on any Laravel 13.13+ app using the database queue driver to see the query count drop from 50 to 1:
+
+```php
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
+
+DB::enableQueryLog();
+
+Bus::bulk(
+    collect(range(1, 50))->map(fn ($id) => new App\Jobs\ProcessImportRow($id))
+);
+
+dump(count(DB::getQueryLog())); // 1
+```
+
+</TryIt>
+
+## Frequently asked questions
+
+### When was `Bus::bulk()` added to Laravel?
+
+`Bus::bulk()` was introduced in **Laravel 13.13** via pull request `laravel/framework#60297`. If you are on an older 13.x patch release, run `composer update laravel/framework` to get it.
+
+### Should I replace `Bus::batch()` with `Bus::bulk()`?
+
+Only when you do **not** need progress tracking, `then()` / `catch()` / `finally()` callbacks, or batch cancellation. `Bus::bulk()` is fire-and-forget: it skips the `job_batches` table completely. Keep `Bus::batch()` whenever a Vue progress bar or completion email depends on knowing when all jobs finish.
+
+### Does `Bus::bulk()` work with `ShouldBeUnique` jobs?
+
+No. By design, `Bus::bulk()` bypasses `ShouldBeUnique` and debounce checks for maximum throughput. If two identical unique jobs are passed to `Bus::bulk()`, both are queued. Deduplicate your input array or collection before calling `Bus::bulk()`, or use standard `dispatch()` when you need cache-backed unique locks across concurrent requests.
+
+### How many jobs should I pass to a single `Bus::bulk()` call?
+
+On the database queue driver, chunks of **200–500 jobs** are a safe default so you never hit MySQL's 65,535-placeholder limit or SQLite's parameter limit. On SQS, Laravel's `SqsQueue::bulk()` automatically chunks `SendMessageBatch` calls for you, though chunking your upstream query with `chunkById(500)` still keeps PHP memory flat.
+
+## Sources
+
+- [Laravel 13.x Documentation — Queues: Bulk Dispatching](https://laravel.com/docs/13.x/queues#bulk-dispatching)
+- [laravel/framework PR #60297 — `[13.x] Introduce Bus::bulk()`](https://github.com/laravel/framework/pull/60297)
+- Verified in lab against `Laravel Framework 13.46.0`, `PHP 8.4.23`, and `Pest 4.7.8` (13 feature tests, 46 assertions).
