@@ -1,0 +1,8 @@
+flowchart LR
+  A["Process A: billing:sync 42 --isolated=12"] --> L{"Cache lock<br/>command-billing:sync-42"}
+  B["Process B: billing:sync 42 --isolated=12"] --> L
+  L -->|Acquired| H["Run handle()"]
+  H --> F["finally: release lock"]
+  F --> E0["Exit 0"]
+  L -->|Already held| M["Print: already running"]
+  M --> E12["Exit 12 immediately"]
