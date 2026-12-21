@@ -1,0 +1,217 @@
+---
+id: 259
+title: "Laravel AI SDK 1.7: Cloud embeddings, CacheMessages & remote audio queues"
+seoTitle: "Laravel AI SDK 1.7: Cloud Embeddings, CacheMessages & Queues"
+excerpt: "Laravel AI SDK 1.7 adds embeddings and Clef 2 decisions to Laravel Cloud, #[CacheMessages], isolated sub-agents, and queued remote audio transcriptions."
+date: 2026-12-21T20:55:00Z
+snippet: "Embeddings::for(['Hello'])->generate(provider: 'laravel-cloud');"
+categories: [laravel]
+tags: [laravel, php, release, upgrade]
+---
+
+If you run Laravel AI agents in production, four recurring friction points just got cleaner in **`laravel/ai v1.7.0`** (released Dec 21, 2026): embeddings and classification decisions now run through your single `laravel-cloud` gateway key, multi-turn conversation history can be cached with `#[CacheMessages]`, remote webhook audio can be transcribed on a queue without downloading it to disk first, and sub-agent delegations no longer bleed conversation history into each other.
+
+<TLDR
+  audience="Laravel 13 developers building agents, RAG pipelines, or audio workflows with laravel/ai"
+  learn={[
+    'How to run embeddings and Cloudflare Clef 2 decisions through the laravel-cloud provider',
+    'How #[CacheMessages] caches conversation history across Bedrock, Anthropic, and OpenRouter (and its 1h TTL rule)',
+    'How Transcription::fromUrl()->queue() handles remote audio URLs without local temp files',
+    'Why sub-agent delegations now clone the agent, plus four notable bug fixes in v1.7.0'
+  ]}
+  applies="Laravel 13 · laravel/ai 1.7.0 · PHP 8.4"
+>
+
+- **Laravel Cloud gateway expands (`#1309`):** `laravel-cloud` now supports **embeddings** (default `amazon/nova-2-multimodal-embeddings`, 1024 dims) and **decisions** (default `cloudflare/clef-2`, inline base64 images).
+- **Conversation prompt caching (`#1276`):** New `#[CacheMessages]` class attribute adds a rolling message cache point on **Bedrock**, **Anthropic**, and **OpenRouter** so tool loops stop paying full input price on every step.
+- **Queued remote audio (`#1283`):** `Transcription::fromUrl($url)->queue()` queues only the URL; workers fetch via `UntrustedUrl` SSRF/size checks (or pass `source_url` to ElevenLabs).
+- **Isolated sub-agents (`#1300`):** `AgentTool` now clones the sub-agent per delegation so `RememberConversation` stops reusing the previous delegation's thread.
+
+</TLDR>
+
+## Laravel Cloud adds embeddings and Clef 2 decisions
+
+When `laravel-cloud` landed in [Laravel AI SDK 1.5](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway), it covered text generation and streaming. In `v1.7.0` (`laravel/ai#1309`), `LaravelCloudProvider` also implements `EmbeddingProvider` and `ClassificationProvider`, letting you run semantic search and boolean/structured decisions with the same gateway key.
+
+| Capability | Gateway route | Default model | Notes |
+| --- | --- | --- | --- |
+| Embeddings | `POST /v1/openai/v1/embeddings` | `amazon/nova-2-multimodal-embeddings` | `1024` default dimensions |
+| Decisions | `POST /v1/cloudflare/v1/evaluate` | `cloudflare/clef-2` | Supports image attachments inline as base64 |
+
+```php title="app/Services/SupportTriage.php"
+use Laravel\Ai\Classification;
+use Laravel\Ai\Embeddings;
+use Laravel\Ai\Questions\Boolean;
+
+$embeddings = Embeddings::for(['Customer cannot complete checkout on Safari'])
+    ->generate(provider: 'laravel-cloud');
+
+$decision = Classification::of('Checkout is failing for every customer.')
+    ->question('urgent', new Boolean('Is this urgent?'))
+    ->classify(provider: 'laravel-cloud');
+```
+
+<Callout type="tip" title="Nova query embeddings">
+Per the provider notes in `laravel/ai`, the gateway embeds Amazon Nova inputs as documents by default. When embedding a search query to compare against stored document vectors, pass `input_type: 'search_query'` via provider options.
+</Callout>
+
+## Cache conversation history with `#[CacheMessages]`
+
+Previously, `#[CacheInstructions]` and `#[CacheToolDefinitions]` cached your system prompt and tool schemas, while the growing message history paid full input token cost on every tool-loop step and follow-up turn.
+
+PR `#1276` introduces `Laravel\Ai\Attributes\CacheMessages`. (Although the PR title mentions Bedrock and its original draft called the attribute `CacheConversation`, the merged class in `v1.7.0` is `#[CacheMessages]` and it is wired into **Bedrock**, **Anthropic**, and **OpenRouter**.)
+
+```php title="app/Ai/Agents/SupportAgent.php"
+use Laravel\Ai\Attributes\CacheInstructions;
+use Laravel\Ai\Attributes\CacheMessages;
+use Laravel\Ai\Attributes\CacheToolDefinitions;
+use Laravel\Ai\Contracts\Agent;
+use Laravel\Ai\Contracts\Conversational;
+use Laravel\Ai\Contracts\HasTools;
+
+#[CacheInstructions('1h')]
+#[CacheToolDefinitions('1h')]
+#[CacheMessages('1h')]
+class SupportAgent implements Agent, Conversational, HasTools
+{
+    // ...
+}
+```
+
+How each gateway applies it:
+
+- **Bedrock (`BedrockTextGateway`):** Appends a `cachePoint` block to the last message's `content` array on each request, moving the checkpoint forward on every step. Skipped if automatic caching is already configured via `additionalModelRequestFields.cache_control`.
+- **Anthropic & OpenRouter (`BuildsTextRequests`):** Stamps top-level `cache_control` on the request body (unless provider options already set `cache_control`).
+
+<Callout type="gotcha" title="1-hour TTL ordering is strictly enforced">
+All three gateways validate breakpoint TTL order before sending the request. If you put `#[CacheMessages('1h')]` on an agent whose `#[CacheInstructions]` or `#[CacheToolDefinitions]` uses the default short TTL, the SDK throws an `InvalidArgumentException`: a one-hour messages cache requires earlier breakpoints to also use `'1h'`. On Bedrock, don't combine `#[CacheMessages]` with automatic `additionalModelRequestFields.cache_control` on the same agent, or both will consume checkpoint slots for the same prefix.
+</Callout>
+
+## Queue remote audio transcriptions with `Transcription::fromUrl()`
+
+Call recordings from Twilio, Vonage, or Zoom usually arrive as a webhook URL and are too long to transcribe inside a web request. Before `v1.7.0`, calling `queue()` on `RemoteAudio` threw a `LogicException`, forcing you to download the file to local storage first.
+
+PR `#1283` adds `Transcription::fromUrl()` and lets `PendingTranscriptionGeneration::queue()` accept `RemoteAudio`:
+
+<CodeCompare>
+<div slot="before">
+
+```php title="Before (v1.6.0): download first, then queue"
+$path = 'recordings/' . $request->input('CallSid') . '.mp3';
+Storage::put($path, Http::get($request->input('RecordingUrl'))->body());
+
+Transcription::fromStorage($path)
+    ->diarize()
+    ->queue();
+```
+
+</div>
+<div slot="after">
+
+```php title="After (v1.7.0): queue the URL directly"
+use Laravel\Ai\Responses\TranscriptionResponse;
+use Laravel\Ai\Transcription;
+
+Transcription::fromUrl($request->input('RecordingUrl'))
+    ->diarize()
+    ->queue()
+    ->then(function (TranscriptionResponse $transcript): void {
+        // Persist transcript...
+    });
+```
+
+</div>
+</CodeCompare>
+
+Only the URL string is serialized into the queue payload:
+
+- On standard providers, the queue worker fetches the file through `UntrustedUrl` with SSRF protection and the `ai.remote_files.max_size` limit (100 MB by default).
+- On **ElevenLabs**, the worker passes the URL as `source_url` so ElevenLabs downloads the recording directly.
+- **Bonus serialization fix:** `HasRemoteContent::__serialize()` now drops any previously fetched HTTP response before serialization, so remote audio, images, documents, or video whose MIME type or content was inspected before `queue()` will no longer crash when dispatched.
+
+## Sub-agent delegations now run in isolated conversations
+
+When a parent agent returns a sub-agent from `tools()`, Laravel resolves `tools()` once per run. If that sub-agent used `RememberConversation`, calling `prompt()` called `continue()` on the same PHP object—meaning the second delegation inherited the first delegation's prompt and answer as history.
+
+In `v1.7.0` (`#1300`), `AgentTool::handle()` and `AgentTool::stream()` invoke `(clone $this->agent)`, so each delegation starts its own fresh conversation.
+
+<Callout type="heads-up" title="State on the original sub-agent instance">
+Because each delegation runs on a clone, any state a sub-agent writes onto `$this` during delegation stays on the clone. In particular, `$subAgent->currentConversation()` is no longer populated on the original instance you passed into `tools()`.
+</Callout>
+
+## Four more fixes worth knowing
+
+- **Readable Unicode in conversation JSON columns (`#1297`):** `DatabaseConversationStore` now encodes `attachments`, `steps`, `usage`, and `meta` with `JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES`. Non-Latin transcripts (Arabic, Cyrillic, CJK, emoji) stop inflating to `\uXXXX` escapes and stay readable in SQL queries. Existing rows decode without any migration.
+- **Plain provider file IDs in `Stores::fake()` assertions (`#1295`):** `Store::fileAssertionCallback()` now matches either the literal ID (such as `'file-abc123'` or `'added_id'`) or `Files::fakeId($fileId)`. Previously, `$store->assertAdded('added_id')` failed and `assertNotAdded('added_id')` passed even after the file was added.
+- **Trailing reasoning items no longer drop tool calls (`#1298`):** Some Open Responses providers (including OpenRouter with DeepSeek models) emit a trailing `reasoning` item after `function_call`. `ParsesTextResponses::extractFinishReason()` now returns `FinishReason::ToolCalls` whenever a completed `function_call` is present and ignores `reasoning` items when reading the final output item.
+- **Repository agent guidance (`#1296`):** Adds `AGENTS.md` to the repository root so coding agents contributing to `laravel/ai` share the provider capability matrix and test conventions (no runtime package change).
+
+*(Note: PR `#1301`, which added raw provider usage on streamed steps, was reverted by `#1308` before `v1.7.0` was tagged while a more general streamed-response API is designed in `#1280`.)*
+
+## Upgrade notes
+
+`v1.7.0` is a backwards-compatible minor release on the `1.x` line. No database migrations are required.
+
+```bash title="Upgrade to laravel/ai 1.7.0"
+composer update laravel/ai
+```
+
+Double-check two places if you already use them:
+
+1. Any agent adding `#[CacheMessages('1h')]` must also set `'1h'` on `#[CacheInstructions]` and `#[CacheToolDefinitions]`.
+2. Any parent agent inspecting `$subAgent->currentConversation()` after a tool delegation will now see `null` on the original instance because `AgentTool` clones per call.
+
+<TryIt title="Verify your Laravel Cloud embeddings + CacheMessages setup">
+After running `composer update laravel/ai`, add `#[CacheMessages]` to one multi-step Bedrock, Anthropic, or OpenRouter agent and test a single `laravel-cloud` embedding in `php artisan tinker`:
+
+```php
+Laravel\Ai\Embeddings::for(['Laravel AI SDK 1.7'])->generate(provider: 'laravel-cloud')->embeddings;
+```
+</TryIt>
+
+## Recap
+
+- `laravel-cloud` now handles **embeddings** (`amazon/nova-2-multimodal-embeddings`) and **decisions** (`cloudflare/clef-2`) under one key (`#1309`).
+- `#[CacheMessages]` caches rolling conversation history on Bedrock, Anthropic, and OpenRouter, with strict `1h` TTL ordering (`#1276`).
+- `Transcription::fromUrl($url)->queue()` queues remote audio directly without local temp storage (`#1283`).
+- Sub-agent delegations clone the sub-agent so `RememberConversation` threads stay isolated (`#1300`).
+- Conversation JSON columns store readable UTF-8 (`#1297`), `Stores::fake()` matches plain file IDs (`#1295`), and trailing reasoning blocks no longer break tool loops (`#1298`).
+
+## FAQ
+
+<FAQ items={[
+  {
+    q: "Is the new conversation caching attribute named CacheConversation or CacheMessages?",
+    a: "It is Laravel\\Ai\\Attributes\\CacheMessages (#[CacheMessages] or #[CacheMessages('1h')]). The PR description originally showed CacheConversation, but the merged attribute in v1.7.0 is CacheMessages and works on Bedrock, Anthropic, and OpenRouter."
+  },
+  {
+    q: "Do I need a database migration for the unescaped Unicode change in v1.7.0?",
+    a: "No. DatabaseConversationStore encodes new writes with JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES, and JSON decoders read both escaped and unescaped rows seamlessly."
+  },
+  {
+    q: "Does Transcription::fromUrl()->queue() download the audio during the HTTP request?",
+    a: "No. Only the URL is placed on the queue. The queue worker fetches the file through UntrustedUrl (with SSRF protection and the 100 MB default ai.remote_files.max_size limit), or forwards source_url directly to ElevenLabs."
+  },
+  {
+    q: "Did raw streamed usage payloads (#1301) ship in Laravel AI SDK 1.7.0?",
+    a: "No. PR #1301 was reverted by #1308 before v1.7.0 was tagged so streamed provider response access can be designed more broadly in #1280."
+  }
+]} />
+
+## Next steps
+
+- [Laravel AI SDK 1.5: Open Responses and the Laravel Cloud gateway](/laravel-ai-sdk-1-5-open-responses-laravel-cloud-gateway)
+- [Laravel Bus::bulk(): push thousands of jobs in one shot](/laravel-bus-bulk-dispatching)
+- [Laravel AI SDK v1.7.0 release notes on GitHub](https://github.com/laravel/ai/releases/tag/v1.7.0)
+
+## Sources
+
+- [laravel/ai v1.7.0 release](https://github.com/laravel/ai/releases/tag/v1.7.0)
+- [PR #1309 — Add embeddings and decisions to the Laravel Cloud provider](https://github.com/laravel/ai/pull/1309)
+- [PR #1276 — Add a conversation cache point on Bedrock (`CacheMessages`)](https://github.com/laravel/ai/pull/1276)
+- [PR #1283 — Allow queueing transcriptions of remote audio](https://github.com/laravel/ai/pull/1283)
+- [PR #1300 — Give each sub-agent delegation its own conversation](https://github.com/laravel/ai/pull/1300)
+- [PR #1297 — Store unescaped Unicode in conversation JSON columns](https://github.com/laravel/ai/pull/1297)
+- [PR #1295 — Match plain provider file IDs in store fake assertions](https://github.com/laravel/ai/pull/1295)
+- [PR #1298 — Ignore trailing reasoning items when mapping the Responses finish reason](https://github.com/laravel/ai/pull/1298)
+- [PR #1296 — Add agent guidance](https://github.com/laravel/ai/pull/1296)
