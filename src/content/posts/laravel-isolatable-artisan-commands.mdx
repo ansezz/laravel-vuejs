@@ -1,0 +1,279 @@
+---
+id: 256
+title: "Laravel Isolatable commands: stop duplicate Artisan runs with --isolated"
+seoTitle: "Laravel Isolatable Commands: --isolated Lock & Exit Codes"
+excerpt: "Implement Isolatable and Laravel adds --isolated to your Artisan command, backed by a cache lock. Tested with real concurrent processes in Laravel 13."
+date: 2026-12-21T10:30:00Z
+snippet: "php artisan billing:sync 42 --isolated=12"
+categories: [laravel]
+tags: [laravel, php, tooling]
+---
+
+Two containers boot at once during a deploy and both run `php artisan migrate`. Or you kick off a billing sync over SSH while cron is already halfway through the same tenant. You end up with duplicate charges, broken tables, or a 30-line `Cache::lock()` wrapper copied into every command.
+
+Laravel already ships an interface for this: `Illuminate\Contracts\Console\Isolatable`. Most developers never notice it because they stop reading once they find `withoutOverlapping()` in the scheduler docs.
+
+<TLDR
+  audience="Laravel developers running Artisan commands from cron, deploy hooks, containers, or SSH"
+  learn={[
+    'How implementing Isolatable adds --isolated to any Artisan command automatically',
+    'How to scope locks per argument with isolatableId() and set non-zero exit codes',
+    'How to force isolation by default with $isolated = true and pick a dedicated cache store',
+    'The real gotchas: non-blocking exits, SIGKILL TTLs, and cache driver limits',
+  ]}
+  tested="Laravel 13.46 · PHP 8.4 · Pest 4.7"
+>
+
+- Add `implements Isolatable` to any `Command` class and Laravel registers `--isolated` automatically, guarding every run with an atomic cache lock.
+- Unlike `Schedule::withoutOverlapping()`, it protects manual CLI runs, deploy hooks, Kubernetes Jobs, and cron alike—and Laravel's own `migrate` and `queue:retry-batch` commands already implement it.
+- Pass `--isolated=12` (or set `protected $isolatedExitCode`) when you want a skipped run to return a non-zero exit code instead of `0`.
+- Define `isolatableId()` to lock per tenant or record, and `isolationLockExpiresAt()` to cap how long a crashed process can hold the lock.
+
+</TLDR>
+
+## What Isolatable is (and why most people miss it)
+
+When a console command implements `Illuminate\Contracts\Console\Isolatable`, Laravel's base `Command` class detects it in the constructor and injects an optional `--isolated` CLI option for you. You don't add `{--isolated}` to `$signature`, and you don't touch `Cache::lock()` inside `handle()`.
+
+When you run the command with `--isolated`, Laravel asks `CacheCommandMutex` for an atomic lock keyed to `framework/command-{name}` before calling `handle()`. If another process already holds that lock, Laravel prints:
+
+```text
+The [billing:sync] command is already running.
+```
+
+and exits right away without touching `handle()`. When the winning process finishes—or throws an exception—a `finally` block releases the lock automatically.
+
+Most developers miss it for two reasons. First, the scheduler's `withoutOverlapping()` gets all the airtime, so people assume overlap protection only lives in `routes/console.php`. Second, `Isolatable` is a marker interface with zero required methods, so IDE autocomplete never nudges you toward `isolatableId()`, `isolationLockExpiresAt()`, `$isolated`, or `$isolatedExitCode`.
+
+Even better: two built-in Laravel commands already implement `Isolatable` out of the box—`migrate` (`MigrateCommand`) and `queue:retry-batch` (`RetryBatchCommand`). You can run `php artisan migrate --isolated` in your container entrypoint today without writing a single line of PHP.
+
+## The usual way vs the gem
+
+Without `Isolatable`, every command that touches billing, imports, or deploys grows the same lock-and-finally boilerplate.
+
+<CodeCompare before="Manual Cache::lock()" after="implements Isolatable">
+
+```php title="app/Console/Commands/SyncBilling.php"
+<?php
+
+namespace App\Console\Commands;
+
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
+
+class SyncBilling extends Command
+{
+    protected $signature = 'billing:sync {tenant}';
+
+    public function handle(): int
+    {
+        $key = 'billing-sync-'.$this->argument('tenant');
+        $lock = Cache::lock($key, 3600);
+
+        if (! $lock->get()) {
+            $this->comment('Already running.');
+
+            return 12;
+        }
+
+        try {
+            // Sync invoices for the tenant...
+            return self::SUCCESS;
+        } finally {
+            $lock->release();
+        }
+    }
+}
+```
+
+```php title="app/Console/Commands/SyncBilling.php"
+<?php
+
+namespace App\Console\Commands;
+
+use DateInterval;
+use DateTimeInterface;
+use Illuminate\Console\Command;
+use Illuminate\Contracts\Console\Isolatable;
+
+class SyncBilling extends Command implements Isolatable // [!code ++]
+{
+    protected $signature = 'billing:sync {tenant}';
+
+    protected $isolatedExitCode = 12; // [!code ++]
+
+    public function isolatableId(): string // [!code ++]
+    {
+        return (string) $this->argument('tenant');
+    }
+
+    public function isolationLockExpiresAt(): DateTimeInterface|DateInterval // [!code ++]
+    {
+        return now()->addMinutes(15);
+    }
+
+    public function handle(): int
+    {
+        // Sync invoices for the tenant...
+        return self::SUCCESS;
+    }
+}
+```
+
+</CodeCompare>
+
+Your `handle()` method stays focused on billing instead of lock plumbing, and you still get CLI-level control over exit codes (`--isolated=12`) whenever a deploy script or cron wrapper wants something different.
+
+## How the lock lifecycle works
+
+<Diagram
+  name="laravel-isolatable-flow"
+  alt="Two concurrent PHP processes invoke php artisan billing:sync 42 --isolated=12. Process A acquires the cache lock framework/command-billing:sync-42, runs handle(), and releases the lock in finally. Process B checks the same lock while Process A is running, fails immediately without waiting, prints The [billing:sync] command is already running., and exits with code 12."
+  caption="Isolatable is non-blocking: the second process exits right away while the first holds the lock."
+/>
+
+We tested this with two real OS processes (`Symfony\Component\Process\Process`) sharing the `file` cache driver in Laravel 13.46 on PHP 8.4:
+
+- Process 1 acquired `framework/command-gem:sleep-isolated` and held it for 700 ms.
+- Process 2 started mid-run with `--isolated=12`, printed `The [gem:sleep-isolated] command is already running.`, and exited with status `12` without waiting for Process 1 to finish.
+- Process 3 ran right after Process 1 exited and succeeded with status `0`.
+
+## Hidden knobs on Command and CacheCommandMutex
+
+The docs cover `--isolated`, `--isolated=12`, `isolatableId()`, and `isolationLockExpiresAt()`. Dig into `Illuminate\Console\Command` and `CacheCommandMutex` and you'll find three more switches that make this production-ready.
+
+### 1. Make isolation always-on with `$isolated`
+
+By default, `protected $isolated = false;`, which means forgetting `--isolated` lets two runs collide. If a command should *never* overlap—even when someone runs it by hand at 2 AM—flip `$isolated` on the class:
+
+```php title="app/Console/Commands/SyncBilling.php"
+class SyncBilling extends Command implements Isolatable
+{
+    protected $signature = 'billing:sync {tenant}';
+
+    protected $isolated = true; // [!code highlight]
+    protected $isolatedExitCode = self::FAILURE;
+}
+```
+
+Now `php artisan billing:sync 42` is isolated without any flag. You can even set `protected $isolated = 12;` to turn isolation on by default *and* return `12` on overlap in a single property.
+
+### 2. Return a non-zero exit code by default
+
+When `--isolated` is passed without a number, Laravel exits with `0` (`Command::SUCCESS`). That's great for cron jobs where an overlap is harmless, and terrible for CI or Kubernetes Jobs where you want an alert or retry.
+
+Set `protected $isolatedExitCode = 12;` (or `self::FAILURE`) on the command class. Passing `--isolated=19` on the CLI still overrides it per invocation.
+
+### 3. Point isolation locks at a dedicated cache store
+
+By default, `CacheCommandMutex` uses your default cache store. If your app defaults to `file` or `database` cache, but you want cross-server isolation locks in Redis, bind `CommandMutex::class` in `AppServiceProvider::register()`:
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Console\CacheCommandMutex;
+use Illuminate\Console\CommandMutex;
+use Illuminate\Contracts\Cache\Factory as CacheFactory;
+
+public function register(): void
+{
+    $this->app->singleton(CommandMutex::class, function ($app) {
+        return (new CacheCommandMutex($app->make(CacheFactory::class)))
+            ->useStore('redis'); // [!code highlight]
+    });
+}
+```
+
+`Command::commandIsolationMutex()` checks `$this->laravel->bound(CommandMutex::class)` first, so every `Isolatable` command picks up the Redis store automatically.
+
+## Isolatable vs withoutOverlapping() vs Cache::lock()
+
+| Feature | `implements Isolatable` | `Schedule::withoutOverlapping()` | Manual `Cache::lock()->block()` |
+|---|---|---|---|
+| Guards manual `php artisan` / SSH runs | Yes | No (scheduler only) | Yes |
+| Guards deploy hooks & K8s Jobs | Yes | No | Yes |
+| Per-argument lock key | Yes (`isolatableId()`) | No (per scheduled event) | Yes (manual key) |
+| Custom exit code on overlap | Yes (`--isolated=12`) | No | Yes (manual return) |
+| Waits for lock instead of skipping | No (exits immediately) | No (skips run) | Yes (`block($seconds)`) |
+| Default lock TTL on crash | 1 hour (`isolationLockExpiresAt()`) | 24 hours (`withoutOverlapping($mins)`) | Manual TTL |
+
+## Gotchas to know before shipping
+
+<Callout type="gotcha" title="Four things that will bite you if you don't check them">
+
+1. **It does not wait.** `CacheCommandMutex::create()` calls `$lock->get()`, never `$lock->block()`. If you need the second run to queue up behind the first instead of exiting, use [`Cache::withoutOverlapping()` or `Cache::funnel()`](/laravel-cache-withoutoverlapping-funnel).
+2. **`SIGKILL` and OOM kills skip `finally`.** Normal returns and uncaught PHP exceptions release the lock cleanly. A hard kill (`kill -9` or container OOM) does not, so the lock stays held until `isolationLockExpiresAt()` expires (default: 1 hour). Set a tighter TTL for short commands.
+3. **Cache driver matters.** The `array` driver only isolates inside one PHP process (useless across two CLI runs). The `file` driver only isolates on a single host (useless across multiple containers). Use a shared store like `redis`, `memcached`, or `database`. Note that `DynamoDbStore` falls back to `$store->add()` instead of `LockProvider`.
+4. **Separate mutex from `withoutOverlapping()`.** The scheduler stores its mutex under `framework/schedule-...`, while `Isolatable` uses `framework/command-...`. Running `php artisan billing:sync` manually won't see a scheduler-only `withoutOverlapping()` lock—use `--isolated` in your schedule too if you want both to share one lock.
+
+</Callout>
+
+<TryIt title="Try it in 2 minutes">
+
+You don't even need a new command to see `Isolatable` work—`migrate` already implements it:
+
+```bash
+# Inspect the auto-registered --isolated option on migrate
+php artisan help migrate | grep -A 1 -- --isolated
+
+# Safe to run across parallel container entrypoints
+php artisan migrate --force --isolated
+```
+
+If you want to verify overlap exit codes locally with a shared cache driver:
+
+```bash
+# Terminal 1 (holds the lock while running)
+CACHE_STORE=file php artisan billing:sync 42 --isolated=12
+
+# Terminal 2 (run while Terminal 1 is still active)
+CACHE_STORE=file php artisan billing:sync 42 --isolated=12
+echo $? # prints 12
+```
+
+</TryIt>
+
+## How useful is this?
+
+**8.5 / 10.** Anytime an Artisan command touches money, external APIs, migrations, or bulk imports, slapping `implements Isolatable` on the class is a 10-second insurance policy that beats hand-rolling `Cache::lock()` every time. It loses 1.5 points only because it's non-blocking (you can't tell it to wait 10 seconds before giving up) and you still have to remember to configure a shared cache store across servers.
+
+## Recap
+
+- Implement `Illuminate\Contracts\Console\Isolatable` on any Artisan command to get `--isolated` for free, backed by an atomic cache lock.
+- Set `protected $isolated = true` to make a command always isolated, and `protected $isolatedExitCode = 12` to return a non-zero exit code on overlap.
+- Define `isolatableId()` for per-tenant or per-record locks, and `isolationLockExpiresAt()` so a hard-killed worker doesn't block the command for an hour.
+- Bind `CommandMutex::class` to `CacheCommandMutex::useStore('redis')` when your default cache store isn't shared across servers.
+- `php artisan migrate --isolated` works out of the box—use it in multi-container deploys.
+
+## FAQ
+
+<FAQ items={[
+  {
+    q: 'Does Schedule::withoutOverlapping() already do the same thing?',
+    a: 'No. `withoutOverlapping()` only guards runs started by `schedule:run` and uses a separate `framework/schedule-...` mutex key. If you or a deploy script runs the command manually, `withoutOverlapping()` will not stop it. Add `implements Isolatable` and pass `--isolated` in your schedule so every entry point shares one lock.'
+  },
+  {
+    q: 'What happens if my Isolatable command throws an exception?',
+    a: 'Laravel releases the mutex inside a `finally` block in `Command::execute()`, so uncaught exceptions still clean up the lock immediately. Only hard process kills like `SIGKILL` or an OOM kill bypass `finally` and wait for `isolationLockExpiresAt()`.'
+  },
+  {
+    q: 'Can I make a command isolated by default without passing --isolated?',
+    a: 'Yes. Set `protected $isolated = true;` (or an integer exit code like `protected $isolated = 12;`) on your command class. Laravel uses `$this->isolated` as the default value of the `--isolated` option.'
+  },
+  {
+    q: 'Which built-in Laravel commands already support --isolated?',
+    a: 'In Laravel 13.46, both `migrate` (`MigrateCommand`) and `queue:retry-batch` (`RetryBatchCommand`) implement `Isolatable`, so you can pass `--isolated` to either without any setup.'
+  },
+]} />
+
+## Next steps
+
+- [Cache::withoutOverlapping() and Cache::funnel() in Laravel](/laravel-cache-withoutoverlapping-funnel) — when you want concurrent work to wait in line instead of exiting immediately.
+- [Eloquent refreshForUpdate() for route-bound models](/laravel-refreshforupdate-lock-route-bound-model) — row-level database locks when the race is inside an HTTP request.
+- [#[WithoutRelations] for queued jobs](/laravel-withoutrelations-queued-jobs) — another one-line Laravel attribute that prevents silent production pain.
+- [Laravel 13 Artisan Docs: Isolatable Commands](https://laravel.com/docs/13.x/artisan#isolatable-commands)
+
+## Sources
+
+- [Laravel 13.x Documentation — Artisan Console: Isolatable Commands](https://laravel.com/docs/13.x/artisan#isolatable-commands)
+- [Laravel Framework source — `Illuminate\Contracts\Console\Isolatable`](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Contracts/Console/Isolatable.php)
+- [Laravel Framework source — `Illuminate\Console\CacheCommandMutex`](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Console/CacheCommandMutex.php)
+- [Laravel Framework source — `Illuminate\Console\Command`](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Console/Command.php)
