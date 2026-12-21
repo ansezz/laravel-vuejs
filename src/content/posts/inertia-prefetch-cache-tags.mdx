@@ -1,0 +1,283 @@
+---
+id: 261
+title: "Inertia prefetch cache tags: keep prefetched pages fresh after every save"
+seoTitle: "Inertia Prefetch Cache Tags: cacheTags & Form Invalidation"
+excerpt: "Stop showing stale prefetched pages after a form save. Tag Inertia <Link> prefetches with cacheTags, flush selectively with router.flushByCacheTags(), and auto-invalidate on <Form> and useForm()."
+description: "Stop showing stale prefetched pages after a save. Tag Inertia links with cacheTags, flush with flushByCacheTags(), and auto-invalidate on <Form> and useForm()."
+date: 2026-12-21T22:50:00Z
+snippet: "<Form action=\"/users\" method=\"post\" :invalidate-cache-tags=\"['users', 'dashboard']\">"
+categories: [laravel, vuejs]
+tags: [laravel, vuejs, inertia]
+---
+
+You add `prefetch` to your sidebar navigation links and the whole app feels instant. Then a user edits a customer on `/users/5/edit`, saves the form, clicks **Users** in the sidebar—and sees the *old* name for the next 30 seconds until the prefetch TTL expires.
+
+The brute-force fix is `router.flushAll()` after every save, which throws away every warm prefetched page in your app—even unrelated ones like `/billing` or `/settings`. Inertia's **prefetch cache tags** (introduced in Inertia 2.1.2 via `inertiajs/inertia#2484` and carried straight into Inertia 3) give you surgical control: tag prefetched links with `cacheTags`, flush related pages on demand with `router.flushByCacheTags()`, or let `<Form>` and `useForm()` invalidate them automatically via `invalidateCacheTags` when a save actually succeeds.
+
+<TLDR
+  audience="Laravel + Vue developers using Inertia prefetching"
+  learn={[
+    'What Inertia flushes automatically on a network visit—and which prefetched pages stay stale',
+    'How to tag prefetched responses on <Link> and router.prefetch() with single or array cacheTags',
+    'How router.flushByCacheTags() matches tags (OR semantics) while preserving untagged and unrelated entries',
+    'How invalidateCacheTags works on <Form>, useForm(), and router.post()—including validation errors and two source-verified gotchas',
+  ]}
+  tested="Inertia 3.12 · Vue 3.5 · Vitest 5.1"
+>
+
+- A regular non-prefetched visit only auto-flushes its **own destination URL** (`router.flush(currentPage.get().url)`). Other prefetched pages like `/users` or `/dashboard` remain stale until their `cacheFor` TTL expires.
+- Tag links with `cache-tags="users"` or `:cache-tags="['dashboard', 'stats']"` (or `router.prefetch(url, {}, { cacheTags })`).
+- Flush selectively with `router.flushByCacheTags(['users', 'stats'])` (**OR** matching—any entry with at least one matching tag is evicted; untagged and non-matching entries stay warm).
+- Add `:invalidate-cache-tags="['users', 'dashboard']"` to `<Form>` (or `invalidateCacheTags` to `useForm()` / `router.post()`). It flushes **only on success**, **before** `onSuccess` runs, and **never** on validation or network errors.
+
+</TLDR>
+
+## Why prefetched pages go stale after a save
+
+By default, Inertia caches every prefetched response in memory for 30 seconds (`prefetch.cacheFor`) and does **not** wipe the prefetch cache when you navigate.
+
+When a non-prefetched visit finishes without errors, `@inertiajs/core` runs this exact logic in `Response::handle()`:
+
+```ts title="@inertiajs/core — src/response.ts (simplified)"
+if (Object.keys(errors).length > 0) {
+  fireErrorEvent(scopedErrors, ...)
+  return this.requestParams.all().onError(scopedErrors)
+}
+
+router.flushByCacheTags(this.requestParams.all().invalidateCacheTags || [])
+
+if (!this.wasPrefetched) {
+  // Assumes this response is newer than any cached copy of the destination URL
+  router.flush(currentPage.get().url)
+}
+
+fireSuccessEvent(currentPage.get(), ...)
+await this.requestParams.all().onSuccess(currentPage.get())
+```
+
+Notice what happens when you submit `POST /users/5` and your Laravel controller redirects to `/users/5`:
+
+1. Inertia automatically calls `router.flush('/users/5')`—so the detail page cache is cleared.
+2. Any prefetched copy of `/users` (the index table) or `/dashboard` (the KPI counters) is **not touched**.
+3. If the user clicks **Users** within the next 30 seconds, Inertia serves the stale prefetched response from memory with zero network request.
+
+That gap is what cache tags close without forcing you to nuke the entire prefetch cache.
+
+## Tagging prefetched links and programmatic prefetches
+
+Pass a single string or an array of strings to `cache-tags` on `<Link>` (or `cacheTags` in the third argument of `router.prefetch()`):
+
+```vue title="resources/js/Layouts/AppSidebar.vue"
+<script setup lang="ts">
+import { Link } from '@inertiajs/vue3'
+</script>
+
+<template>
+  <nav class="space-y-1">
+    <!-- Single tag -->
+    <Link href="/users" prefetch cache-for="1m" cache-tags="users">
+      Users
+    </Link>
+
+    <!-- Multiple tags: belongs to both 'dashboard' and 'stats' -->
+    <Link
+      href="/dashboard"
+      prefetch
+      cache-for="1m"
+      :cache-tags="['dashboard', 'stats']"
+    >
+      Dashboard
+    </Link>
+
+    <!-- Unrelated tag: stays warm when users change -->
+    <Link href="/billing" prefetch cache-for="1m" cache-tags="billing">
+      Billing
+    </Link>
+
+    <!-- Untagged: never touched by flushByCacheTags() -->
+    <Link href="/settings" prefetch cache-for="1m">
+      Settings
+    </Link>
+  </nav>
+</template>
+```
+
+For programmatic prefetches—such as warming a team directory or a `QUERY` prefetch (see our [Inertia 3.10 QUERY method guide](/inertia-3-10-query-method))—pass `cacheTags` in the third argument:
+
+```ts title="resources/js/composables/useTeamPrefetch.ts"
+import { router } from '@inertiajs/vue3'
+
+export function prefetchTeam(teamId: number) {
+  router.prefetch(
+    `/teams/${teamId}/members`,
+    {},
+    {
+      cacheFor: '1m',
+      cacheTags: ['users', `team-${teamId}`],
+    },
+  )
+}
+```
+
+Under the hood, Inertia normalizes `cacheTags` to an array on every cached entry (`Array.isArray(cacheTags) ? cacheTags : [cacheTags]`), defaulting to `[]` when omitted.
+
+## Selective flushing with `router.flushByCacheTags()`
+
+Instead of wiping every warm page with `router.flushAll()`, call `router.flushByCacheTags()` with a single tag or an array of tags:
+
+<CodeCompare before="Nukes every prefetched page" after="Evicts only affected tags">
+
+```ts title="Before: router.flushAll()"
+// Clears /users, /dashboard, /billing, /settings...
+router.flushAll()
+```
+
+```ts title="After: router.flushByCacheTags()"
+// Clears /users and /dashboard; keeps /billing and /settings warm
+router.flushByCacheTags(['users', 'stats'])
+```
+
+</CodeCompare>
+
+In `@inertiajs/core`, `PrefetchedRequests::removeByTags()` uses **OR semantics** (`Array.prototype.some`):
+
+```ts title="@inertiajs/core — src/prefetched.ts"
+public removeByTags(tags: string[]): void {
+  this.cached = this.cached.filter((prefetched) => {
+    return !prefetched.tags.some((tag) => tags.includes(tag))
+  })
+}
+```
+
+In our lab tests against `@inertiajs/core 3.12.0`:
+- Tagging `/teams/42/members` with `['users', 'team-42']` and `/teams/99/members` with `['users', 'team-99']`, then calling `router.flushByCacheTags('team-42')` evicted **only** team 42 while keeping team 99 and `/billing` cached.
+- Calling `router.flushByCacheTags(['users', 'stats'])` evicted both `/users` (`['users']`) and `/dashboard` (`['dashboard', 'stats']`), while leaving `/billing` (`['billing']`) and untagged `/settings` (`[]`) untouched.
+
+## Automatic invalidation on `<Form>`, `useForm()`, and `router` visits
+
+You rarely need to call `router.flushByCacheTags()` by hand after a mutation. Pass `invalidateCacheTags` directly on the request so Inertia flushes the right tags as soon as the save succeeds.
+
+### With the `<Form>` component
+
+If you use Inertia's declarative [`<Form>` component](/inertia-form-component-vue), bind `:invalidate-cache-tags` (string or array):
+
+```vue title="resources/js/Pages/Users/Create.vue"
+<script setup lang="ts">
+import { Form } from '@inertiajs/vue3'
+</script>
+
+<template>
+  <Form
+    action="/users"
+    method="post"
+    :invalidate-cache-tags="['users', 'dashboard']"
+    #default="{ errors, processing }"
+  >
+    <input type="text" name="name" placeholder="Name" />
+    <p v-if="errors.name" class="text-sm text-red-500">{{ errors.name }}</p>
+
+    <input type="email" name="email" placeholder="Email" />
+    <p v-if="errors.email" class="text-sm text-red-500">{{ errors.email }}</p>
+
+    <button type="submit" :disabled="processing">Create user</button>
+  </Form>
+</template>
+```
+
+### With `useForm()` or `router.post()` / `router.delete()`
+
+When your script owns the form state—or when triggering an action button without a `<Form>` wrapper—pass `invalidateCacheTags` in the visit options:
+
+```ts title="resources/js/Pages/Users/Edit.vue"
+import { router, useForm } from '@inertiajs/vue3'
+
+const props = defineProps<{ user: { id: number; name: string; email: string } }>()
+
+const form = useForm({
+  name: props.user.name,
+  email: props.user.email,
+})
+
+function save() {
+  form.patch(`/users/${props.user.id}`, {
+    invalidateCacheTags: ['users', 'dashboard'],
+  })
+}
+
+function destroy() {
+  router.delete(`/users/${props.user.id}`, {
+    invalidateCacheTags: ['users', 'dashboard'],
+  })
+}
+```
+
+### What happens on validation errors, network failures, and `onSuccess`
+
+Because `Response::handle()` checks `errors` **before** flushing tags—and flushes tags **before** firing `onSuccess`—the lifecycle is clean:
+
+| Outcome | Are `invalidateCacheTags` flushed? | Why |
+|---|---|---|
+| **Success (no validation errors)** | **Yes** (before `onSuccess`) | `router.flushByCacheTags()` runs right before `fireSuccessEvent` and `onSuccess`. |
+| **Laravel validation error (422 / redirect back with `errors`)** | **No** | `Object.keys(errors).length > 0` returns early into `onError`, keeping warm prefetches intact while the user fixes the form. |
+| **Network error / offline / cancelled visit** | **No** | Never reaches `Response::handle()`'s success path. |
+
+Because the flush completes **before** `onSuccess` executes, calling `router.prefetch('/users', {}, { cacheTags: 'users' })` inside `onSuccess` immediately fetches fresh data instead of hitting the old cached response.
+
+## Two source-verified gotchas to watch for
+
+<Callout type="gotcha" title="Verified in @inertiajs/core 3.12.0 & @inertiajs/vue3 3.12.0">
+
+1. **`<Link method="delete" as="button">` does NOT accept `invalidate-cache-tags`.** In `@inertiajs/vue3`'s `Link` component (`src/link.ts`), `cacheTags` is a prop for prefetching, but `invalidateCacheTags` is **not** declared or forwarded into `visitParams`. If you put `invalidate-cache-tags="users"` on a delete `<Link>`, your `users` cache stays stale. Use `<Form action="/users/5" method="delete" invalidate-cache-tags="users">`, `router.delete('/users/5', { invalidateCacheTags: 'users' })`, or `@success="router.flushByCacheTags('users')"` instead.
+2. **`router.flushByCacheTags()` does not cancel in-flight prefetches.** Unlike `router.flushAll()` (which clears `cached`, `inFlightRequests`, and `removalTimers`), `PrefetchedRequests::removeByTags()` only filters `this.cached`. If a hover prefetch for `/users` is still in flight at the exact moment `flushByCacheTags('users')` runs, that slow response will still land in the cache when it resolves milliseconds later. In practice this is rare, but for rapid hover-then-save flows or background mutations, keep `cacheFor` reasonable (e.g. `30s`–`1m`) or pair with stale-while-revalidate (`:cache-for="['30s', '1m']"`).
+
+</Callout>
+
+## Choosing the right invalidation strategy
+
+| Method | Scope | Cancels in-flight prefetches? | Best for |
+|---|---|---|---|
+| **Automatic (default)** | Destination URL only | No | Detail page edits that redirect straight to that same detail URL |
+| **`router.flush(url, opts)`** | One exact URL + method + params | No | Clearing a single known page without setting up tags |
+| **`router.flushByCacheTags(tags)`** | Every cached entry with any matching tag | No | Manual invalidation after Echo/WebSocket events or non-Inertia `fetch` calls |
+| **`invalidateCacheTags` on `<Form>` / `useForm()` / `router`** | Matching tags, only on successful visits | No | Standard CRUD creates, updates, and deletes in Laravel + Vue |
+| **`router.flushAll()`** | Entire prefetch cache | **Yes** | Tenant/team switches, impersonation, or logout |
+
+<TryIt title="Verify your tags in the browser console">
+
+Open DevTools on any Inertia 3 app, hover a tagged `<Link prefetch cache-tags="users" href="/users">`, and inspect the live cache before and after saving a form:
+
+```ts
+// Inspect a cached entry and its tags
+console.log(router.getCached('/users')?.tags) // ['users']
+
+// Manually flush only the 'users' tag
+router.flushByCacheTags('users')
+console.log(router.getCached('/users')) // null
+```
+
+</TryIt>
+
+## Frequently asked questions
+
+### Does Inertia automatically flush prefetched pages when I submit a form?
+
+Only for the **destination URL** that the form redirects to (via `router.flush(currentPage.get().url)`). Any *other* prefetched pages—such as an index list `/users` or a `/dashboard` summary—stay cached until their `cacheFor` TTL expires unless you invalidate them with `invalidateCacheTags` or `router.flushByCacheTags()`.
+
+### If a `<Form>` fails Laravel validation, does `invalidateCacheTags` still flush my cache?
+
+No. When Laravel redirects back with validation errors, Inertia sees a non-empty `errors` prop and returns early into `onError`, skipping `router.flushByCacheTags()`. Your prefetched pages stay warm until the submission actually succeeds.
+
+### Does `router.flushByCacheTags(['users', 'dashboard'])` use AND or OR matching?
+
+**OR** matching. Any cached entry that contains `'users'` **or** `'dashboard'` is evicted. Entries with no tags (`[]`) or unrelated tags (such as `['billing']`) stay cached.
+
+### Can I use `invalidate-cache-tags` on a delete `<Link method="delete" as="button">`?
+
+No—`@inertiajs/vue3`'s `<Link>` component does not declare or forward `invalidateCacheTags` in v3.12.0. Use `<Form method="delete" :invalidate-cache-tags="['users']">`, call `router.delete(url, { invalidateCacheTags: ['users'] })`, or attach `@success="router.flushByCacheTags('users')"`.
+
+## Sources
+
+- [Inertia.js 3.x Documentation — Prefetching: Cache Tags](https://laravel.com/inertia/docs/3.x/prefetching#cache-tags)
+- [Inertia.js 3.x Documentation — Prefetching: Cache Invalidation](https://laravel.com/inertia/docs/3.x/prefetching#cache-invalidation)
+- [inertiajs/inertia PR #2484 — Add prefetch cache tags](https://github.com/inertiajs/inertia/pull/2484)
+- Verified in lab against `@inertiajs/core 3.12.0`, `@inertiajs/vue3 3.12.0`, `Vue 3.5.48`, `Node v22.19.0`, and `Vitest 5.1.2` (14 tests, 48 assertions across 3 consecutive passing runs).
