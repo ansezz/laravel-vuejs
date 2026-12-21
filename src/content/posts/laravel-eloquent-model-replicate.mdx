@@ -1,0 +1,345 @@
+---
+id: 257
+title: "Laravel Model replicate(): duplicate a record (and what it skips)"
+seoTitle: "Laravel Model replicate(): Copy Records, Gotchas & Relations"
+excerpt: "Duplicate Eloquent models in one call with replicate(), plus the real gotchas: loaded relations, SoftDeletes, unique columns, UUIDs, and #[Refreshes]."
+date: 2026-12-21T15:30:00Z
+snippet: "$copy = $invoice->replicate(['slug', 'published_at']);"
+categories: [laravel]
+tags: [laravel, php]
+---
+
+Every SaaS app eventually gets a "Duplicate" button in Vue—clone an invoice, copy a product listing, or spin up a draft from last month's campaign. The first instinct is to write a 20-line `Invoice::create([...])` mapping every column by hand, which breaks the moment someone adds a migration and forgets the duplicate controller.
+
+Eloquent already has `Model::replicate()`. It copies a model's attributes into a fresh, unsaved instance in one call—and in Laravel 13 it automatically strips more than just the primary key and timestamps. The catch is what it **still** carries over quietly: loaded relations in memory, `deleted_at` on soft-deleted rows, and any `UNIQUE` columns you forgot to exclude.
+
+<TLDR
+  audience="Laravel and Vue developers building Duplicate/Clone actions on Eloquent models"
+  learn={[
+    'Exactly which columns replicate() strips by default in Laravel 13 (PK, timestamps, uniqueIds, #[Refreshes], laravel_through_key)',
+    'Why loaded relations still appear on the copy in memory without being saved to the database',
+    'How to deep-clone hasMany and belongsToMany (with pivot data) safely inside DB::transaction()',
+    'The real gotchas: SoftDeletes deleted_at, unique constraints, replicating events, and replicateQuietly()',
+  ]}
+  tested="Laravel 13.46 · PHP 8.4 · Pest 4.7"
+>
+
+- `$model->replicate()` returns a new, unsaved model (`exists === false`) with the primary key, `created_at`, `updated_at`, `uniqueIds()` (UUID/ULID), `#[Refreshes]` columns, and `laravel_through_key` stripped automatically.
+- Pass `$except` (`$invoice->replicate(['slug', 'published_at'])`) to drop unique or status columns, then chain `fill()` or `forceFill()` before `save()`.
+- **Biggest trap:** `replicate()` calls `setRelations($this->relations)`. Already-loaded relations ride along in memory pointing at the *original* model's rows, but `save()` never persists them—call `unsetRelations()` before returning the copy to Vue/Inertia.
+- **Second trap:** `SoftDeletes` `deleted_at` is *not* stripped by default. Replicating a trashed record creates a copy that is born already soft-deleted unless you exclude `deleted_at`.
+
+</TLDR>
+
+## What `replicate()` actually strips (and what it keeps)
+
+In Laravel 13, `Illuminate\Database\Eloquent\Model::replicate()` builds a default exclusion list before copying the raw attributes onto `new static`:
+
+```php title="Illuminate/Database/Eloquent/Model.php (Laravel 13.46)"
+$defaults = array_values(array_filter([
+    $this->getKeyName(),
+    $this->getCreatedAtColumn(),
+    $this->getUpdatedAtColumn(),
+    ...$this->uniqueIds(),
+    ...$this->refreshes,
+    'laravel_through_key',
+]));
+```
+
+That single array explains almost every surprise people run into:
+
+- **Primary key & timestamps** (`id`, `created_at`, `updated_at`) are always stripped. Saving generates a new ID and fresh timestamps.
+- **UUIDs and ULIDs** (`HasUuids`, `HasUlids`) implement `uniqueIds()`. Even if you define a *secondary* UUID column in `uniqueIds()` alongside `id`, `replicate()` strips both and generates brand-new identifiers on `save()`.
+- **`#[Refreshes]` columns (Laravel 13)** are listed in `$this->refreshes`, so database-computed or default-revision columns are stripped and re-initialized by the database on insert.
+- **`laravel_through_key`** is stripped, so duplicating a model fetched via `hasManyThrough` won't crash with an unknown column SQL error.
+- **Raw attributes & dirty state:** Eloquent uses `setRawAttributes($attributes)` without syncing `$original`, so `$copy->exists` is `false`, `$copy->wasRecentlyCreated` is `false`, and `$copy->isDirty()` is `true` for every copied attribute.
+
+<Diagram
+  name="laravel-replicate-flow"
+  alt="Flowchart showing an original Eloquent model passed to replicate(['slug']), splitting into automatically stripped columns versus copied attributes and in-memory relations, firing the replicating event on an unsaved copy, and saving cleanly inside a transaction."
+  caption="What Model::replicate() strips, keeps in memory, and leaves for you to handle on save."
+/>
+
+## The usual way vs the gem
+
+Hand-copying columns into `create()` drifts out of sync with your migrations. `replicate()` copies every non-excluded column automatically and lets you override only what must change.
+
+<CodeCompare before="Manual Invoice::create()" after="$invoice->replicate()">
+
+```php title="app/Http/Controllers/InvoiceDuplicateController.php"
+$copy = Invoice::create([
+    'customer_id' => $invoice->customer_id,
+    'title' => $invoice->title,
+    'currency' => $invoice->currency,
+    'subtotal_cents' => $invoice->subtotal_cents,
+    'tax_cents' => $invoice->tax_cents,
+    'total_cents' => $invoice->total_cents,
+    'notes' => $invoice->notes,
+    // Forget to update this when a new column ships!
+    'number' => $nextNumber,
+    'slug' => $nextSlug,
+    'status' => 'draft',
+    'published_at' => null,
+]);
+```
+
+```php title="app/Http/Controllers/InvoiceDuplicateController.php"
+$copy = $invoice->replicate(['slug', 'published_at']) // [!code ++]
+    ->fill([ // [!code ++]
+        'number' => $nextNumber,
+        'slug' => $nextSlug,
+        'status' => 'draft',
+    ]);
+
+$copy->unsetRelations(); // [!code ++]
+$copy->save(); // [!code ++]
+```
+
+</CodeCompare>
+
+## Excluding columns with `$except`, `fill()`, and `forceFill()`
+
+Passing an array to `replicate($except)` **merges** your list with `$defaults`—you never lose automatic stripping of `id` or timestamps when you pass `$except`.
+
+Use `$except` for two kinds of columns:
+
+1. **Columns with a `UNIQUE` index** (like `slug`, `sku`, or `code`). If you forget to exclude or replace a unique column, `$copy->save()` immediately throws a `QueryException` on the database unique constraint.
+2. **Lifecycle columns** you want reset to `null` or a database default (like `published_at`, `sent_at`, or `approved_by`).
+
+After `replicate()`, chain `fill()` for mass-assignable attributes or `forceFill()` when you need to set guarded columns before saving:
+
+```php title="app/Actions/DuplicateInvoice.php"
+$copy = $invoice->replicate(['slug', 'published_at'])
+    ->fill([
+        'number' => $invoice->number.'-COPY',
+        'slug' => $invoice->slug.'-copy-'.now()->timestamp,
+        'status' => 'draft',
+    ]);
+
+// Need to set a non-fillable column like team_id or deleted_at?
+$copy->forceFill([
+    'deleted_at' => null,
+])->save();
+```
+
+## The loaded-relations trap (and how to deep-clone properly)
+
+This is the single most common bug with `replicate()`. Look at the line right after `setRawAttributes()` in Laravel's `Model::replicate()`:
+
+```php title="Illuminate/Database/Eloquent/Model.php"
+$instance->setRawAttributes($attributes);
+$instance->setRelations($this->relations); // [!code highlight]
+$instance->fireModelEvent('replicating', false);
+```
+
+If `$invoice` had `items` or `tags` eager-loaded before you called `replicate()`:
+
+- `$copy->relationLoaded('items')` is `true`.
+- `$copy->items` contains the **original** invoice's `InvoiceItem` models (whose `invoice_id` still points to `$invoice->id`).
+- Calling `$copy->save()` does **not** insert any `invoice_items` or pivot rows. `$copy->fresh()->items` is completely empty.
+- If you pass `$copy` straight into an Inertia response or JSON resource without calling `$copy->unsetRelations()`, Vue renders the original invoice's line items on a copy that has zero rows in the database.
+
+When you *do* want to duplicate `hasMany` children and `belongsToMany` pivots (including pivot columns like `sort_order`), wrap the whole operation in `DB::transaction()`:
+
+```php title="app/Actions/DuplicateInvoice.php"
+use Illuminate\Support\Facades\DB;
+
+$copy = DB::transaction(function () use ($invoice) {
+    $clone = $invoice->replicate(['slug', 'published_at'])
+        ->fill([
+            'number' => $invoice->number.'-COPY',
+            'slug' => $invoice->slug.'-copy-'.now()->timestamp,
+            'status' => 'draft',
+        ]);
+
+    $clone->unsetRelations(); // [!code highlight]
+    $clone->save();
+
+    // 1. Deep-clone hasMany children
+    foreach ($invoice->items as $item) {
+        $clone->items()->save($item->replicate(['invoice_id'])); // [!code highlight]
+    }
+
+    // 2. Copy belongsToMany pivots (preserving extra pivot columns)
+    $pivotData = $invoice->tags->mapWithKeys(
+        fn ($tag) => [$tag->id => ['sort_order' => $tag->pivot->sort_order]]
+    )->all();
+
+    $clone->tags()->attach($pivotData);
+
+    return $clone;
+});
+```
+
+Notice `$item->replicate(['invoice_id'])` passed into `$clone->items()->save(...)`—Eloquent sets `invoice_id` to the new `$clone->id` automatically, and every child gets its own new primary key and timestamps.
+
+## `SoftDeletes`, `HasUuids`/`HasUlids`, and `#[Refreshes]`
+
+### SoftDeletes: `deleted_at` is NOT stripped by default
+
+If an admin duplicates a soft-deleted record (fetched with `withTrashed()`), `replicate()` **copies `deleted_at` verbatim**. Saving it inserts a brand-new row that is already soft-deleted and invisible to normal queries.
+
+Exclude it explicitly whenever your model uses `SoftDeletes`:
+
+```php
+$activeCopy = $trashedInvoice->replicate([
+    'slug',
+    $trashedInvoice->getDeletedAtColumn(), // [!code highlight]
+]);
+```
+
+### `HasUuids` and `HasUlids`
+
+Both traits override `uniqueIds()`. Because `replicate()` spreads `...$this->uniqueIds()` into `$defaults`, every UUID or ULID column returned by `uniqueIds()` is stripped automatically—and Eloquent generates fresh identifiers when you call `save()`.
+
+```php
+class Contract extends Model
+{
+    use HasUuids;
+
+    public function uniqueIds(): array
+    {
+        return ['id', 'public_uuid']; // Both are stripped on replicate() and regenerated on save()
+    }
+}
+```
+
+### `#[Refreshes]` in Laravel 13
+
+If your model marks database-managed columns with Laravel 13's `#[Refreshes(['db_revision'])]` attribute, `replicate()` strips those columns too via `...$this->refreshes`. On `save()`, the database applies its default or trigger value instead of copying the old revision number.
+
+## The `replicating` event and `replicateQuietly()`
+
+`replicate()` fires a `replicating` model event on the **new copy** (not the original). That makes it ideal for centralizing default copy behavior—like appending `" (Copy)"` or resetting status to `"draft"`:
+
+```php title="app/Models/Invoice.php"
+protected static function booted(): void
+{
+    static::replicating(function (Invoice $replica) {
+        $replica->title = $replica->title.' (Copy)';
+        $replica->status = 'draft';
+    });
+}
+```
+
+Two subtle details verified in the lab:
+
+1. **You cannot halt `replicate()` by returning `false`.** Laravel invokes `$instance->fireModelEvent('replicating', false)` with `$halt = false`. Unlike `creating` or `saving`, returning `false` from a `replicating` listener does *not* abort replication.
+2. **Use `replicateQuietly()` to bypass listeners.** In seeders, imports, or tests where you don't want the `replicating` listener to append `" (Copy)"`, call `$invoice->replicateQuietly(['slug'])`.
+
+## Wiring a Vue / Inertia "Duplicate" button
+
+On the Vue side, a Duplicate button is a single `router.post()` call to your duplicate endpoint, which redirects to the newly created draft's edit page:
+
+```vue title="resources/js/Pages/Invoices/Show.vue"
+<script setup lang="ts">
+import { router } from '@inertiajs/vue3'
+import { ref } from 'vue'
+
+const props = defineProps<{ invoice: { id: number; number: string } }>()
+const duplicating = ref(false)
+
+function duplicate() {
+  router.post(`/invoices/${props.invoice.id}/duplicate`, {}, {
+    onStart: () => (duplicating.value = true),
+    onFinish: () => (duplicating.value = false),
+  })
+}
+</script>
+
+<template>
+  <button :disabled="duplicating" @click="duplicate">
+    {{ duplicating ? 'Duplicating…' : 'Duplicate' }}
+  </button>
+</template>
+```
+
+## Quick reference: what `replicate()` copies vs strips
+
+| Item | Behavior in `replicate()` | What to do |
+|---|---|---|
+| Primary key (`id`) | Stripped automatically | Nothing—new key assigned on `save()` |
+| `created_at` / `updated_at` | Stripped automatically | Nothing—fresh timestamps on `save()` |
+| `HasUuids` / `HasUlids` (`uniqueIds()`) | Stripped automatically | Nothing—fresh UUID/ULID generated on `save()` |
+| `#[Refreshes]` columns | Stripped automatically | Database default/trigger runs on `save()` |
+| `laravel_through_key` | Stripped automatically | Safe to replicate `hasManyThrough` models |
+| `UNIQUE` columns (`slug`, `sku`) | **Copied** | Pass in `$except` and assign a new value |
+| `SoftDeletes` `deleted_at` | **Copied** | Exclude `$model->getDeletedAtColumn()` |
+| Loaded relations (`$this->relations`) | **Copied in memory only** | Call `unsetRelations()`, clone children in `DB::transaction()` |
+| Unloaded relations | Not loaded, not copied | Query and clone explicitly if needed |
+
+## Gotchas to know before shipping
+
+<Callout type="gotcha" title="Four things that will bite you if you don't check them">
+
+1. **Stale in-memory relations.** If the original model was eager-loaded (`Invoice::with('items')->find($id)`), `$copy->items` silently points to the original's rows until you call `$copy->unsetRelations()`. Never serialize `$copy` straight to Inertia or JSON without clearing or reloading relations first.
+2. **Trashed models stay trashed.** Replicating a soft-deleted model copies `deleted_at`. Your user clicks "Duplicate" on an archived template, gets a 201, and then gets a 404 on the redirect because the copy is already soft-deleted. Always exclude `deleted_at`.
+3. **Unique constraint collisions.** `replicate()` knows nothing about your database's `UNIQUE` indexes. Always list unique columns in `$except` and generate a fresh value before `save()`.
+4. **Returning `false` in `replicating` does nothing.** Because `fireModelEvent('replicating', false)` is non-halting, enforce authorization in a Policy or Form Request *before* calling `replicate()`, not inside a `replicating` listener.
+
+</Callout>
+
+<TryIt title="Try it in 2 minutes">
+
+Open `php artisan tinker` in any Laravel app and inspect what `replicate()` strips and keeps on one of your models:
+
+```php
+$original = App\Models\Invoice::with('items')->first();
+$copy = $original->replicate(['slug']);
+
+// Unsaved, PK & timestamps stripped
+dump($copy->exists, $copy->getKey(), $copy->created_at);
+
+// Watch the loaded-relations trap in action:
+dump($copy->relationLoaded('items')); // true!
+$copy->unsetRelations();
+dump($copy->relationLoaded('items')); // false
+```
+
+</TryIt>
+
+## How useful is this?
+
+**8.5 / 10.** Anytime a feature needs "Duplicate", "Save as template", or "Clone draft", `replicate()` eliminates brittle column-by-column arrays and automatically stays in sync with future migrations, UUIDs, ULIDs, and Laravel 13's `#[Refreshes]` attribute. It drops 1.5 points purely because carrying over `$this->relations` in memory and copying `deleted_at` catch almost every developer off guard at least once.
+
+## Recap
+
+- Call `$model->replicate($except)` to clone an Eloquent model into an unsaved instance without its primary key, timestamps, `uniqueIds()`, `#[Refreshes]` columns, or `laravel_through_key`.
+- Always pass unique columns and `deleted_at` (for `SoftDeletes` models) in `$except`, then chain `fill()` or `forceFill()` before `save()`.
+- Call `$copy->unsetRelations()` right after `replicate()` so eager-loaded relations from the original don't leak into your Vue/Inertia response.
+- Wrap `hasMany` and `belongsToMany` cloning inside `DB::transaction()` so partial failures never leave orphaned copies.
+- Use `static::replicating()` for default copy mutations and `replicateQuietly()` when you need to skip them.
+
+## FAQ
+
+<FAQ items={[
+  {
+    q: 'Does replicate() automatically save the new model to the database?',
+    a: 'No. `replicate()` only returns an unsaved model instance in memory (`$copy->exists === false`). You must call `$copy->save()` (or `push()`) after adjusting any unique columns or attributes.'
+  },
+  {
+    q: 'Does replicate() copy relationships?',
+    a: 'Not in the database. It copies already-loaded relations *in memory* via `setRelations($this->relations)`, which still point to the original model\'s foreign keys and are never persisted by `save()`. Call `unsetRelations()` on the copy and clone `hasMany` or `belongsToMany` rows explicitly inside `DB::transaction()`.'
+  },
+  {
+    q: 'What happens when you replicate a soft-deleted Eloquent model?',
+    a: 'Because `deleted_at` is not in `replicate()`\'s default exclusion list, the copy keeps the original `deleted_at` timestamp and is saved as already soft-deleted. Pass `$model->getDeletedAtColumn()` in `$except` (or set `deleted_at = null`) to create an active copy.'
+  },
+  {
+    q: 'How do I skip the replicating model event?',
+    a: 'Call `$model->replicateQuietly($except)`. It wraps `replicate()` inside `static::withoutEvents()` so `replicating` listeners do not run.'
+  },
+]} />
+
+## Next steps
+
+- [Eloquent refreshForUpdate(): lock a route-bound model inside a transaction](/laravel-refreshforupdate-lock-route-bound-model) — pair transactions with row-level locks when duplicating or updating contested records.
+- [#[WithoutRelations] for queued jobs](/laravel-withoutrelations-queued-jobs) — another place where loaded Eloquent relations quietly tag along unless you strip them.
+- [withoutTimestamps() and saveQuietly() in Eloquent](/laravel-withouttimestamps-savequietly) — control timestamps and model events cleanly when saving copies.
+- [Laravel 13 Eloquent Docs: Replicating Models](https://laravel.com/docs/13.x/eloquent#replicating-models)
+
+## Sources
+
+- [Laravel 13.x Documentation — Eloquent: Replicating Models](https://laravel.com/docs/13.x/eloquent#replicating-models)
+- [Laravel Framework source — `Illuminate\Database\Eloquent\Model::replicate()`](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Eloquent/Model.php)
+- [Laravel Framework source — `Illuminate\Database\Eloquent\Attributes\Refreshes`](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Eloquent/Attributes/Refreshes.php)
