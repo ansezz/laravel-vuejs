@@ -1,0 +1,397 @@
+---
+id: 262
+title: "Vue defineModel(): two-way v-model on custom inputs, with modifiers"
+seoTitle: "Vue defineModel(): v-model Modifiers on Custom Inputs"
+excerpt: "Replace props + emit boilerplate with Vue defineModel(), add custom modifiers like .capitalize, and avoid the default-value and Inertia Form gotchas."
+description: "Build two-way custom inputs with Vue defineModel(), add custom v-model modifiers like .capitalize, and dodge the default, .lazy and Inertia Form gotchas."
+date: 2026-12-22T13:50:00Z
+snippet: "const [model, modifiers] = defineModel()"
+categories: [vuejs, laravel]
+tags: [vuejs, inertia, laravel, typescript]
+---
+
+Every reusable form input in a Laravel + Vue app ends up with the same four lines: a `modelValue` prop, an `update:modelValue` emit, a `:value` binding and an `input` handler. Multiply that by first name, last name, price and slug, and your inputs folder turns into copy-paste.
+
+Since Vue 3.4, `defineModel()` collapses that boilerplate into one line and returns a ref you can bind straight to a native `input`. Destructure it as `const [model, modifiers] = defineModel()` and your component can also support modifiers such as `v-model.capitalize` or `v-model:title.slug`.
+
+We ran 25 Vitest tests against Vue 3.5.48 (real SFCs compiled by `vitejs/plugin-vue`) and Inertia 3.12. Most of it works as the docs say. A few things don't, and one common assumption about `.trim` is wrong in current Vue.
+
+<TLDR
+  audience="Vue 3 developers building reusable form inputs for Laravel + Inertia apps"
+  learn={[
+    'How defineModel() replaces the props + emit boilerplate, including named and multiple v-model bindings',
+    'How to support custom modifiers with get/set transformers',
+    'What .trim, .number and .lazy really do on a custom component in Vue 3.5',
+    'The default-value desync and the Inertia <Form> gotcha that submits raw, untransformed text',
+  ]}
+  tested="Vue 3.5.48 · @vitejs/plugin-vue 6.1.2 · @inertiajs/vue3 3.12.0 · Vitest 5.1.2"
+>
+
+- `const model = defineModel()` declares a `modelValue` prop and an `update:modelValue` event. Bind the ref to a native input with `v-model="model"`.
+- `defineModel('firstName')` maps to `v-model:first-name`. Modifiers on a named model arrive as `firstNameModifiers`.
+- Custom modifiers: `const [model, modifiers] = defineModel({ set(value) { ... } })`. `set()` runs when the **child** writes; `get()` runs when the child **reads**, including the initial value.
+- In Vue 3.5.48, `.trim` and `.number` **are** applied automatically when a child component emits `update:*`. `.lazy` is **not**: your component has to implement it.
+- A `default` on `defineModel()` is never sent to the parent, so parent and child can disagree until the child writes a different value.
+
+</TLDR>
+
+## Before and after: drop the boilerplate
+
+<CodeCompare before="Props + emit" after="defineModel()">
+
+```vue title="resources/js/Components/TextInput.vue"
+<script setup lang="ts">
+const props = defineProps<{ modelValue?: string }>()
+const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
+<\/script>
+
+<template>
+  <input
+    :value="props.modelValue"
+    @input="emit('update:modelValue', ($event.target as HTMLInputElement).value)"
+  />
+</template>
+```
+
+```vue title="resources/js/Components/TextInput.vue"
+<script setup lang="ts">
+const model = defineModel<string>()
+<\/script>
+
+<template>
+  <input v-model="model" />
+</template>
+```
+
+</CodeCompare>
+
+The compiler expands `defineModel()` into the same prop and emit, so nothing changes for the parent: `v-model="name"` still works. In our lab, both versions passed the same two-way checks: typing in the child updated the parent, and changing the parent updated the input.
+
+`defineModel` is a compiler macro, so don't import it. It only works inside `script setup`.
+
+## Named and multiple v-model bindings
+
+Pass a name to bind something other than `modelValue`. Kebab-case in the template maps to camelCase in the component:
+
+```vue title="resources/js/Components/UserName.vue"
+<script setup lang="ts">
+const firstName = defineModel<string>('firstName')
+const lastName = defineModel<string>('lastName')
+<\/script>
+
+<template>
+  <input v-model="firstName" autocomplete="given-name" />
+  <input v-model="lastName" autocomplete="family-name" />
+</template>
+```
+
+```vue title="resources/js/Pages/Profile/Edit.vue"
+<UserName
+  v-model:first-name="form.first_name"
+  v-model:last-name="form.last_name"
+/>
+```
+
+Each binding is independent. In the lab, typing in the first input changed only `first`, and typing in the second changed only `last`.
+
+## Options: required, type and the default-value gotcha
+
+`defineModel()` accepts the same options as a prop: `required`, `type`, `default` and validators. For a named model, the options come second: `defineModel('title', { required: true })`.
+
+- `required: true`: Vue warns `Missing required prop: "modelValue"` when the parent doesn't bind `v-model`.
+- `type: String`: this is a runtime check, not a conversion. Passing `42` keeps it a number and only logs `Invalid prop: type check failed`.
+
+<Callout type="gotcha" title="A default never reaches the parent">
+
+If the child declares `defineModel({ default: 1 })` and the parent binds `v-model="myRef"` where `myRef` is `undefined`, the child shows **1** while the parent still holds **undefined**. Vue documents this desync, and our lab reproduced it.
+
+It gets worse on the first interaction. When the child increments, it starts from its local default, so the parent jumps from `undefined` to **2**. If your Laravel form then submits `null` or a surprise `2`, this is why.
+
+Two more default traps showed up in the lab:
+
+1. **Writing the default value emits nothing.** With `default: 'guest'` and an undefined parent, the child setting `model = 'guest'` did not emit `update:modelValue`, because the value didn't change from the child's point of view. The parent stayed `undefined`.
+2. **Mutating a default array in place emits nothing.** With `default: () => []`, calling `model.value.push('new')` left the parent `undefined` and didn't even re-render the child. Reassigning `model.value = [...model.value, 'new']` emitted correctly.
+
+</Callout>
+
+The fix is simple: give the parent a real initial value (`const myRef = ref(1)`, or the value from your Inertia props) instead of relying on the child's default. Treat child defaults as a fallback for display, not as form state.
+
+## Built-in modifiers: what .trim, .number and .lazy really do
+
+On a native `input`, `v-model.trim`, `v-model.number` and `v-model.lazy` are handled by Vue. On a custom component, the modifiers are passed down as a prop (`modelModifiers`), and the usual advice is that the component must implement them itself.
+
+For Vue 3.5.48, that advice is only partly true. We mounted a child that does nothing with modifiers, just `const [model, modifiers] = defineModel()` and `input v-model="model"`:
+
+| Parent binding | Child handles modifiers? | Parent value after typing | Verdict |
+|---|---|---|---|
+| `v-model.trim` + typing `  spaced  ` | No | `"spaced"` | Applied automatically |
+| `v-model.number` + typing `42` | No | `42` (number) | Applied automatically |
+| `v-model.number` + typing `3.50` | No | `3.5` (number) | Applied automatically |
+| `v-model.number` + typing `abc` | No | `"abc"` (string) | Left alone |
+| `v-model.trim.number` + typing `  7 ` | No | `7` (number) | Both applied |
+| `v-model.lazy` + typing | No | Updates on every `input` event | **Not** applied |
+
+The reason is in Vue's runtime: when a component emits an event starting with `update:`, `emit()` checks the matching modifiers and trims strings and casts numbers before calling the parent's handler. So `.trim` and `.number` work on custom components for free, as long as the value travels through the `update:*` event.
+
+<Callout type="heads-up" title="Limits of the automatic trim and number">
+
+- It only runs on **child updates**. If the parent sets `text = '  padded  '` in code, the value and the input keep their spaces.
+- Right after the `input` event, the DOM input still shows the spaces. Vue syncs the input back to the trimmed prop on the next render.
+- `.number` uses loose conversion: `007` becomes `7`, and `3.50` becomes `3.5`. Don't use it for values where leading zeros matter, like postal codes or phone numbers.
+- `.lazy` is never automatic on a component. If you want "update on change", listen to `change` yourself (see the table further down).
+
+</Callout>
+
+## Custom modifiers with get and set
+
+Custom modifiers like `.capitalize`, `.uppercase` or `.slug` are always your job. Destructure the modifiers and transform the value in `set()`:
+
+```vue title="resources/js/Components/NameInput.vue"
+<script setup lang="ts">
+const [model, modifiers] = defineModel<string>({
+  set(value) {
+    if (modifiers.capitalize && value) {
+      return value.charAt(0).toUpperCase() + value.slice(1)
+    }
+    return value
+  },
+})
+<\/script>
+
+<template>
+  <input v-model="model" />
+</template>
+```
+
+```vue title="resources/js/Pages/Profile/Edit.vue"
+<NameInput v-model.capitalize="form.name" />
+```
+
+In the lab, typing `grace` set the parent to `Grace`. Without the modifier (plain `v-model="form.name"`), the same component left `grace` unchanged.
+
+### set() does not run on the initial value
+
+`set()` only runs when the **child writes** to the model. It does not run when the component mounts, and it does not run when the parent changes the value.
+
+In the lab, the parent started with `ada` and `v-model.capitalize`. The child displayed `ada`, not `Ada`. After the user typed `grace`, the parent received `Grace`. Then the parent set `lovelace` in code, and the child displayed `lovelace` unchanged.
+
+If the displayed value must always be transformed, add `get()`:
+
+```vue title="resources/js/Components/NameInput.vue"
+<script setup lang="ts">
+const capitalize = (v: string) =>
+  v ? v.charAt(0).toUpperCase() + v.slice(1) : v
+
+const [model, modifiers] = defineModel<string>({
+  get(value) {
+    return modifiers.capitalize && typeof value === 'string' ? capitalize(value) : value
+  },
+  set(value) {
+    return modifiers.capitalize && typeof value === 'string' ? capitalize(value) : value
+  },
+})
+<\/script>
+
+<template>
+  <input
+    :value="model"
+    @input="model = ($event.target as HTMLInputElement).value"
+  />
+</template>
+```
+
+With `get()`, the initial `ada` displayed as `Ada` while the parent still held `ada` until the next write. Note the template: we bind `:value` and `input` instead of `v-model="model"`, so the transformed getter is what the input shows.
+
+### Watch the order when combining modifiers
+
+The automatic `.trim` runs **after** your `set()`, on the emitted value. With `v-model.capitalize.trim` and a capitalize transform that doesn't trim first, typing `  grace  ` gave the parent `grace`: the leading space meant `charAt(0)` uppercased a space, and then Vue trimmed it. If your component supports both, trim inside `set()` before capitalizing.
+
+## Named model modifiers
+
+For a named model, the modifiers object is named after it: `v-model:title.capitalize` gives you `titleModifiers`. Each named model gets its own object.
+
+```vue title="resources/js/Components/SlugInput.vue"
+<script setup lang="ts">
+const [title, titleModifiers] = defineModel<string>('title', {
+  set(value) {
+    let v = value
+    if (typeof v !== 'string') return v
+    if (titleModifiers.trim) v = v.trim()
+    if (titleModifiers.slug) {
+      v = v.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+    }
+    return v
+  },
+})
+<\/script>
+
+<template>
+  <input v-model="title" />
+</template>
+```
+
+```vue title="resources/js/Pages/Posts/Edit.vue"
+<SlugInput v-model:title.trim.slug="form.slug" />
+```
+
+Typing `  Hello, Vue World!  ` set `form.slug` to `hello-vue-world`. With `v-model:first-name.capitalize` and `v-model:last-name.uppercase` on one component, the lab confirmed `firstNameModifiers` was `{ capitalize: true }` and `lastNameModifiers` was `{ uppercase: true }`, and each transform only touched its own field.
+
+## Modifier cheat sheet
+
+| Modifier | On custom component in Vue 3.5.48 | What to do |
+|---|---|---|
+| `.trim` | Applied automatically on child `update:*` emits | Nothing, unless you also transform in `set()`: then trim there first |
+| `.number` | Applied automatically on child `update:*` emits | Nothing, but beware loose conversion (`007` becomes `7`) |
+| `.lazy` | Not applied | Render `:value="model"` and update on `change` when `modifiers.lazy` is true |
+| Custom (`.capitalize`, `.slug`, `.uppercase`) | Not applied | Transform in `set()`, plus `get()` if the display must match |
+
+```vue title="resources/js/Components/LazyInput.vue"
+<script setup lang="ts">
+const [model, modifiers] = defineModel<string>()
+<\/script>
+
+<template>
+  <input
+    v-if="modifiers.lazy"
+    :value="model"
+    @change="model = ($event.target as HTMLInputElement).value"
+  />
+  <input v-else v-model="model" />
+</template>
+```
+
+With this component, `v-model.lazy` ignored `input` events and updated the parent only on `change`.
+
+## Using defineModel inputs with Inertia forms
+
+### With useForm()
+
+`useForm()` gives you a reactive object, so a custom input binds like any other ref:
+
+```vue title="resources/js/Pages/Users/Create.vue"
+<script setup lang="ts">
+import { useForm } from '@inertiajs/vue3'
+import EmailInput from '@/Components/EmailInput.vue'
+
+const form = useForm({ email: '' })
+<\/script>
+
+<template>
+  <form @submit.prevent="form.post('/users')">
+    <EmailInput v-model.trim.lowercase="form.email" :error="form.errors.email" />
+    <button type="submit" :disabled="form.processing">Save</button>
+  </form>
+</template>
+```
+
+```vue title="resources/js/Components/EmailInput.vue"
+<script setup lang="ts">
+const [model, modifiers] = defineModel<string>({
+  set(value) {
+    let v = value
+    if (typeof v !== 'string') return v
+    if (modifiers.trim) v = v.trim()
+    if (modifiers.lowercase) v = v.toLowerCase()
+    return v
+  },
+})
+defineProps<{ error?: string }>()
+<\/script>
+
+<template>
+  <div>
+    <input type="text" v-model="model" />
+    <p v-if="error">{{ error }}</p>
+  </div>
+</template>
+```
+
+Typing `  Anass@Example.COM ` and submitting sent `email=anass@example.com` to the server in our Inertia 3.12 lab.
+
+### With the Form component
+
+<Callout type="gotcha" title="Inertia <Form> submits the DOM, not your model">
+
+The `Form` component collects native fields by their `name` attribute when the form is submitted. Two things went wrong in the lab:
+
+1. `EmailInput v-model.trim.lowercase="email"` with no `email` declared warns `Property "email" was accessed during render but is not defined`, and the request body was empty (`{}`).
+2. Giving the inner `input` a `name="email"` made the field submit, but as `  Anass@Example.COM `: the **raw DOM text**. The `.lowercase` transform only changed the model ref, which `Form` never reads.
+
+</Callout>
+
+To submit the transformed value, keep a ref in the page and mirror it into a hidden named input:
+
+```vue title="resources/js/Pages/Users/Create.vue"
+<script setup lang="ts">
+import { ref } from 'vue'
+import { Form } from '@inertiajs/vue3'
+import EmailInput from '@/Components/EmailInput.vue'
+
+const email = ref('')
+<\/script>
+
+<template>
+  <Form action="/users" method="post">
+    <EmailInput v-model.trim.lowercase="email" />
+    <input type="hidden" name="email" :value="email" />
+    <button type="submit">Save</button>
+  </Form>
+</template>
+```
+
+This submitted `email=anass@example.com`. Alternatively, write the transformed value back into the named input's DOM value, or use `useForm()`.
+
+## Try it yourself
+
+<TryIt title="Check the default desync in 2 minutes">
+
+```vue title="resources/js/Pages/Playground.vue"
+<script setup lang="ts">
+import { ref } from 'vue'
+import DefaultInput from '@/Components/DefaultInput.vue'
+
+const count = ref<number>() // undefined on purpose
+<\/script>
+
+<template>
+  <DefaultInput v-model="count" />
+  <p>Parent: {{ count }}</p>
+</template>
+```
+
+Give `DefaultInput` a `defineModel<number>({ default: 1 })` that renders the model and a button that increments it. On load, the child shows `1` and the parent shows `undefined`. Click once: the parent shows `2`.
+
+</TryIt>
+
+## Recap
+
+- `defineModel()` replaces `modelValue` + `update:modelValue` boilerplate with one ref; named models support multiple `v-model` bindings.
+- Defaults stay inside the child. Initialize the parent value, reassign arrays instead of mutating them, and don't expect writing the default to sync the parent.
+- In Vue 3.5.48, `.trim` and `.number` are applied automatically to child `update:*` emits; `.lazy` and custom modifiers are not.
+- `set()` transforms child writes only. Use `get()` to transform what the child displays, including the initial value.
+- `useForm()` receives transformed values. Inertia `Form` serializes named DOM fields, so mirror transformed values into a hidden input.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Do I need to import defineModel?', a: 'No. It is a compiler macro available in script setup, like defineProps and defineEmits. The compiler turns it into a prop and an update event.' },
+  { q: 'Does v-model.trim work on my custom component?', a: 'In Vue 3.5.48, yes, for values the child emits through update:modelValue: Vue trims strings (and casts numbers for .number) before the parent handler runs. Values the parent sets in code are not trimmed, and .lazy is not handled automatically.' },
+  { q: 'Why does my child show the default while the parent is undefined?', a: 'A default on defineModel() is only used inside the child. It is never emitted to the parent, so initialize the parent ref or Inertia form field with the value you want.' },
+  { q: 'Why does my capitalize modifier not change the initial value?', a: 'set() runs only when the child writes to the model. Add a get() transformer to change what the child reads and displays, including the initial value.' },
+  { q: 'Why does Inertia Form submit untrimmed text from my custom input?', a: 'Form serializes native fields by name from the DOM. If the inner input has a name, it submits what is displayed, not your transformed model. Mirror the transformed ref into a hidden named input, or use useForm().' },
+]} />
+
+## Next steps
+
+- [Inertia Form component in Vue](/inertia-form-component-vue)
+- [Vue 3.5 onWatcherCleanup: cancel stale requests](/vue-onwatchercleanup-cancel-stale-requests)
+- [Inertia prefetch cache tags](/inertia-prefetch-cache-tags)
+- [Vue docs: Component v-model](https://vuejs.org/guide/components/v-model.html)
+
+## Sources
+
+- [Vue.js Guide: Component v-model](https://vuejs.org/guide/components/v-model.html)
+- [Vue.js Guide: Handling v-model Modifiers](https://vuejs.org/guide/components/v-model.html#handling-v-model-modifiers)
+- [Vue.js API: script setup defineModel()](https://vuejs.org/api/sfc-script-setup.html#definemodel)
+- [Inertia.js 3.x Documentation: Form component](https://inertiajs.com/docs/v3/the-basics/forms)
+- Verified in lab against Vue 3.5.48, @vue/compiler-sfc 3.5.48, @vitejs/plugin-vue 6.1.2, @vue/test-utils 2.6.0, Vitest 5.1.2, jsdom 29.1.1, @inertiajs/vue3 3.12.0 and Node v22.19.0 (25 tests, 87 assertions across 3 consecutive passing runs).
