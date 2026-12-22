@@ -14,7 +14,7 @@ Every reusable form input in a Laravel + Vue app ends up with the same four line
 
 Since Vue 3.4, `defineModel()` collapses that boilerplate into one line and returns a ref you can bind straight to a native `input`. Destructure it as `const [model, modifiers] = defineModel()` and your component can also support modifiers such as `v-model.capitalize` or `v-model:title.slug`.
 
-We ran 25 Vitest tests against Vue 3.5.48 (real SFCs compiled by `vitejs/plugin-vue`) and Inertia 3.12. Most of it works as the docs say. A few things don't, and one common assumption about `.trim` is wrong in current Vue.
+We ran 25 Vitest tests against Vue 3.5.48 (real SFCs compiled by `@vitejs/plugin-vue`) and Inertia 3.12. Most of it works as the docs say. A few things don't, and one common assumption about `.trim` is wrong in current Vue.
 
 <TLDR
   audience="Vue 3 developers building reusable form inputs for Laravel + Inertia apps"
