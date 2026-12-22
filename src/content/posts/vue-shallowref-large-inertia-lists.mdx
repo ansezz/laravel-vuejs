@@ -1,0 +1,302 @@
+---
+id: 263
+title: "Vue shallowRef() for large lists and tables from Inertia props"
+seoTitle: "Vue shallowRef() for Large Inertia Lists and Tables"
+excerpt: "Use Vue shallowRef() to skip deep reactivity on big Inertia lists, and learn why Inertia page props are already proxies, so you need toRaw() too."
+description: "Speed up big Vue tables fed by Inertia props with shallowRef(): replace instead of mutate, use triggerRef(), and unwrap Inertia's reactive props with toRaw()."
+date: 2026-12-22T14:15:00Z
+snippet: "const rows = shallowRef(toRaw(props.orders))"
+categories: [vuejs, laravel]
+tags: [vuejs, inertia, laravel]
+---
+
+Your orders page renders 20,000 rows that came straight from Laravel through Inertia. Nobody edits a row in place, yet typing in the search box feels sluggish and the page takes a beat to settle. Part of that cost can be Vue wrapping every row, and every nested object inside it, in a reactive proxy you never needed.
+
+`shallowRef()` is Vue's answer: the ref itself stays reactive, but its contents are stored as they are. Replace the list and the UI updates. Change something inside it and Vue does not notice, which is exactly what you want for read-mostly tables.
+
+We ran 30 Vitest tests against Vue 3.5.48 and `@inertiajs/vue3` 3.12.0. `shallowRef()` behaves as documented for plain data. The surprise is on the Inertia side: page props in the Vue adapter are already deeply reactive, so the obvious `shallowRef(props.orders)` quietly keeps the proxies.
+
+<TLDR
+  audience="Vue 3 developers rendering large lists or tables from Laravel + Inertia props"
+  learn={[
+    'What shallowRef() tracks, and what it deliberately ignores',
+    'How to update a shallow list: replace the array, or call triggerRef() after an in-place change',
+    'Why watch(list, cb, { deep: true }) does not see nested edits inside a plain shallowRef',
+    'The Inertia gotcha: usePage().props and page defineProps are proxies, so unwrap them with toRaw()',
+  ]}
+  tested="Vue 3.5.48 · @inertiajs/vue3 3.12.0 · @vue/test-utils 2.6.0 · Vitest 5.1.2 · Node 22.19.0"
+>
+
+- `ref()` wraps objects and arrays deeply. `shallowRef()` only tracks `.value` itself: `isProxy(shallow.value[0])` is `false` for plain data.
+- With a `shallowRef`, mutating a row or calling `push()` does **not** re-render. Assigning a new array to `.value` does. `triggerRef(rows)` forces an update after an in-place change.
+- `{ deep: true }` does not help on plain data: a deep watcher can only observe nested changes through reactive proxies, and a `shallowRef` has none.
+- Inertia's Vue adapter stores the page in a deep `ref()`, so `page.props.orders` is a proxy. Use `shallowRef(toRaw(props.orders))` to actually get plain rows.
+- In our Node micro-benchmark, reading 20,000 rows took a median of about 31–32 ms through `ref()` and about 1.3 ms through `shallowRef()`.
+
+</TLDR>
+
+## ref() vs shallowRef(): what gets proxied
+
+A normal `ref()` calls `reactive()` on objects and arrays, so every nested object becomes a proxy the first time you touch it. A `shallowRef()` stores the value untouched.
+
+```ts title="resources/js/reactivity.ts"
+import { ref, shallowRef, isProxy, toRaw } from 'vue'
+
+const deep = ref(orders)        // orders: plain array from JSON
+const shallow = shallowRef(orders)
+
+isProxy(deep.value)        // true
+isProxy(deep.value[0])     // true
+isProxy(shallow.value)     // false
+isProxy(shallow.value[0])  // false
+toRaw(deep.value) === orders // true
+shallow.value === orders     // true
+```
+
+All four results are from the lab. One detail worth knowing: "shallow" means Vue skips the conversion, not that it removes reactivity. If you assign an **already reactive** object to a `shallowRef`, it keeps that proxy. That is the Inertia gotcha below.
+
+## In-place mutations do not update a shallowRef
+
+Here is the behaviour that surprises people first. With a `shallowRef`, changing a row or pushing a new one updates the data but not the screen.
+
+<CodeCompare before="ref(): in-place edits render" after="shallowRef(): replace the array">
+
+```ts
+const rows = ref(props.orders)
+
+// Re-renders: the row is a proxy
+rows.value[0].status = 'shipped'
+rows.value.push(newOrder)
+```
+
+```ts
+const rows = shallowRef(props.orders)
+
+// Does NOT re-render: nothing tracks nested changes
+rows.value[0].status = 'shipped'
+rows.value.push(newOrder)
+
+// Re-renders: .value itself changed
+rows.value = rows.value.map(r =>
+  r.id === id ? { ...r, status: 'shipped' } : r,
+)
+rows.value = [...rows.value, newOrder]
+```
+
+</CodeCompare>
+
+We mounted both versions as table components with `@vue/test-utils`. The `ref()` table showed `shipped` and 6 rows after the in-place edit and push. The `shallowRef()` table kept showing the old status and 5 rows.
+
+The data is not lost, though. It is only invisible. In the lab, after an untracked edit and push, the next replacement re-rendered and revealed **both** earlier changes at once. That "it updated later, out of nowhere" effect is the classic symptom of a missed shallow update.
+
+The same applies to watchers and computed values: `watch(rows, cb)`, `watchEffect()` and a `computed()` that filters `rows.value` all ignore in-place mutations of a plain `shallowRef`, and run again when you replace `.value`.
+
+## triggerRef(): the escape hatch
+
+If some code must mutate in place (a third-party grid, or a big list where copying is expensive), tell Vue by hand with `triggerRef()`:
+
+```ts title="resources/js/Pages/Orders/Index.vue"
+import { shallowRef, triggerRef } from 'vue'
+
+const rows = shallowRef(props.orders)
+
+function markShipped(id: number) {
+  const row = rows.value.find(r => r.id === id)
+  if (row) row.status = 'shipped'
+  triggerRef(rows) // [!code highlight]
+}
+```
+
+In the lab, `triggerRef(rows)` re-rendered the table and ran `watch(rows)` and `watchEffect()` dependents after an in-place edit.
+
+<Callout type="tip" title="Prefer replacement when you can">
+
+Immutable replacement (`rows.value = rows.value.map(...)`) is easier to follow: every change goes through one assignment, and nobody has to remember a `triggerRef()`. Keep `triggerRef()` for cases where copying is measurably too costly or you do not control the mutation.
+
+</Callout>
+
+## The deep watch gotcha
+
+A natural idea: "I'll watch the shallow list with `{ deep: true }` and catch nested edits." On plain data, that does not work.
+
+```ts
+const rows = shallowRef(orders) // plain array
+
+watch(rows, onChange, { deep: true })
+
+rows.value[0].status = 'shipped' // callback does NOT run
+rows.value[1].lines[0].qty = 99 // callback does NOT run
+rows.value = [...orders]        // callback runs: .value changed
+```
+
+Why? A deep watcher walks the value and tracks each nested property. Tracking only works when those properties belong to a reactive proxy. Plain objects have nothing to subscribe to, so the deep watcher only notices when `.value` is replaced. The lab confirmed it in Vue 3.5.48, and a `watchEffect()` that reads `JSON.stringify(rows.value)` missed nested edits too. For comparison, the same deep watcher on a `ref()` did fire on a nested edit.
+
+There is a twist: `{ deep: true }` **does** catch nested edits when the `shallowRef` holds a reactive proxy, for example Inertia page props (next section). A plain `watch(rows, cb)` without `deep` still ignores them.
+
+## The Inertia gotcha: page props are already proxies
+
+It is tempting to think Inertia props arrive as plain JSON objects. In the Vue adapter of `@inertiajs/vue3` 3.12.0, they don't. The adapter keeps the current page in a deep `ref()`, so `usePage().props` is a reactive object, and so are the arrays and rows inside it.
+
+The lab mounted the real Inertia `App` with an orders page and checked:
+
+| Value | `isProxy()` in the lab |
+|---|---|
+| `usePage().props` | `true` |
+| `usePage().props.orders` | `true` |
+| `usePage().props.orders[0]` | `true` |
+| The original array passed as `initialPage` | `false` |
+| `toRaw(usePage().props.orders)` | `false` (and identical to the original array) |
+| `props.orders` from `defineProps()` on an Inertia page | `true` |
+
+So this does **not** make your rows shallow:
+
+```ts
+const rows = shallowRef(page.props.orders) // still holds the proxy
+```
+
+In the lab, editing a row inside that `shallowRef` re-rendered the list, because the rows were still reactive proxies. Unwrap first:
+
+```vue title="resources/js/Pages/Orders/Index.vue"
+<script setup lang="ts">
+import { computed, shallowRef, toRaw, watch } from 'vue'
+import { usePage } from '@inertiajs/vue3'
+
+type Order = { id: number; number: string; status: string; total: number }
+
+const page = usePage<{ orders: Order[] }>()
+const orders = computed(() => page.props.orders)
+
+const rows = shallowRef(toRaw(orders.value)) // [!code highlight]
+
+// Partial reloads replace the prop array: copy the new raw array in
+watch(orders, (next) => {
+  rows.value = toRaw(next) // [!code highlight]
+})
+</script>
+```
+
+The same pattern works when the page receives its data through `defineProps<{ orders: Order[] }>()`, because Inertia passes the same reactive props down: use `shallowRef(toRaw(props.orders))`. After a `router.reload({ only: ['orders'] })`, the lab confirmed the synced copy followed the new array and stayed unproxied.
+
+<Callout type="gotcha" title="Don't mutate props to update the UI">
+
+Because Inertia props are reactive, editing `props.orders[0].status` in place does update the screen. It also edits Inertia's page object directly, and the next reload or visit overwrites it. Treat props as read-only and keep local changes in your own state.
+
+</Callout>
+
+## Filter and sort without touching the source
+
+Client-side filtering and sorting work well with a `shallowRef`, as long as the derived list is a `computed()` that returns a **new** array and never sorts the source in place.
+
+```vue title="resources/js/Pages/Orders/Index.vue"
+<script setup lang="ts">
+import { computed, shallowRef, toRaw } from 'vue'
+
+const props = defineProps<{ orders: Order[] }>()
+
+const rows = shallowRef(toRaw(props.orders))
+const query = shallowRef('')
+const sortDesc = shallowRef(false)
+
+const visible = computed(() => {
+  const q = query.value.toLowerCase()
+  const list = rows.value.filter(r =>
+    !q || r.customer.toLowerCase().includes(q) || r.number.toLowerCase().includes(q),
+  )
+  return [...list].sort((a, b) => // [!code highlight]
+    sortDesc.value ? b.total - a.total : a.total - b.total,
+  )
+})
+</script>
+
+<template>
+  <input v-model="query" placeholder="Search orders" />
+  <table>
+    <tbody>
+      <tr v-for="row in visible" :key="row.id">
+        <td>{{ row.number }}</td>
+        <td>{{ row.customer }}</td>
+        <td>{{ row.total }}</td>
+      </tr>
+    </tbody>
+  </table>
+</template>
+```
+
+`rows.value.filter()` already returns a new array, but `sort()` sorts in place, so copy before sorting. The lab checked that sorting descending left the source array in its original order, and that replacing `rows.value` with new data recomputed `visible`.
+
+## Benchmark: 20,000 rows
+
+We measured creating a ref around 20,000 Inertia-shaped order rows (id, number, customer, status, total and two line items) and then reading every field of every row once, like a table render. Each number is the median of 30 iterations in Node 22.19.0 with Vitest and jsdom.
+
+| Operation (20,000 rows) | Median time |
+|---|---|
+| Create `ref()` | 0.020–0.022 ms |
+| Create `shallowRef()` | 0.008–0.009 ms |
+| Read all rows: plain array | 1.35–1.41 ms |
+| Read all rows: `ref()` | 31.3–32.0 ms |
+| Read all rows: `shallowRef()` with plain data | 1.27–1.31 ms |
+| Read all rows: `shallowRef()` holding Inertia-style proxies | 35.2–36.1 ms |
+
+Creating the ref is cheap either way, because Vue converts nested objects lazily. The difference shows up when you read: going through deep proxies was roughly 24 times slower than reading plain objects in this micro-benchmark. And a `shallowRef` filled with Inertia's proxies was just as slow as `ref()`, which is why `toRaw()` matters.
+
+These are Node micro-benchmarks, not browser frame timings. Real pages also pay for DOM work, so treat them as a sign of the overhead, not a promise of a specific speed-up.
+
+## When to use shallowRef()
+
+| Situation | Use |
+|---|---|
+| Large list or table replaced as a whole (props, reloads, fetched data) | `shallowRef(toRaw(...))` |
+| Small objects edited field by field in forms | `ref()` or `reactive()` |
+| Third-party instance (chart, map, editor) stored in state | `shallowRef()` or `markRaw()` |
+| Must mutate in place and still update the UI | mutate, then `triggerRef()` |
+
+<TryIt title="Try it yourself">
+
+```ts
+import { shallowRef, isProxy, toRaw } from 'vue'
+
+const rows = shallowRef([{ id: 1, status: 'pending' }])
+console.log(isProxy(rows.value[0])) // false
+
+rows.value[0].status = 'shipped'    // no update
+rows.value = [{ id: 1, status: 'shipped' }] // update
+```
+
+Run it in any Vue 3 project, then log `isProxy(usePage().props.orders[0])` on an Inertia page to see the proxy for yourself.
+
+</TryIt>
+
+## Recap
+
+- `shallowRef()` tracks only `.value`. Nested edits and array mutations like `push()` do not trigger updates; replacing `.value` does.
+- Use immutable replacement, or call `triggerRef()` after an in-place change.
+- `{ deep: true }` does not detect nested edits in plain data stored in a `shallowRef`.
+- Inertia's Vue adapter makes page props deeply reactive. `shallowRef(props.orders)` keeps those proxies; `shallowRef(toRaw(props.orders))` gives you plain rows.
+- Sync a local shallow copy with `watch()` so partial reloads replace it with the new raw array.
+- In the lab, reading 20,000 rows was about 24 times faster through `shallowRef()` than through `ref()`.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does shallowRef() make my Vue app faster?', a: 'It removes the cost of creating and reading deep reactive proxies for large objects. In our Node lab, reading 20,000 rows took about 1.3 ms through shallowRef() versus about 31–32 ms through ref(). Browser results depend on rendering work too.' },
+  { q: 'Why does my table not update when I change a row in a shallowRef?', a: 'A shallowRef only tracks replacement of .value. Assign a new array, for example rows.value = rows.value.map(...), or call triggerRef(rows) after the in-place change.' },
+  { q: 'Does watch with deep: true catch changes inside a shallowRef?', a: 'Not for plain data: in Vue 3.5.48 the deep callback did not run on nested edits, because there are no proxies to track. It did run when the shallowRef held an already reactive object, such as Inertia page props.' },
+  { q: 'Are Inertia props plain objects in Vue?', a: 'Not in @inertiajs/vue3 3.12.0. The adapter stores the page in a deep ref, so usePage().props and props received through defineProps on an Inertia page are reactive proxies. Use toRaw() before putting them in a shallowRef.' },
+  { q: 'Should I use shallowRef() for form data?', a: 'Usually no. Forms edit individual fields and rely on deep reactivity. shallowRef() fits large, read-mostly lists that you replace as a whole.' },
+]} />
+
+## Next steps
+
+- [Vue defineModel(): two-way v-model on custom inputs, with modifiers](/vue-definemodel-custom-modifiers)
+- [Inertia partial reloads](/inertia-partial-reloads)
+- [Inertia deferred props in Vue](/inertia-deferred-props-vue)
+- [Vue docs: shallowRef()](https://vuejs.org/api/reactivity-advanced.html#shallowref)
+
+## Sources
+
+- [Vue.js API: Reactivity Advanced, shallowRef()](https://vuejs.org/api/reactivity-advanced.html#shallowref)
+- [Vue.js API: Reactivity Advanced, triggerRef()](https://vuejs.org/api/reactivity-advanced.html#triggerref)
+- [Vue.js API: Reactivity Advanced, toRaw()](https://vuejs.org/api/reactivity-advanced.html#toraw)
+- [Vue.js Guide: Reducing Reactivity Overhead for Large Immutable Structures](https://vuejs.org/guide/best-practices/performance.html#reduce-reactivity-overhead-for-large-immutable-structures)
+- [Vue.js Guide: Watchers, Deep Watchers](https://vuejs.org/guide/essentials/watchers.html#deep-watchers)
+- Verified in lab against Vue 3.5.48, @vitejs/plugin-vue 6.1.2, @vue/test-utils 2.6.0, @inertiajs/vue3 3.12.0, Vitest 5.1.2, jsdom 29.1.1 and Node v22.19.0 (30 tests across 3 consecutive passing runs).
