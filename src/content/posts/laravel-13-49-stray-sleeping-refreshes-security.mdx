@@ -1,0 +1,302 @@
+---
+id: 264
+title: "Laravel 13.49: Sleep guards, #[Refreshes] RETURNING & 6 security fixes"
+seoTitle: "Laravel 13.49: Sleep Guards, RETURNING & Security Fixes"
+excerpt: "Laravel 13.49 adds Sleep::preventStraySleeping(), Postgres/SQLite INSERT RETURNING for #[Refreshes], 6 security & validation fixes, and 25+ speedups."
+date: 2026-12-22T20:30:00Z
+snippet: "Sleep::preventStraySleeping();"
+categories: [laravel]
+tags: [laravel, php, release, upgrade, testing]
+---
+
+Sixty-six pull requests landed in **Laravel 13.49.0** (released Dec 22, 2026), and it is one of those rare point releases that hits all three pillars at once: tighter security, sharper developer ergonomics, and a broad sweep of runtime and test-suite speedups. If you are still on Laravel 12, **Laravel 12.78.0** shipped alongside it with the security and validation backports.
+
+<TLDR
+  audience="Laravel 13 developers upgrading production apps or optimizing test suites, plus Laravel 12 teams evaluating the v12.78.0 security backports"
+  learn={[
+    'How Sleep::preventStraySleeping() catches real sleeps hiding inside tests',
+    'How #[Refreshes] now uses INSERT ... RETURNING on Postgres and SQLite to drop an extra SELECT per create',
+    'The 6 security and validation fixes (Blade @class/@style/@method escaping, file upload collisions, signed URL expires, CSRF/CORS wildcards, and Str::isUuid)',
+    'New APIs (JsonResponse Responsable, $debounceMaxWait, inherited resource attributes, factory has() chaperone) and 25+ performance optimizations'
+  ]}
+  applies="Laravel 13.49.0 · Laravel 12.78.0 · PHP 8.3+"
+>
+
+- **Security & validation first:** Blade `@class`, `@style`, `@method` (`#63093`) and notification mail subcopies (`#63091`) now escape dynamic values, non-empty input fields can no longer shadow uploaded files past validation (`#62714`, `#63011`), signed URL `expires` survives `max_input_vars` (`#62811`), and CSRF/CORS wildcards stop matching query strings unless the pattern has `?` (`#62939`). All of these also shipped in **v12.78.0**.
+- **Testing guard (`#62987`):** Call `Sleep::preventStraySleeping()` in your base `TestCase` to throw immediately when any unfaked `Sleep` call tries to stall a test.
+- **Half the queries for `#[Refreshes]` (`#63076`):** On PostgreSQL and SQLite, Eloquent now returns `#[Refreshes]` columns directly from `INSERT ... RETURNING` instead of firing a follow-up `SELECT`.
+- **25+ performance wins:** Container constructor reflection caching (`#62997`), faster file session GC (`#62998`), native array paths in `Arr::get()`/`data_get()` (`#62985`), `NumberFormatter` caching (`#63040`), and cached event/command discovery across test applications (`#63070`, `#63065`).
+
+</TLDR>
+
+## Six security and validation fixes to upgrade for
+
+If you only have five minutes today, read this section first and run `composer update laravel/framework`. Most of these fixes landed in both **v13.49.0** and **v12.78.0**.
+
+### 1. Blade `@class`, `@style`, `@method`, and mail subcopies now escape output
+
+Previously, `@class`, `@style`, and `method_field()` echoed values straight into double-quoted HTML attributes without escaping (`#63093`, 12.x `#63092`). A dynamic value containing `"` could break out of the attribute:
+
+```blade title="resources/views/components/badge.blade.php"
+{{-- Suppose $theme = '">' . "<script>alert(1)</script>" --}}
+<div @class(["bg-$theme-500"])></div>
+
+{{-- Before 13.49 / 12.78 --}}
+<div class="bg-"><script>alert(1)</script>-500"></div>
+
+{{-- After 13.49 / 12.78 (wrapped in e($value, false)) --}}
+<div class="bg-&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;-500"></div>
+```
+
+Along the same lines, the stock notification mail template (`email.blade.php`) used unescaped `@lang(...)` for `$actionText` in the fallback subcopy under the button, skipping the escaping that the button itself applied (`#63091`, 12.x `#63090`). It now renders through `{{ __(...) }}` with the exact same translation key.
+
+### 2. File upload validation blocks non-empty input collisions
+
+In Laravel 13, non-empty text input takes precedence over an uploaded file with the same key in `Request::all()`. That created a subtle gap: sending `?user=1` alongside an uploaded `user[avatar]` (or a string `files` alongside `files[]`) hid the file from `Request::all()`, so validation rules like `'user.avatar' => 'nullable|image'` passed while `$request->file('user.avatar')` still returned the unvalidated upload.
+
+PRs `#62714` and `#63011` (12.x `#62713`) close both flat and nested collisions without changing `Request::all()` precedence:
+
+- Adds `Request::inputFileCollisions()`, which returns dot-notation keys where a non-empty input shadows an uploaded file.
+- `FormRequest`, `$request->validate()`, and `$request->validateWithBag()` register an `after` hook that fails validation with the `uploaded` rule for every colliding key.
+
+<Callout type="heads-up" title="Using Validator::make() directly?">
+The automatic collision check runs on `FormRequest`, `$request->validate()`, and `$request->validateWithBag()`. If you build a validator manually with `Validator::make($request->all(), $rules)`, call `$request->inputFileCollisions()` yourself or switch to `$request->validate()`.
+</Callout>
+
+### 3. Signed URL `expires` survives `max_input_vars`
+
+When a signed URL's `expires` parameter was missing from `$_GET`, `UrlGenerator::signatureHasNotExpired()` fell back to `HeaderUtils::parseQuery()` on the raw query string. Both `$_GET` and `HeaderUtils::parseQuery()` stop at PHP's `max_input_vars`, so padding a URL with enough dummy query parameters before `expires` caused Laravel to treat an expired signed URL as having no expiry (`#62811`, 12.x & 13.x).
+
+Laravel now splits the raw `QUERY_STRING` (or `VAPOR_RAW_QUERY_STRING` on Vapor) on `&` and inspects each parameter directly.
+
+### 4. CSRF `except` and CORS wildcards ignore query strings unless the pattern has `?`
+
+`ExcludesPaths` (used by `PreventRequestForgery` and `PreventRequestsDuringMaintenance`) and `HandleCors` matched patterns with `$request->fullUrlIs($pattern) || $request->is($pattern)`. Because `fullUrlIs()` includes the query string, a leading-wildcard exclusion like `validateCsrfTokens(except: ['*webhook*'])` accidentally matched `POST /account/delete?webhook=1` (`#62939`, 12.x & 13.x).
+
+| Pattern | Request | Before | After |
+| --- | --- | --- | --- |
+| `*webhook*` | `POST /stripe/webhook` | Exempt | Exempt |
+| `*webhook*` | `POST /account/delete?webhook=1` | Exempt (bug) | Token required |
+| `*webhook*?v=2` | `POST /stripe/webhook?v=2` | Exempt | Exempt |
+
+### 5. `URL::current()`, `Str::isUrl()`, and `Str::isUuid()` tighten edge cases
+
+- **`URL::current()` (`#63068`, 12.x `#63069`):** Collapses extra leading slashes on the request path so it always resolves to your app's own host, matching `url()` and `URL::full()`.
+- **`Str::isUrl()` (`#63010`):** Escapes special regex characters in custom protocol lists (such as `url:https,git+ssh`), so `+` or `.` matches literally instead of acting as a regex quantifier or wildcard.
+- **`Str::isUuid($value, $version)` (`#63009`):** Now validates the canonical `8-4-4-4-12` hex format *before* checking the UUID version. Previously, passing a version (e.g. `uuid:4`) bypassed the format regex and accepted `{braced}`, `urn:uuid:...`, and dashless strings that plain `uuid` rejected.
+
+## Catch hidden sleeps in tests with `Sleep::preventStraySleeping()`
+
+If a retry loop, rate limiter, or third-party package calls `Sleep::for(200)->milliseconds()` during a test and you forgot `Sleep::fake()`, your test silently burns real wall-clock time. PR `#62987` adds `Sleep::preventStraySleeping()`, mirroring `Http::preventStrayRequests()`.
+
+```php title="tests/TestCase.php"
+use Illuminate\Support\Sleep;
+
+abstract class TestCase extends BaseTestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Sleep::preventStraySleeping();
+    }
+}
+```
+
+Any unfaked `Sleep` call now throws immediately:
+
+```text
+RuntimeException: Attempted to sleep for [200ms] without faking.
+```
+
+You can also inspect the flag with `Sleep::preventingStraySleeping()`, toggle it off with `Sleep::preventStraySleeping(false)`, and opt into faking per test with `Sleep::fake()` (which resets `preventStraySleeping` to `false` automatically).
+
+<Callout type="tip" title="Only covers the Sleep facade">
+`Sleep::preventStraySleeping()` intercepts calls routed through `Illuminate\Support\Sleep`. Native PHP `sleep()` and `usleep()` calls are unaffected, so keep using `Sleep` in application code if you want the guard to catch them.
+</Callout>
+
+## `#[Refreshes]` drops its extra `SELECT` on Postgres and SQLite
+
+When a model uses `#[Refreshes]` to pull database-generated or default columns back after a write, Eloquent previously ran two statements on every insert:
+
+```sql
+-- Before 13.49
+insert into "users" ("first_name", "last_name") values (?, ?) returning "id";
+select "name" from "users" where "id" = ? limit 1;
+
+-- After 13.49 on PostgreSQL and SQLite
+insert into "users" ("first_name", "last_name") values (?, ?) returning "id", "name";
+```
+
+PR `#63076` adds `insertReturning` support so PostgreSQL and SQLite return the `#[Refreshes]` columns in the same round trip. On the PR author's ~19,000-test Postgres suite, those post-insert `SELECT`s accounted for ~37,000 of ~833,000 total statements per run — all gone without changing a line of model code.
+
+## Four more developer API improvements
+
+### `JsonResponse` now implements `Responsable`
+
+Controllers that return a mix of redirects, views, and JSON can now declare a clean `Responsable|Renderable` return type (`#63002`):
+
+```php title="app/Http/Controllers/CurrentUserController.php"
+use Illuminate\Contracts\Support\Renderable;
+use Illuminate\Contracts\Support\Responsable;
+
+class CurrentUserController
+{
+    public function __invoke(): Responsable|Renderable
+    {
+        if (! auth()->check()) {
+            return redirect()->back();
+        }
+
+        $data = ['user' => auth()->user()];
+
+        return request()->wantsJson()
+            ? response()->json($data)
+            : view('users.profile', $data);
+    }
+}
+```
+
+### Dynamic job debounce max wait via `$debounceMaxWait`
+
+Until now, a queued job could set `$debounceFor` as a property, while `maxWait` could only live inside the static `#[DebounceFor]` attribute. PR `#63024` lets you set `public ?int $debounceMaxWait` on the job itself (taking precedence over the attribute), so both values can come from `config()`:
+
+```php title="app/Jobs/SyncCatalog.php"
+class SyncCatalog implements ShouldQueue
+{
+    use Queueable;
+
+    public ?int $debounceFor = null;
+    public ?int $debounceMaxWait = null;
+
+    public function __construct()
+    {
+        $this->debounceFor = config('queue.debounce.for');
+        $this->debounceMaxWait = config('queue.debounce.max_wait');
+    }
+}
+```
+
+### Inherited `#[UseResource]` and `#[UseResourceCollection]` attributes
+
+If a parent model declares `#[UseResource(FileResource::class)]` or `#[UseResourceCollection(FileCollection::class)]`, subclasses like `class InvoiceFile extends File {}` now inherit those attributes automatically when calling `toResource()` or `toResourceCollection()` instead of throwing a `LogicException` (`#62982`).
+
+### Factory `has()` sets the chaperoned inverse relation
+
+When a `HasOne`, `HasMany`, `MorphOne`, or `MorphMany` relation uses `chaperone()`, `$user->posts()->create()` already attached `$user` as the inverse relation on each child. PR `#63087` brings `User::factory()->has(Post::factory())` into parity, so `afterMaking` callbacks, `afterCreating` callbacks, and model observers reading `$post->user` no longer trigger extra queries.
+
+### Twelve duplicate method aliases marked `@deprecated`
+
+PR `#63030` adds `@deprecated` annotations (nothing is removed yet) to nudge IDEs and static analysis toward the canonical names:
+
+| Deprecated alias | Use instead | Class |
+| --- | --- | --- |
+| `disassociate()` | `dissociate()` | `BelongsTo` |
+| `getCurrentRoute()` | `current()` | `Router` |
+| `drive()` | `disk()` | `FilesystemManager` |
+| `nullableTimestamps()` / `nullableTimestampsTz()` | `timestamps()` / `timestampsTz()` | `Blueprint` |
+| `hit()` / `retriesLeft()` | `increment()` / `remaining()` | `RateLimiter` |
+| `channelRoutes()` | `routes()` | `BroadcastManager` |
+| `queueOn()` | `onQueue()` | `Mailer`, `MailFake` |
+| `deliversVia()` | `getDefaultDriver()` | `ChannelManager` |
+| `average()` | `avg()` | `Query\Builder` |
+
+## 25+ performance optimizations across runtime and tests
+
+Nearly half of this release is pure profiling work from `@nWidart`, `@calebdw`, `@dunglas`, `@weshooper`, `@lam0819`, and `@pushpak1300`. You get all of these automatically on upgrade:
+
+- **Container & long-running workers (Octane, FrankenPHP, Swoole, RoadRunner):** Caches constructor reflection and class attributes inside `Container` (`#62997`) and only resolves terminable middleware during request termination (`#63075`).
+- **File sessions under heavy bot traffic:** Speeds up file session garbage collection (`#62998`) and fixes a race when a file is already deleted mid-GC (`#63097`).
+- **Hot framework helpers:** Switches `Arr::get()`, `Arr::has()`, `data_get()`, and `data_has()` to native array functions (`#62985`), caches ICU `NumberFormatter` instances in `Number` (`#63040`), and trims allocations in `Request::is()`/`fullUrlIs()` (`#63021`), `Collection::duplicates()` (`#63015`), and route/middleware resolution (`#63013`, `#63019`, `#63020`, `#63022`).
+- **Eloquent & Blade:** Eliminates quadratic deduplication of integer keys during eager loading (`#63017`), reuses the merged casts array in `getCasts()` (`#63078`), speeds up `enum_value()` and `Connection::bindValues()` (`#63055`), caches trait boot methods and class attributes across model reboots (`#63032`, `#63064`), skips unnecessary HTML escaping for integers (`#63023`), and cuts overhead in Blade loops (`#63018`) and `ComponentAttributeBag::merge()` (`#63006`).
+- **Validation:** Speeds up `Rule::forEach` wildcard expansion on large arrays (`#62907`, 12.x too) and nested wildcard primary attribute lookups (`#63016`).
+- **Faster test suites:** Caches discovered events (`#63070`) and console commands (`#63065`) across test applications, checks that a parallel worker's test database exists once per process instead of before every test (`#63077`), and removes temp files left by `blade()` in tests (`#63058`).
+
+## Notable bug fixes
+
+- **`AsEnumArrayObject` key preservation (`#62972`):** Accessing an `AsEnumArrayObject` attribute no longer discards array keys or marks unchanged models dirty on save.
+- **`BinaryCodec` nil UUID / zero ULID (`#62993`):** Stops discarding nil UUID and zero ULID binary values.
+- **PostgreSQL `whereFullText()` (`#63025`):** Fixes full-text search with `polish`, `esperanto`, and `estonian` on older PostgreSQL versions (a regression from v13.44.0).
+- **Read-through disk visibility (`#63095`):** Preserves fallback file visibility when promoting, copying, or moving files to the primary disk.
+- **Blade component attribute merging (`#62994`):** Preserves object defaults when merging component attributes.
+
+<TryIt title="Catch stray Sleep calls in 30 seconds">
+Add `Sleep::preventStraySleeping()` to `tests/TestCase.php` and run your test suite:
+
+```php title="tests/TestCase.php"
+use Illuminate\Support\Sleep;
+
+protected function setUp(): void
+{
+    parent::setUp();
+
+    Sleep::preventStraySleeping();
+}
+```
+
+```bash
+php artisan test
+```
+
+Every test that hits an unfaked `Sleep::for(...)` will fail fast with the exact millisecond duration, so you can either add `Sleep::fake()` and assert the delay or remove an accidental sleep.
+</TryIt>
+
+## Recap
+
+- **Upgrade promptly for 6 security & validation fixes:** Blade `@class`/`@style`/`@method` escaping (`#63093`), mail subcopy escaping (`#63091`), input/file collision validation (`#62714`, `#63011`), signed URL `expires` past `max_input_vars` (`#62811`), CSRF/CORS wildcard query strings (`#62939`), and `URL::current()`/`Str::isUrl()`/`Str::isUuid()` tightening (`#63068`, `#63010`, `#63009`).
+- **Laravel 12 apps:** `laravel/framework v12.78.0` includes the security backports plus a fix for reporting Laravel Cloud exceptions under Octane (`#63081`).
+- **New in 13.49:** `Sleep::preventStraySleeping()` (`#62987`), Postgres/SQLite `INSERT ... RETURNING` for `#[Refreshes]` (`#63076`), `JsonResponse` implementing `Responsable` (`#63002`), `$debounceMaxWait` (`#63024`), inherited resource attributes (`#62982`), factory `has()` chaperone (`#63087`), and 25+ performance optimizations.
+
+## FAQ
+
+<FAQ items={[
+  {
+    q: "Should Laravel 12 apps upgrade right away too?",
+    a: "Yes. Laravel 12.78.0 was released alongside 13.49.0 with the Blade @class/@style/@method escaping (#63092), notification mail subcopy escaping (#63090), input/file validation collision fix (#62713), signed URL expires fix (#62811), CSRF/CORS wildcard query-string fix (#62939), and URL::current() leading-slash fix (#63069)."
+  },
+  {
+    q: "Does Sleep::preventStraySleeping() break tests that already call Sleep::fake()?",
+    a: "No. Calling Sleep::fake() automatically resets preventStraySleeping to false for that test. Only tests that invoke the Sleep facade without faking will throw a RuntimeException."
+  },
+  {
+    q: "Does the #[Refreshes] INSERT ... RETURNING optimization work on MySQL?",
+    a: "No, it applies to PostgreSQL and SQLite because both support INSERT ... RETURNING natively. MySQL and MariaDB continue using the follow-up SELECT query."
+  },
+  {
+    q: "Are the deprecated method aliases in #63030 breaking changes?",
+    a: "No. PR #63030 only adds @deprecated annotations to twelve duplicate aliases such as BelongsTo::disassociate(), Router::getCurrentRoute(), and Query\\Builder::average(). Existing calls keep working in Laravel 13."
+  }
+]} />
+
+## Next steps
+
+- [Laravel 13.46: where operator trap, DB::usingReadPdo & Worker::reportUsing](/laravel-13-46-where-operator-trap-read-pdo-report-using)
+- [Laravel 13.45: SVG upload XSS, backslash redirects and spoofed IPs fixed](/laravel-13-45-svg-xss-redirects-trusted-proxies)
+- [laravel/framework v13.49.0 release notes on GitHub](https://github.com/laravel/framework/releases/tag/v13.49.0)
+
+## Sources
+
+- [laravel/framework v13.49.0 release](https://github.com/laravel/framework/releases/tag/v13.49.0)
+- [laravel/framework v12.78.0 release](https://github.com/laravel/framework/releases/tag/v12.78.0)
+- [PR #62987 — Add Sleep::preventStraySleeping](https://github.com/laravel/framework/pull/62987)
+- [PR #63076 — Return #[Refreshes] columns from the insert on Postgres and SQLite](https://github.com/laravel/framework/pull/63076)
+- [PR #63093 — Escape @class, @style and @method attribute values](https://github.com/laravel/framework/pull/63093)
+- [PR #63091 — Escape action text in notification mail subcopy](https://github.com/laravel/framework/pull/63091)
+- [PR #62714 — Fix file validation bypass with non-empty input field collisions](https://github.com/laravel/framework/pull/62714)
+- [PR #63011 — Fix file validation bypass with non-empty input collisions on nested files](https://github.com/laravel/framework/pull/63011)
+- [PR #62811 — Read signed URL expires from each raw query parameter](https://github.com/laravel/framework/pull/62811)
+- [PR #62939 — Only match the query string in except and CORS path patterns when the pattern has one](https://github.com/laravel/framework/pull/62939)
+- [PR #63068 — Collapse leading slashes in URL::current()](https://github.com/laravel/framework/pull/63068)
+- [PR #63010 — Match the given protocols literally in Str::isUrl()](https://github.com/laravel/framework/pull/63010)
+- [PR #63009 — Check the UUID format before its version in Str::isUuid()](https://github.com/laravel/framework/pull/63009)
+- [PR #63002 — Allow JsonResponse to implement Responsable](https://github.com/laravel/framework/pull/63002)
+- [PR #63024 — Allow debounce max wait to be set with a property](https://github.com/laravel/framework/pull/63024)
+- [PR #62982 — Resolve inherited resource attributes](https://github.com/laravel/framework/pull/62982)
+- [PR #63087 — Set the chaperoned inverse relation on models created through factory has()](https://github.com/laravel/framework/pull/63087)
+- [PR #63030 — Deprecate duplicate method aliases](https://github.com/laravel/framework/pull/63030)
+- [PR #62997 — Cache constructor reflection in Container](https://github.com/laravel/framework/pull/62997)
+- [PR #62998 — Speed up file session garbage collection](https://github.com/laravel/framework/pull/62998)
+- [PR #62985 — Use native array functions in Arr::get(), Arr::has(), data_get() and data_has()](https://github.com/laravel/framework/pull/62985)
+- [PR #63070 — Cache discovered events across test applications](https://github.com/laravel/framework/pull/63070)
+- [PR #63065 — Cache discovered console commands across test applications](https://github.com/laravel/framework/pull/63065)
+- [PR #63077 — Check that a parallel worker's test database exists once a process](https://github.com/laravel/framework/pull/63077)
