@@ -1,0 +1,332 @@
+---
+id: 265
+title: "Laravel Rule::excludeIf() and exclude_unless"
+excerpt: "Drop leftover Inertia fields from validated() with exclude_if and exclude_unless. Silent strip, no 422, plus the gotchas from 11 lab tests."
+date: 2026-12-24T10:00:00Z
+snippet: "Rule::excludeUnless(fn () => $request->user()->is_admin)"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+
+Your Inertia `useForm` always posts every field: `role`, `discount_percent`, `shipping.city`. A non-admin still sends `role=admin`. A digital order still sends a shipping address. If you `unset()` after validation, you already trusted the client. If you reach for `prohibited`, leftover values become 422s. Laravel can drop those keys from `validated()` and `safe()` instead.
+
+<TLDR
+  audience="Laravel + Vue developers validating Inertia forms that always serialize every field"
+  learn={[
+    'How exclude_if, exclude_unless, exclude_with and exclude_without drop keys from validated() and safe()',
+    'When to pick exclude over prohibited_if or missing_if',
+    'A shared profile/order FormRequest for non-admins and digital orders',
+    'Lab gotchas: rule order, nested cascade, request input, wildcards, missing keys, nulls',
+  ]}
+  tested="Laravel 13.46.0, PHP 8.4.23"
+>
+
+- `exclude_if` / `exclude_unless` (and `Rule::excludeIf()` / `Rule::excludeUnless()`) skip the rest of that field's rules and remove it from `validated()` and `safe()`. The request still succeeds.
+- Put the exclude rule **first**. `['numeric', 'exclude_if:type,digital']` still runs `numeric` and can 422 on junk the client left behind.
+- `$request->validated()` is stripped. `$request->input('role')` and `$request->all()` still contain the raw payload.
+- `prohibited_if` 422s when the leftover value is non-empty. `missing_if` 422s when the key is present at all, including `null` and `''`. Use exclude when Inertia will always send the key.
+
+</TLDR>
+
+## What these exclude rules are, and why people miss them
+
+`exclude_if:anotherfield,value` drops the field under validation from `validate()` / `validated()` when the other field equals that value. `exclude_unless` is the inverse: keep validating unless the other field matches. `exclude_with` drops the field when another key is present. `exclude_without` drops it when another key is absent.
+
+The object forms take a boolean or a closure:
+
+```php title="app/Http/Requests/UpdateProfileRequest.php"
+use Illuminate\Validation\Rule;
+
+'role' => [
+    Rule::excludeUnless(fn () => $request->user()->is_admin),
+    'required',
+    'in:customer,admin',
+],
+```
+
+`exclude_if` and `exclude_unless` shipped in Laravel 6.10.0 (7 January 2020, [PR #30835](https://github.com/laravel/framework/pull/30835)). `exclude_without` followed in 7.8.0. `Rule::excludeIf()` and `Rule::excludeUnless()` arrived in 9.6.0 ([PR #41617](https://github.com/laravel/framework/pull/41617)), with `exclude_with` in the same release ([PR #41691](https://github.com/laravel/framework/pull/41691)). Every Laravel 13 app already has the full set.
+
+People miss them for two habits. The first is treating every "this field should not be here" case as `prohibited_if`, which is the right tool when a leftover value is an attack or a bug you want to surface. The second is validating everything, then cleaning up with `Arr::except($validated, ['role'])` or `unset($validated['role'])`. That cleanup is easy to forget in the next controller, and it never ran if validation already failed on a field you meant to ignore.
+
+<Diagram name="laravel-rule-excludeif-exclude-unless" alt="Inertia useForm posts every field into a FormRequest. If exclude_if or excludeUnless matches, Laravel skips later rules on that field and drops the key from validated and safe. request input and all still hold the raw payload. If the exclude rule does not match, the field is validated as usual and kept in validated." caption="Exclude strips validated() and safe(). The request bag stays untouched." />
+
+## The usual way vs exclude_if
+
+The cleanup below works until someone reads `$request->input('role')` or copies the controller. The exclude rule does the drop in the same place as the rest of the validation:
+
+<CodeCompare before="Validate, then unset()" after="excludeUnless on the FormRequest">
+
+```php title="app/Http/Controllers/ProfileController.php"
+$validated = $request->validate([
+    'name' => ['required', 'string'],
+    'role' => ['required', 'in:customer,admin'],
+]);
+
+if (! $request->user()->is_admin) {
+    unset($validated['role']);
+}
+
+$request->user()->update($validated);
+```
+
+```php title="app/Http/Requests/UpdateProfileRequest.php"
+use Illuminate\Validation\Rule;
+
+public function rules(): array
+{
+    return [
+        'name' => ['required', 'string'],
+        'role' => [
+            Rule::excludeUnless(fn () => $this->user()->is_admin),
+            'required',
+            'in:customer,admin',
+        ],
+    ];
+}
+```
+
+</CodeCompare>
+
+In the lab, a non-admin posting `role=admin` passed validation with `Rule::excludeUnless()`, and `validated()` was just `['name' => 'Ada']`. The `in:customer,admin` check never ran, because exclusion short-circuits the rest of that field.
+
+## A shared profile and order FormRequest
+
+Inertia's `useForm` serializes the whole form object. Hidden inputs, leftover admin fields and a shipping block for a digital download all travel with the POST. The FormRequest can ignore those keys without teaching the Vue page to rebuild its payload.
+
+```php title="app/Http/Requests/StoreOrderRequest.php"
+use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
+
+class StoreOrderRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        $isAdmin = $this->user()?->is_admin ?? false;
+
+        return [
+            'customer_name' => ['required', 'string'],
+            'type' => ['required', 'in:digital,physical'],
+            'role' => [
+                Rule::excludeUnless(fn () => $isAdmin),
+                'required',
+                'in:customer,admin',
+            ],
+            'discount_percent' => [
+                Rule::excludeUnless(fn () => $isAdmin),
+                'nullable',
+                'numeric',
+                'min:0',
+                'max:100',
+            ],
+            'shipping' => ['exclude_if:type,digital', 'required', 'array'],
+            'shipping.address' => ['required', 'string'],
+            'shipping.city' => ['required', 'string'],
+        ];
+    }
+}
+```
+
+The Vue page stays ordinary. `useForm` still holds `role`, `discount_percent` and `shipping` so the admin and physical-order UI can bind to them:
+
+```vue title="resources/js/pages/Orders/Create.vue"
+<script setup lang="ts">
+import { useForm } from "@inertiajs/vue3";
+
+const form = useForm({
+  customer_name: "",
+  type: "digital",
+  role: "customer",
+  discount_percent: 0,
+  shipping: { address: "", city: "" },
+});
+
+function submit() {
+  form.post("/orders", { preserveScroll: true });
+}
+</script>
+```
+
+We posted that payload as a non-admin digital order: `role=admin`, `discount_percent=50`, and a full shipping object. The lab route returned 200. `validated()` was only `customer_name` and `type`. No 422. The leftover keys never reached `create()`.
+
+Use `$request->safe()` or `$request->validated()` in the controller. Pair this with [failOnUnknownFields()](/laravel-formrequest-fail-on-unknown-fields) if you also want unknown keys to fail loudly. Exclude is for keys you listed on purpose and then decided to drop.
+
+## exclude_if vs prohibited_if vs missing_if
+
+These three rules answer different questions. In the lab, a digital order that still sent `shipping_weight`:
+
+| Rule | HTTP when leftover is non-empty | When leftover is `null` | When leftover is `''` | Reach for it when |
+|---|---|---|---|---|
+| `exclude_if:type,digital` | 200, key gone from `validated()` | 200, key gone | 200, key gone | Inertia always sends the field, and leftover values should disappear |
+| `prohibited_if:type,digital` | 422, "prohibited when type is digital" | 200, `null` stays in `validated()` | 200 (empty counts as allowed) | A filled leftover is a client bug or a privilege probe |
+| `missing_if:type,digital` | 422, "must be missing" | 422, key is present | 422, key is present | The key itself must be absent, not merely empty |
+
+`prohibited_if` uses the same "empty" definition as `required`: `null`, `''`, empty arrays. `missing_if` uses `Arr::has()`, so a present `null` still fails. `exclude_if` never looks at the leftover value. If the condition matches, the key is gone.
+
+On a real HTTP request, Laravel's `ConvertEmptyStringsToNull` middleware turns `''` into `null` before the FormRequest runs. The table above is validator-level behaviour, which is what `Validator::make()` sees.
+
+## Gotchas we hit in the lab
+
+We ran 11 PHPUnit tests and 31 assertions on Laravel 13.46.0 and PHP 8.4.23. These are the traps that actually fired.
+
+### Rule order: put exclude first
+
+Laravel walks a field's rules in order. When an exclude rule matches, it marks the attribute excluded and **breaks** out of the remaining rules. Rules listed *before* the exclude still run.
+
+<CodeCompare before="numeric runs first, junk still 422s" after="exclude_if first, junk is ignored">
+
+```php
+'shipping_weight' => ['numeric', 'exclude_if:type,digital'],
+```
+
+```php
+'shipping_weight' => ['exclude_if:type,digital', 'numeric'],
+// or [Rule::excludeIf(fn () => $this->type === 'digital'), 'numeric']
+```
+
+</CodeCompare>
+
+In the lab, `shipping_weight=heavy` with `type=digital` failed when `numeric` came first. The same payload passed when `exclude_if` or `Rule::excludeIf(true)` came first, and `validated()` had no `shipping_weight`. The official appointment example already puts `exclude_if` first. Copy that order.
+
+### Parent exclusion cascades to nested children
+
+Excluding `shipping` also excludes `shipping.address` and `shipping.city`. `Validator::shouldBeExcluded()` walks the dotted name prefix by prefix. A child rule of `required` does not save the nested key.
+
+In the lab, a digital order with a full `shipping` object and `required` on both children still passed, and `validated()` was only `['type' => 'digital']`. You can put `exclude_if` on the parent and leave the children strict for physical orders.
+
+### `$request->input()` is not stripped
+
+This is the security trap. Exclusion only rewrites the validator's data bag used by `validated()` and `safe()`. The HTTP request is unchanged.
+
+```php title="app/Http/Controllers/ProfileController.php"
+public function update(UpdateProfileRequest $request)
+{
+    $request->validated();          // role is gone for a non-admin
+    $request->safe()->all();        // role is gone
+    $request->input('role');        // still "admin"
+    $request->all()['role'];        // still "admin"
+}
+```
+
+In the lab, a JSON POST of `role=admin` with `is_admin=false` returned `validated` without `role`, while `input('role')` and `all()['role']` were still `admin`. Never `fill($request->all())` after you "excluded" a privilege field. Mass-assign from `validated()` only.
+
+<Callout type="gotcha" title="validated() is the allow-list, input() is the raw POST">
+
+Treat `$request->input()` and `$request->all()` as untrusted, even after a FormRequest with exclude rules. The exclude rules never claimed to scrub the request. They claimed to scrub `validated()`.
+
+</Callout>
+
+### Wildcard arrays vs a Rule::excludeIf() closure
+
+A string rule can see the current row. A `Rule::excludeIf()` closure cannot.
+
+```php
+'items.*.sku' => ['exclude_if:items.*.type,service', 'required', 'string'],
+```
+
+Laravel replaces `*` with the current index, so row 0 can drop `sku` while row 1 keeps it. In the lab, a service row lost `sku` and a goods row kept `SKU-2`.
+
+```php
+'items.*.sku' => [
+    Rule::excludeIf(fn () => /* no $attribute, no $value, no row */ true),
+    'required',
+    'string',
+],
+```
+
+The closure signature is `fn (): bool`. It receives no arguments. Laravel casts the rule object to a string through `__toString()`, which calls the closure and returns `'exclude'` or `''`. On a wildcard, that cast happens once per expanded key. Two items produced two calls in 13.46.0. If the closure returns `true`, **every** row is excluded, including the goods row. For per-row logic, use the string `exclude_if:items.*.type,service` form.
+
+### Missing-key asymmetry: exclude_if vs exclude_unless
+
+`validateExcludeIf()` returns `true` (keep the field) when the referenced key is absent: it bails out on `! Arr::has(...)`. `validateExcludeUnless()` has no such guard. `Arr::get()` on a missing key yields `null`, which is not equal to `'physical'`, so the field is excluded.
+
+In the lab, payload `['role' => 'admin']` with no `type` key:
+
+- `exclude_if:type,digital` kept `role`
+- `exclude_unless:type,physical` dropped `role`
+
+There is one documented exception. `exclude_unless:name,null` keeps the field when `name` is missing or `null`, because the docs treat a missing comparison field as `null`. In the lab, `exclude_unless:type,null` with no `type` key kept `role`. For ordinary values, assume a missing key makes `exclude_unless` drop the field.
+
+### Null-value asymmetry: exclude_with vs exclude_without
+
+`exclude_with:company_id` uses `Arr::has()`. A present `company_id: null` still counts as present, so `vat_number` is excluded.
+
+`exclude_without:company_id` uses `anyFailingRequired()`. `null` fails `required`, so `company_id: null` counts as missing, and `vat_number` is excluded there too.
+
+In the lab, both rules dropped `vat_number` when `company_id` was `null`. The two rules agree on `null` and disagree on the *reason*: one saw a present key, the other saw an empty value. An empty string behaved the same way for both in the lab, because `''` is present for `Arr::has()` and empty for `required`. If you need "exclude unless company_id is a real id", write that condition yourself with `Rule::excludeUnless()`.
+
+## How useful is this?
+
+**9 / 10** for real-world apps and Inertia forms. `useForm` will keep posting hidden fields, and exclude rules are the validation-layer way to drop them without 422s or a trail of `unset()` calls. The missing point is the `$request->input()` trap: exclusion is easy to over-trust if a controller still mass-assigns from `all()`. Put exclude first, read `validated()`, and the rule earns its keep on every shared admin/customer form.
+
+## Try it yourself
+
+<TryIt title="Drop a leftover weight, then watch rule order bite">
+
+```bash
+php artisan tinker
+```
+
+```php
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
+
+$data = ['type' => 'digital', 'shipping_weight' => 'heavy'];
+
+Validator::make($data, [
+    'type' => ['required'],
+    'shipping_weight' => ['exclude_if:type,digital', 'numeric'],
+])->validated();
+// ['type' => 'digital']
+
+Validator::make($data, [
+    'type' => ['required'],
+    'shipping_weight' => ['numeric', 'exclude_if:type,digital'],
+])->fails();
+// true: numeric ran before exclude_if
+```
+
+</TryIt>
+
+## Recap
+
+- `exclude_if`, `exclude_unless`, `exclude_with`, `exclude_without`, `Rule::excludeIf()` and `Rule::excludeUnless()` drop keys from `validated()` and `safe()` and skip later rules on that field.
+- Put the exclude rule first. Parent exclusion cascades to nested children.
+- `$request->input()` and `$request->all()` still hold the raw client payload. Persist from `validated()`.
+- Use string `exclude_if:items.*.type,service` for per-row arrays. A `Rule::excludeIf()` closure takes no row arguments.
+- `exclude_if` keeps a field when the other key is missing. `exclude_unless` drops it, unless you compared against `null`.
+- Prefer exclude when Inertia always sends the key. Prefer `prohibited_if` or `missing_if` when a leftover value should 422.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does exclude_if remove the field from $request->all()?', a: 'No. In Laravel 13.46.0, exclude rules only strip validated() and safe(). input() and all() still return the raw payload, so never fill() from all() after excluding a privilege field.' },
+  { q: 'Should I use exclude_if or prohibited_if for a hidden Inertia field?', a: 'Use exclude_if when the Vue form will always serialize the key and leftover values should disappear. Use prohibited_if when a filled leftover should 422, for example a non-admin posting a discount.' },
+  { q: 'Why did numeric still fail after I added exclude_if?', a: 'Rule order. Laravel runs rules left to right and only stops after an exclude rule matches. Put exclude_if or Rule::excludeIf() first so numeric never sees the leftover value.' },
+  { q: 'Can Rule::excludeIf() exclude one row of a wildcard array?', a: 'Not by inspecting the current row. The closure takes no arguments. Use the string rule exclude_if:items.*.type,service so Laravel substitutes the current index.' },
+  { q: 'What happens if the other field is missing from the payload?', a: 'exclude_if keeps the field under validation. exclude_unless drops it, unless the comparison value is null, in which case a missing other field is treated as null and the field is kept.' },
+]} />
+
+## Next steps
+
+- [Laravel Rule::anyOf(): one field, several shapes](/laravel-rule-anyof)
+- [Laravel FormRequest::failOnUnknownFields() for Vue forms](/laravel-formrequest-fail-on-unknown-fields)
+- [Laravel validation for Inertia forms](/laravel-form-request-inertia)
+- [Laravel docs: exclude_if](https://laravel.com/docs/13.x/validation#rule-exclude-if)
+- [Laravel docs: conditionally adding rules](https://laravel.com/docs/13.x/validation#skipping-validation-when-fields-have-certain-values)
+
+## Sources
+
+- [Laravel 13 docs: exclude_if](https://laravel.com/docs/13.x/validation#rule-exclude-if)
+- [Laravel 13 docs: exclude_unless](https://laravel.com/docs/13.x/validation#rule-exclude-unless)
+- [Laravel 13 docs: exclude_with](https://laravel.com/docs/13.x/validation#rule-exclude-with)
+- [Laravel 13 docs: exclude_without](https://laravel.com/docs/13.x/validation#rule-exclude-without)
+- [Laravel 13 docs: prohibited_if](https://laravel.com/docs/13.x/validation#rule-prohibited-if)
+- [Laravel 13 docs: missing_if](https://laravel.com/docs/13.x/validation#rule-missing-if)
+- [Laravel 13 docs: skipping validation when fields have certain values](https://laravel.com/docs/13.x/validation#skipping-validation-when-fields-have-certain-values)
+- [PR #30835: Add exclude_if validation rule](https://github.com/laravel/framework/pull/30835) (Laravel 6.10.0, 7 January 2020)
+- [PR #41617: Add ExcludeIf and ProhibitedIf validation methods](https://github.com/laravel/framework/pull/41617)
+- [PR #41691: Add exclude_with validation rule](https://github.com/laravel/framework/pull/41691)
+- [Source: ValidatesAttributes exclude rules](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Validation/Concerns/ValidatesAttributes.php)
+- [Source: Validator::shouldBeExcluded()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Validation/Validator.php)
+- [Source: Rule::excludeIf()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Validation/Rules/ExcludeIf.php)
+- Verified in lab against Laravel 13.46.0 and PHP 8.4.23 (11 PHPUnit tests, 31 assertions).
