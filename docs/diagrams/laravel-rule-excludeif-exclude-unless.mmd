@@ -1,0 +1,8 @@
+flowchart TD
+  A["Inertia useForm posts every field"] --> B["FormRequest rules run"]
+  B --> C{"exclude_if or excludeUnless matches?"}
+  C -- Yes --> D["Skip later rules on that field"]
+  D --> E["Drop the key from validated and safe"]
+  C -- No --> F["Validate the field as usual"]
+  E --> G["request input and all still hold the raw payload"]
+  F --> H["validated keeps the field"]
