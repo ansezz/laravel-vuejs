@@ -1,0 +1,13 @@
+flowchart TD
+  A["Worker picks up a queued job"] --> B{"Debounced and superseded?"}
+  B -- Yes --> C["Deleted before middleware runs"]
+  B -- No --> D["middleware runs: Skip / Release first"]
+  D --> E{"Skip::when matches?"}
+  E -- Yes --> F["Returns false. Handler deletes the job. handle never runs."]
+  E -- No --> G{"Release::when matches?"}
+  G -- Yes --> H["job.release seconds. Attempt counted. handle never runs."]
+  G -- No --> I["RateLimited / WithoutOverlapping"]
+  I --> J["handle runs"]
+  H --> K{"tries or retryUntil exhausted?"}
+  K -- Yes --> L["Fails before middleware: MaxAttemptsExceeded"]
+  K -- No --> A
