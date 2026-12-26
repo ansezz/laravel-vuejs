@@ -1,0 +1,12 @@
+flowchart TD
+  A["SIGTERM, SIGQUIT or SIGINT"] --> B["Worker sets shouldQuit and fires WorkerInterrupted"]
+  B --> C["notifyJobOfSignal"]
+  D["Job timeout: SIGALRM"] --> C
+  C --> E{"Job implements Interruptible?"}
+  E -- "No" --> F["Job keeps running until it finishes"]
+  E -- "Yes" --> G["interrupted(signal) then JobInterrupted"]
+  G --> H{"How does handle exit?"}
+  H -- "release(0)" --> I["Same row, attempts kept. Next worker resumes from the checkpoint."]
+  H -- "Dispatch continuation, then return" --> J["Original row deleted. Continuation starts at attempt 1."]
+  H -- "Return normally" --> K["Row deleted and marked successful. Import is incomplete."]
+  L["queue:restart, SIGUSR2, SIGCONT, SIGKILL"] -.-> M["interrupted() is not called"]

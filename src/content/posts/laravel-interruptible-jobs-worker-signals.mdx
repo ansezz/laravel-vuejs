@@ -1,0 +1,323 @@
+---
+id: 267
+title: "Laravel Interruptible jobs: checkpoint a long import on SIGTERM"
+seoTitle: "Laravel Interruptible Jobs: Worker Signals & Checkpoints"
+excerpt: "Save a CSV import checkpoint when the queue worker gets SIGTERM. Interruptible jobs, release() vs return, and why queue:restart never calls interrupted()."
+date: 2026-12-25T23:55:00Z
+snippet: "class ImportProducts implements ShouldQueue, Interruptible"
+categories: [laravel]
+tags: [laravel, php, testing]
+---
+
+You queue a 40-minute product import. Supervisor sends `SIGTERM` for a deploy. The worker is supposed to finish the current job, but the orchestrator only waits `stopwaitsecs`. The process dies mid-CSV, the `jobs` row stays reserved until `retry_after`, and the next worker starts at row 1. Laravel 13.7 added `Interruptible` so the job can hear that signal and save a cursor first.
+
+<TLDR
+  audience="Laravel developers running long queued imports behind Supervisor, Horizon or Kubernetes"
+  learn={[
+    'How Interruptible and interrupted(int $signal) receive SIGTERM, SIGQUIT, SIGINT and, since 13.34, SIGALRM',
+    'Why a checkpoint saved inside interrupted() survives a timeout, and a flag for handle() does not',
+    'release() vs a continuation job vs returning, including ShouldBeUnique, WithoutOverlapping and Bus::batch()',
+    'Why queue:restart, queue:work --once, SIGUSR2, SIGCONT and blocking I/O never give the job a clean stop',
+  ]}
+  tested="Laravel 13.46.0 · PHP 8.4.23 · Pest (30 tests, 183 assertions) · real queue:work child processes and POSIX signals. Worker.php, CallQueuedHandler.php and Interruptible.php keep the same signal behaviour through Laravel 13.49.0."
+>
+
+- Implement `Illuminate\Contracts\Queue\Interruptible` and `interrupted(int $signal): void`. On `queue:work`, `SIGTERM` (15), `SIGQUIT` (3) and `SIGINT` (2) call that method while the job is running.
+- Since Laravel 13.34, a job timeout (`SIGALRM`, 14) also calls `interrupted(14)` **inside a try/catch**, then the worker is `SIGKILL`ed. Save the checkpoint in `interrupted()`. A `$shouldStop` flag never reaches `handle()`.
+- After the signal, `$this->release(0)` puts the same database row back with attempts preserved. Returning normally **deletes** the row and marks the job successful, even if the import is half done.
+- `php artisan queue:restart` does **not** send `SIGTERM` and does **not** call `interrupted()`. It only writes the `illuminate:queue:restart` cache timestamp, checked between jobs.
+
+</TLDR>
+
+## What Interruptible actually hooks
+
+The contract is one method:
+
+```php
+namespace Illuminate\Contracts\Queue;
+
+interface Interruptible
+{
+    public function interrupted(int $signal): void;
+}
+```
+
+It shipped in Laravel 13.7.0 on 28 April 2026 ([PR #59833](https://github.com/laravel/framework/pull/59833)). `Worker::listenForSignals()` turns on `pcntl_async_signals(true)` and registers `SIGQUIT`, `SIGTERM` and `SIGINT`. Each handler sets `$shouldQuit = true`, fires `WorkerInterrupted`, then `notifyJobOfSignal($signal)`. That resolves the running command and, if it implements `Interruptible`, calls `$command->interrupted($signal)`. Laravel 13.31 then fires `Illuminate\Queue\Events\JobInterrupted` ([PR #61412](https://github.com/laravel/framework/pull/61412)).
+
+The official docs still say `interrupted()` "is not a replacement for timeouts". That sentence is stale. Laravel 13.34 ([PR #61651](https://github.com/laravel/framework/pull/61651), 29 September 2026) added the timeout path. More on that below.
+
+A job that does **not** implement the interface ignores `SIGTERM`. In the lab, a regular import kept going after the signal, finished all 25 rows, and only then did the worker exit 0. The worker wanted to quit. The job never heard about it.
+
+<Diagram
+  name="laravel-interruptible-jobs-worker-signals"
+  alt="SIGTERM, SIGQUIT or SIGINT make the worker set shouldQuit and call notifyJobOfSignal. A SIGALRM timeout does the same. If the job implements Interruptible, interrupted(signal) runs and JobInterrupted fires. The job can then release the same row, dispatch a continuation and return, or return and be marked successful. queue:restart, SIGUSR2, SIGCONT and SIGKILL never call interrupted()."
+  caption="Four signals reach interrupted(). How handle() exits decides whether the import can resume."
+/>
+
+## A long import that can stop cleanly
+
+The docs example sets `$shouldStop = true` and saves progress after the loop. That is enough for `SIGTERM`, because `handle()` still gets to run. It is **not** enough for a timeout. On `SIGALRM` the worker is killed right after `interrupted()` returns, so the save has to happen inside `interrupted()`.
+
+```php title="app/Jobs/ImportProducts.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Models\ImportRun;
+use Illuminate\Contracts\Queue\Interruptible;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\Cache;
+
+class ImportProducts implements ShouldQueue, Interruptible
+{
+    use Queueable;
+
+    public int $tries = 5;
+
+    public int $timeout = 120;
+
+    protected bool $shouldStop = false;
+
+    public function __construct(public int $importRunId) {}
+
+    public function handle(): void
+    {
+        $run = ImportRun::query()->findOrFail($this->importRunId);
+        $cursor = (int) Cache::get($this->checkpointKey(), $run->cursor);
+
+        foreach ($run->pendingRows($cursor) as $index => $row) {
+            if ($this->shouldStop) {
+                $this->checkpoint($index);
+                $this->release(0); // [!code highlight]
+
+                return;
+            }
+
+            $run->importRow($row);
+            $this->checkpoint($index + 1);
+        }
+
+        $run->markFinished();
+        Cache::forget($this->checkpointKey());
+    }
+
+    public function interrupted(int $signal): void
+    {
+        $this->shouldStop = true;
+        $this->checkpoint(); // survives SIGALRM, when handle() never resumes
+    }
+
+    protected function checkpoint(?int $cursor = null): void
+    {
+        $run = ImportRun::query()->find($this->importRunId);
+
+        if ($run === null) {
+            return;
+        }
+
+        if ($cursor !== null) {
+            $run->forceFill(['cursor' => $cursor])->save();
+        }
+
+        Cache::forever($this->checkpointKey(), $cursor ?? $run->cursor);
+    }
+
+    protected function checkpointKey(): string
+    {
+        return 'import-run:'.$this->importRunId.':cursor';
+    }
+}
+```
+
+On `SIGTERM` the lab job saw `interrupted(15)` in under half a second, stopped at the next row, wrote the cursor, and the worker exited 0. `sleep(1)` inside the loop was cut short: the handler ran immediately, it did not wait for the sleep to finish. A CPU busy loop behaved the same way. Async signals do not need `declare(ticks=1)` or a check on every iteration for `interrupted()` itself to run. Your loop still has to **notice** `$shouldStop` (or you save inside `interrupted()`).
+
+Give the job `$tries` greater than 1, or a `retryUntil()`. `queue:work` defaults to `--tries=1`. After `release(0)` the database driver keeps `attempts` at 1. The next pickup is attempt 2, and with `--tries=1` that pickup fails at once with `MaxAttemptsExceededException`. The lab reproduced exactly that: one start, then a `failed_jobs` row whose exception contained `attempted too many times`.
+
+## Which signals reach the job
+
+| Signal | Number | Reaches `interrupted()`? | What the worker does |
+|---|---|---|---|
+| `SIGINT` (Ctrl+C) | 2 | Yes | `$shouldQuit = true`, then notify the job |
+| `SIGQUIT` | 3 | Yes | Same as `SIGTERM` |
+| `SIGALRM` (timeout) | 14 | Yes, since 13.34 | Notify, then `SIGKILL` the worker (`killOnTimeout`) |
+| `SIGTERM` | 15 | Yes | Same as `SIGQUIT`. Supervisor, Kubernetes, Horizon |
+| `SIGUSR2` (pause) | 12 | No | Sets `$paused = true`. The import keeps going |
+| `SIGCONT` (resume) | 18 | No | Sets `$paused = false` |
+| `SIGKILL` | 9 | No | Uncatchable. Row stays reserved |
+
+In the lab, `SIGQUIT` delivered `interrupted(3)` and `SIGINT` delivered `interrupted(2)`. `SIGUSR2` did not call `interrupted()`, and the 30-row import finished. `SIGKILL` never ran `interrupted()`, and the `jobs` row stayed reserved with `attempts = 1`.
+
+`SIGTERM` while the worker is idle (no job running) just stops the worker. Nothing is interrupted.
+
+## The SIGALRM timeout gotcha
+
+Laravel 13.34 wraps `$this->notifyJobOfSignal(SIGALRM)` in a try/catch at the top of the timeout handler, **before** it marks the job failed and kills the process. In the lab on 13.46.0, a 2-second `$timeout` called `interrupted(14)`, the checkpoint written **inside** `interrupted()` survived, `handle()` never saw `$shouldStop`, and the worker died from `SIGKILL`.
+
+<Callout type="gotcha" title="Save the cursor inside interrupted() if timeouts matter">
+
+The docs example only sets `$this->shouldStop = true`. That works for `SIGTERM`, because `handle()` continues. On a timeout the process is killed immediately after `interrupted()` returns. Persist the cursor (and any open file offset) in `interrupted()` itself. Treat the flag as a nicety for the signals that let `handle()` finish.
+
+</Callout>
+
+If `interrupted()` throws on `SIGALRM`, the worker reports the exception and still proceeds with the timeout kill. The `SIGKILL` is not cancelled.
+
+## queue:restart does not interrupt the job
+
+`php artisan queue:restart` writes `illuminate:queue:restart` into the cache. The worker compares that timestamp **between** jobs. It does not call `posix_kill`, does not send `SIGTERM`, and does not call `interrupted()`.
+
+In the lab, a 30-row `Interruptible` import was mid-flight when `queue:restart` ran. `interrupted()` never fired. All 30 rows completed. Then the worker exited 0.
+
+Supervisor `stop`, Kubernetes `SIGTERM`, and Horizon's master sending `SIGTERM` to workers **do** reach `interrupted()`. A deploy that only runs `queue:restart` waits for the current import to finish every remaining row. If that import is longer than your stop timeout, the process manager still escalates to `SIGKILL`.
+
+<Callout type="heads-up" title="queue:restart is a between-jobs handshake">
+
+Use `queue:restart` when you want in-flight jobs to finish. Use a real `SIGTERM` (and `Interruptible`) when the platform will not wait. Pair Horizon with [balancing, tags and metrics](/laravel-horizon-balancing-tags-metrics) so you know which workers you are signalling. The [deploy guide](/deploy-laravel-vue) covers the worker process itself.
+
+</Callout>
+
+## The once flag installs no signal handlers
+
+`runNextJob()` never calls `listenForSignals()`. `php artisan queue:work --once` therefore has no `SIGTERM` handler. In the lab, `SIGTERM` killed the `--once` process outright (`signaled`, `termsig = 15`). `interrupted()` never ran. The `jobs` row stayed reserved until `retry_after`.
+
+`--once` is handy in tests and cron wrappers. It is the wrong tool if you expect graceful interruption.
+
+## Blocking I/O delays the handler
+
+`pcntl_async_signals(true)` runs `interrupted()` as soon as PHP can. A blocking socket or FIFO read is not one of those moments. The lab parked the job in `fread()` on a Unix socket pair with no timeout. `SIGTERM` arrived, two seconds passed, the worker was still alive, and `interrupted()` had not run. `SIGKILL` then ended the process with `interrupted()` still never called.
+
+With `stream_set_timeout($sock, 2)`, the same `SIGTERM` still did not fire during the first second. After the read returned, `interrupted(15)` ran, the job saw `$shouldStop`, and the worker exited 0. Put timeouts on HTTP clients, sockets and FIFO reads, or the deploy signal waits behind them.
+
+## If interrupted() throws
+
+On `SIGTERM`, an exception inside `interrupted()` does **not** crash the worker. The exception propagates into `handle()`, the worker treats it as a normal job exception, releases the job, prints `FAIL`, then exits 0. In the lab the row came back unreserved with `attempts = 1`, and `failed_jobs` stayed empty.
+
+Keep `interrupted()` boring: set a flag, write a cursor, return. Do not throw.
+
+## release(), continuation, or return
+
+After `interrupted()`, `handle()` still has to leave the queue in a defined state. On the database driver the three exits are not interchangeable.
+
+| Exit | Job row | Attempts on next run | `ShouldBeUnique` lock | `Bus::batch()` |
+|---|---|---|---|---|
+| `$this->release(0)` | Same row, unreserved | Attempt 2, resume from checkpoint | Kept (duplicate dispatch dropped) | Stays pending |
+| Dispatch continuation, then return | Original deleted; new row | Continuation starts at attempt 1 | **Trap:** continuation of the same unique job is dropped | Original marked done; batch can finish early |
+| Return normally | Row deleted, treated as success | Nothing resumes | Released | Marked successful, batch can finish early |
+
+`release(0)` is the default resume path. In the lab the same row came back unreserved, a second worker started attempt 2 from the saved cursor, and the import finished.
+
+A continuation job is a fresh payload: `attempts` 0 until reserved, then attempt 1, starting at the saved cursor. That avoids the `--tries=1` trap. It is the wrong default for unique jobs and batches.
+
+Returning after a partial import is the silent bug. The lab deleted the row, left `failed_jobs` empty, and never logged `finished`. The queue thinks you succeeded.
+
+<Callout type="tip" title="Prefer release() unless you have a reason not to">
+
+`release(0)` keeps uniqueness, keeps the batch pending, and lets the next worker resume. Raise `$tries` or set `retryUntil()`. Use a continuation only when the job is **not** `ShouldBeUnique` and **not** inside `Bus::batch()`, or when you add the continuation to the batch yourself.
+
+</Callout>
+
+## ShouldBeUnique, WithoutOverlapping, Bus::batch()
+
+`ShouldBeUnique` and `release()` work together: the lock stays held while the released row waits, so a duplicate `dispatch()` is dropped. Returning normally releases the lock. Dispatching a continuation of the **same** unique class before returning is the trap. The lock is still held, the continuation is silently dropped, the original returns, and the import is gone. See [unique jobs until processing](/laravel-unique-jobs-until-processing).
+
+[`WithoutOverlapping`](/laravel-without-overlapping-job-middleware-vue) releases its overlap lock when `handle()` returns, even if the job already called `release()`. A `SIGKILL` mid-job skips that `finally`. In the lab the `cache_locks` row stayed until `expireAfter`. Always set `expireAfter()` above `$timeout`.
+
+`Bus::batch()` treats a normal return as success. `release()` left `pendingJobs` at 1 and the batch unfinished. Returning after a partial import set `pendingJobs` to 0 and `finished()` to true while the import was incomplete. A continuation dispatched from inside the batch job was **not** added to the batch (`totalJobs` stayed 1), and the batch finished when the partial original returned.
+
+Rate-limited jobs already teach the same `release()` lesson: a release is another attempt. See [queue jobs and HTTP 429](/laravel-queue-429-rate-limited-api).
+
+## If the job ignores the signal
+
+`interrupted()` running is not the same as the job stopping. In the lab, a stubborn `Interruptible` import logged the signal and kept looping. The worker stayed up. After Supervisor's `stopwaitsecs`, `SIGKILL` arrived. The import never finished, and the `jobs` row stayed reserved.
+
+Honour the flag, or save and `release()` from `interrupted()` on timeout. Ignoring `SIGTERM` just delays the kill.
+
+## How useful is this?
+
+**9 / 10** for any import, export or sync that can outlive a deploy. One interface turns `SIGTERM` into a checkpoint instead of a reserved row and a restart from zero. It loses a point because `queue:restart` still does not call it, `--once` never installs handlers, and a timeout only helps if you persist inside `interrupted()`. Pair it with `$tries` or `retryUntil()`, and with `expireAfter()` if you also use `WithoutOverlapping`.
+
+## Try it yourself
+
+<TryIt title="Hear SIGTERM, then watch return vs release">
+
+Drop this job into a Laravel 13.34+ app on the database queue, start a worker, dispatch it, then `kill -TERM` the worker PID:
+
+```php title="app/Jobs/SignalProbe.php"
+class SignalProbe implements ShouldQueue, Interruptible
+{
+    use Queueable;
+
+    public int $tries = 5;
+
+    protected bool $shouldStop = false;
+
+    public function handle(): void
+    {
+        foreach (range(1, 80) as $i) {
+            if ($this->shouldStop) {
+                logger()->info('stopped', ['row' => $i]);
+                $this->release(0);
+
+                return;
+            }
+            usleep(100_000);
+        }
+    }
+
+    public function interrupted(int $signal): void
+    {
+        logger()->info('interrupted', ['signal' => $signal]);
+        $this->shouldStop = true;
+    }
+}
+```
+
+```bash
+php artisan queue:work database --tries=5
+# other terminal:
+php artisan tinker --execute="App\Jobs\SignalProbe::dispatch();"
+# then: kill -TERM <worker-pid>
+```
+
+You should see `interrupted` with `signal` 15, then `stopped`. The `jobs` row comes back unreserved. Change `release(0)` to a bare `return` and the row disappears, even though the loop did not finish.
+
+</TryIt>
+
+## Recap
+
+- Implement `Interruptible` so `SIGTERM`, `SIGQUIT` and `SIGINT` call `interrupted($signal)` while the job runs. Since 13.34, `SIGALRM` does too, then the worker is killed.
+- Save the checkpoint inside `interrupted()`. A `$shouldStop` flag is not enough for timeouts.
+- After a clean stop, `release(0)` resumes the same row. Returning marks the job successful. A continuation is a new attempt-1 job, and it is dropped if the original is still `ShouldBeUnique`.
+- `queue:restart` never calls `interrupted()`. `queue:work --once` never installs the handlers. Blocking socket or FIFO reads delay the handler until the read returns.
+- `SIGUSR2`, `SIGCONT` and `SIGKILL` do not reach the job. Ignoring `SIGTERM` ends in `SIGKILL`, a reserved row, and stuck overlap locks.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does php artisan queue:restart call interrupted() on a running job?', a: 'No. queue:restart only writes the illuminate:queue:restart cache timestamp. The worker checks it between jobs, so the current import finishes every remaining row. Supervisor, Kubernetes and Horizon SIGTERM do call interrupted().' },
+  { q: 'Why did my released import fail with MaxAttemptsExceededException?', a: 'queue:work defaults to --tries=1. release() keeps the attempt count on the database driver, so the next pickup is attempt 2 and fails immediately. Set $tries higher or use retryUntil().' },
+  { q: 'Does a job timeout call interrupted()?', a: 'Yes, since Laravel 13.34. The timeout handler calls interrupted(14) inside a try/catch, then SIGKILLs the worker. Save the checkpoint in interrupted(). handle() will not resume to read a $shouldStop flag.' },
+  { q: 'Can I dispatch a continuation of a ShouldBeUnique job after interrupted()?', a: 'Not while the original lock is still held. The continuation is silently dropped. release() keeps the lock and the same job row, which is what you want.' },
+  { q: 'Why did interrupted() not run when I sent SIGTERM during an HTTP call?', a: 'A blocking socket or FIFO read defers the async signal until the read returns. Set a timeout on the client or stream so the handler can run before the process manager escalates to SIGKILL.' },
+]} />
+
+## Next steps
+
+- [WithoutOverlapping traps behind a Vue button](/laravel-without-overlapping-job-middleware-vue)
+- [ShouldBeUnique vs ShouldBeUniqueUntilProcessing](/laravel-unique-jobs-until-processing)
+- [Laravel Horizon balancing, tags and metrics](/laravel-horizon-balancing-tags-metrics)
+- [Queue jobs and HTTP 429: release(), backoff, retryUntil](/laravel-queue-429-rate-limited-api)
+- [Deploy a Laravel and Vue app](/deploy-laravel-vue)
+- [Laravel docs: reacting to worker signals](https://laravel.com/php/docs/13.x/queues#reacting-to-worker-signals)
+
+## Sources
+
+- [Laravel 13 docs: reacting to worker signals](https://laravel.com/php/docs/13.x/queues#reacting-to-worker-signals)
+- [Laravel 13 docs: queue workers and deployment](https://laravel.com/php/docs/13.x/queues#queue-workers-and-deployment)
+- [PR #59833: Allow jobs to react to worker signals](https://github.com/laravel/framework/pull/59833) (Laravel 13.7.0, 28 April 2026)
+- [PR #61412: JobInterrupted event](https://github.com/laravel/framework/pull/61412) (Laravel 13.31.0, 8 September 2026)
+- [PR #61651: Notify job when a timeout is going to occur](https://github.com/laravel/framework/pull/61651) (Laravel 13.34.0, 29 September 2026)
+- [Source: Interruptible](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Contracts/Queue/Interruptible.php)
+- [Source: Worker::listenForSignals() and notifyJobOfSignal()](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/Worker.php)
+- [Source: CallQueuedHandler unique lock and batch recording](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/CallQueuedHandler.php)
+- Verified in lab against Laravel 13.46.0 and PHP 8.4.23 (30 Pest tests, 183 assertions) with real `queue:work` child processes and POSIX signals. Signal behaviour in `Worker.php`, `CallQueuedHandler.php` and `Interruptible.php` is unchanged through Laravel 13.49.0.
