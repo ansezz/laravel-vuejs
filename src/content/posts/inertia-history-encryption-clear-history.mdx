@@ -1,0 +1,302 @@
+---
+id: 269
+title: "Inertia history encryption: hide privileged pages after logout with clearHistory()"
+seoTitle: "Inertia History Encryption & clearHistory() After Logout"
+excerpt: "Encrypt Inertia history with AES-GCM, then call clearHistory() after logout so Back cannot restore privileged pages. Watch the session-order trap."
+date: 2026-12-26T13:30:00Z
+snippet: "Inertia::clearHistory()"
+categories: [laravel, vuejs]
+tags: [inertia, laravel, vuejs, php]
+---
+
+You log out of `/account`, hand the laptop over, and the next person hits Back. The billing page is still there, props and all, because Inertia stored the last visit in `history.state`. History encryption plus `Inertia::clearHistory()` is the pair that makes that restore fail.
+
+<TLDR
+  audience="Laravel + Vue developers on Inertia 3 who show privileged pages"
+  learn={[
+    'How to turn on history encryption globally, per request, or with middleware',
+    'Why logout must call session()->invalidate() before Inertia::clearHistory()',
+    'What the browser stores: an AES-GCM ArrayBuffer, a 256-bit historyKey, and a fresh IV per entry',
+    'The HTTPS, bfcache, multi-tab, and Octane traps that still leak a page after logout',
+  ]}
+  tested="Laravel 13.49.0 · inertia-laravel 3.8.0 · @inertiajs/core 3.12.0 · @inertiajs/vue3 3.12.0 · Vue 3.5.48 · 32 Pest tests / 122 assertions · 23 Vitest tests / 59 assertions · Chrome 157 headless"
+>
+
+- Turn encryption on with `inertia.history.encrypt`, `Inertia::encryptHistory()`, or the `inertia.encrypt` middleware. The page payload then carries `encryptHistory: true`.
+- On logout, invalidate the session **first**, then call `Inertia::clearHistory()`. The next Inertia response carries `clearHistory: true`, the tab deletes `historyKey`, and Back has to ask Laravel again.
+- Call `clearHistory()` **before** `session()->invalidate()` and the flag dies with the old session. `historyKey` survives, and Back restores the privileged page with zero network request.
+- Encryption needs a secure context. `http://localhost` works. `http://192.168.x.x` logs `Encryption is not supported in this environment. SSL is required.` and can wedge later SPA visits until a full reload.
+
+</TLDR>
+
+## The Back button still has yesterday's props
+
+Inertia is a SPA. After a visit, the current page object lives in `window.history.state.page`. With encryption off, that value is a plaintext JavaScript object. Open DevTools and you can read the props.
+
+That is handy for Back and Forward. It is also a problem after logout. Auth middleware never runs, because the browser never asks the server. The previous user's account page simply reappears.
+
+History encryption does not delete those entries. It stores ciphertext. `clearHistory()` then throws away the key, so the ciphertext is useless.
+
+## How encryption and clearHistory fit together
+
+<Diagram
+  name="inertia-history-encryption-clear-history"
+  alt="A user visits /account with encryption on. Laravel returns encryptHistory true. The tab stores an AES-GCM ArrayBuffer in history.state and a 256-bit key in sessionStorage as historyKey. Logout invalidates the session, then calls clearHistory. The redirect to /login carries clearHistory true, so the tab deletes historyKey and drops prefetch. Back fails to decrypt, Inertia re-fetches /account with replace true, and Laravel returns 302 to /login. If clearHistory runs before invalidate, the session flag is wiped, historyKey survives, and Back restores the privileged page with no request."
+  caption="Invalidate first, then clearHistory(). Reverse that order and Back still decrypts the privileged page."
+/>
+
+The happy path is four beats:
+
+1. The user visits `/account` with encryption on. The browser stores an AES-GCM `ArrayBuffer` in `history.state` and a 256-bit key in `sessionStorage` under `historyKey`.
+2. Logout calls `$request->session()->invalidate()`, then `Inertia::clearHistory()`. The redirect lands on `/login` with `clearHistory: true`. The client deletes `historyKey` and clears prefetched requests.
+3. The user clicks Back. Decryption fails. Inertia re-fetches `/account` with `replace: true`. Auth middleware returns 302 to `/login`.
+4. The gotcha branch: `Inertia::clearHistory()` **before** `session()->invalidate()` wipes the session flag. `historyKey` survives. Back restores the privileged page with zero network request.
+
+## Turn encryption on
+
+The default in `config/inertia.php` is off:
+
+```php title="config/inertia.php"
+'history' => [
+    'encrypt' => (bool) env('INERTIA_ENCRYPT_HISTORY', false),
+],
+```
+
+Set `INERTIA_ENCRYPT_HISTORY=true` when every Inertia page should encrypt. That is the Octane-safe default, more on that later.
+
+For one response, call the facade **before** you render:
+
+```php title="app/Http/Controllers/AccountController.php"
+use Inertia\Inertia;
+
+public function show()
+{
+    Inertia::encryptHistory();
+
+    return Inertia::render('Account/Show', [
+        'billingEmail' => auth()->user()->email,
+    ]);
+}
+```
+
+`Inertia::encryptHistory(false)` opts a route out of global config or middleware.
+
+A route group can use any of these three forms. They all resolve to the same middleware:
+
+```php title="routes/web.php"
+use Inertia\EncryptHistoryMiddleware;
+use Inertia\Middleware\EncryptHistory;
+
+Route::middleware([EncryptHistoryMiddleware::class])->group(function () {
+    Route::get('/account', [AccountController::class, 'show']);
+});
+
+Route::middleware([EncryptHistory::class])->get('/billing', [BillingController::class, 'show']);
+
+Route::middleware(['inertia.encrypt'])->get('/tokens', [TokenController::class, 'index']);
+```
+
+When encryption is on, `encryptHistory: true` appears on the page object. You will see it in `X-Inertia: true` JSON responses and in the initial Blade `<script data-page="app" type="application/json">`. Partial reloads carry it too. After logout, `encryptHistory` and `clearHistory` can appear together.
+
+## What the browser actually stores
+
+`@inertiajs/core` 3.12.0 uses Web Crypto AES-GCM. The 256-bit key lives in `sessionStorage` as `historyKey`, a JSON array of 32 bytes.
+
+Each encrypted entry gets its own random 12-byte IV, prepended to the ciphertext. That is the Inertia 3.9.1 unique-IV fix. The old shared `historyIv` key is no longer written, and Inertia rotates it away if it finds one. Two writes of the same page produce different IVs.
+
+| Encryption | `window.history.state.page` | Props readable in DevTools? |
+|---|---|---|
+| Off | Plaintext JS object | Yes |
+| On | `ArrayBuffer` (727 bytes in our Chrome test) | No plaintext leakage |
+
+`router.remember()` state and partial reloads stay inside that encrypted `ArrayBuffer`. `router.decryptHistory()` decrypts the current entry when you need to inspect it yourself.
+
+`history.clear()` and `router.clearHistory()` delete `historyKey` and `historyIv` from `sessionStorage` and call `prefetchedRequests.removeAll()`. Encrypted entries stay in browser history. They are just unreadable. The next encrypted write generates a new key lazily.
+
+<Callout type="tip" title="Inspect one entry">
+
+In the console, `await router.decryptHistory()` returns the current page object while `historyKey` is still in `sessionStorage`. After `clearHistory()`, the same call fails. That is the whole feature in two lines.
+
+</Callout>
+
+## Log out in the right order
+
+`Inertia::clearHistory()` writes `session(['inertia.clear_history' => true])`. The `Response` constructor then calls `session()->pull('inertia.clear_history', false)` once, so only the next Inertia response carries `clearHistory: true`.
+
+The flag survives 302 redirects, 303 redirects (Inertia `PUT` / `PATCH` / `DELETE` logout), and 409 `Inertia::location()`. It also waits through an intermediate plain non-Inertia page until the next Inertia response.
+
+A correct logout looks like this:
+
+```php title="app/Http/Controllers/Auth/AuthenticatedSessionController.php"
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Inertia\Inertia;
+
+public function destroy(Request $request)
+{
+    Auth::guard('web')->logout();
+
+    $request->session()->invalidate();
+    $request->session()->regenerateToken();
+
+    Inertia::clearHistory(); // [!code highlight]
+
+    return to_route('login');
+}
+```
+
+`session()->regenerate()` and `regenerate(true)` keep the flag. Only `invalidate()` and `flush()` drop it. Still put `clearHistory()` last, after `regenerateToken()`.
+
+On the client, the login response deletes the key. If you ever need the same wipe without a round trip, `router.clearHistory()` does it in the current tab.
+
+## What Back does after a correct logout
+
+When decryption fails, Inertia emits `missingHistoryItem` and re-visits the current URL with `replace: true`. In our lab that was `GET /account` with `X-Inertia: true`. Auth middleware returned 302 to `/login`. The secret never rendered.
+
+That re-fetch is the point. Encryption without `clearHistory()` still hides props from a casual DevTools peek, but Back can decrypt them while `historyKey` is alive. Clearing the key is what forces Laravel to see the request.
+
+## Gotcha: clearHistory() before invalidate()
+
+This is the one that looks tidy and fails closed in the wrong direction.
+
+<CodeCompare before="Flag wiped" after="Flag survives">
+
+```php title="app/Http/Controllers/Auth/AuthenticatedSessionController.php"
+Inertia::clearHistory();
+$request->session()->invalidate();
+$request->session()->regenerateToken();
+
+return to_route('login');
+```
+
+```php title="app/Http/Controllers/Auth/AuthenticatedSessionController.php"
+$request->session()->invalidate();
+$request->session()->regenerateToken();
+Inertia::clearHistory();
+
+return to_route('login');
+```
+
+</CodeCompare>
+
+`clearHistory()` stores its flag **in the Laravel session**. `invalidate()` then throws that session away. The login response never carries `clearHistory: true`. `historyKey` stays in `sessionStorage`. Back decrypts `/account` and paints the privileged page with zero network request.
+
+<Callout type="gotcha" title="invalidate() first, always">
+
+Write the three session lines in this order: `invalidate()`, `regenerateToken()`, `Inertia::clearHistory()`. Reverse the first and last and logout looks successful while Back still works.
+
+</Callout>
+
+## Gotcha: clearHistory() does nothing to plaintext history
+
+If `encryptHistory` was never turned on for the privileged page, `history.state.page` is still a plaintext object. `clearHistory()` deletes a key that was never used. Back still shows the props.
+
+Encrypt first. Then clear.
+
+## Gotcha: clearHistory() after Inertia::render()
+
+`Response` pulls `inertia.clear_history` in its constructor. This misses the response you just built:
+
+```php
+$response = Inertia::render('Account/Show');
+Inertia::clearHistory(); // too late for $response
+
+return $response;
+```
+
+The flag sits in the session until the **next** Inertia response. Call `clearHistory()` before `Inertia::render()`, or before the redirect that will render the next page.
+
+## Gotcha: HTTP on a LAN address wedges the SPA
+
+`window.crypto.subtle` needs a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts): HTTPS, or `localhost`. `http://127.0.0.1` is fine. `http://192.168.x.x` is not. Staging without HTTPS is not.
+
+On that insecure origin, visiting an encrypted route logged `"Encryption is not supported in this environment. SSL is required."`, threw an unhandled `Error: Unable to encrypt history`, and did **not** render the page. `history.ts` wraps encryption in `new Promise((resolve) => ...)` with no reject, so Inertia's history queue stays pending. Every later SPA visit, even to unencrypted pages, never renders until a full page reload.
+
+Use HTTPS on anything that is not localhost. Do not "just test encryption" on a phone hitting your laptop's LAN IP.
+
+## Gotcha: Inertia::location() logout and the bfcache flash
+
+A normal Inertia redirect (`return to_route('login')`) stays inside the SPA. `Inertia::location('/login')` forces a full page load through a 409 and `window.location`.
+
+After that full load, Back can restore the previous page from Chrome's back/forward cache (`pageshow` with `persisted === true`). In Chrome 157 the secret was briefly visible at 50 ms and 200 ms, then Inertia's `pageshow` handler re-fetched and redirected to `/login` by about 500 ms.
+
+Prefer a standard Inertia redirect on logout. Keep `Inertia::location()` for real external destinations.
+
+## Gotcha: sessionStorage is per tab
+
+`sessionStorage` does not cross tabs. Logout in Tab A clears only Tab A's `historyKey`. Tab B keeps its own key, whether it was opened with `window.open` (cloned key) or opened independently. Back in Tab B still restores the cached page with no request, until a reload or visit hits auth middleware.
+
+Tell users to close other tabs, or accept that a second tab can still paint a cached page until it talks to the server again. Encryption still stops a casual read of `history.state`. It does not log the other tab out.
+
+## Gotcha: Octane can leave encryptHistory on
+
+`ResponseFactory` is a singleton. Under Laravel Octane, `Inertia::encryptHistory()` or `EncryptHistoryMiddleware` on one route can carry `encryptHistory = true` into the next request on the same worker. Reset it with `Inertia::encryptHistory(false)`, or turn encryption on globally with `inertia.history.encrypt = true`.
+
+PHP-FPM builds a fresh container per request, so it does not leak. The same class of bug showed up in [the Octane state-leak post](/laravel-octane-inertia-state-leaks).
+
+| Runtime | Per-request `encryptHistory()` | Global `history.encrypt` |
+|---|---|---|
+| PHP-FPM | Safe | Safe |
+| Octane worker | Can stick on the next request | Safe |
+
+## Try it yourself
+
+<TryIt title="Watch history.state change shape">
+
+In a local Inertia app on `https://` or `http://localhost`, turn encryption on for `/account`, log in, and open DevTools.
+
+```js
+window.history.state.page instanceof ArrayBuffer
+JSON.parse(sessionStorage.getItem('historyKey')).length
+await router.decryptHistory()
+```
+
+The first line should be `true`. The key array length should be `32`. Then log out with `invalidate()` **before** `clearHistory()`, land on `/login`, and press Back. You should see a request to `/account` and a redirect, not the old props.
+
+Repeat logout with `clearHistory()` **before** `invalidate()`. Back should restore `/account` with no request. Put the order back before you ship.
+
+</TryIt>
+
+## Recap
+
+- History encryption stores an AES-GCM `ArrayBuffer` in `history.state` and a 256-bit key in `sessionStorage` as `historyKey`. Each entry gets its own 12-byte IV.
+- Enable it globally, per request, or with `inertia.encrypt` middleware. `encryptHistory: true` shows up on full visits, partial reloads, and the first HTML payload.
+- On logout: `invalidate()`, `regenerateToken()`, then `Inertia::clearHistory()`. The next Inertia response carries `clearHistory: true`, the tab drops the key and the prefetch cache, and Back has to hit auth middleware.
+- `clearHistory()` before `invalidate()`, after `Inertia::render()`, or on a page that never encrypted, leaves Back able to restore the privileged view.
+- Serve encrypted routes from a secure context. Prefer Inertia redirects over `Inertia::location()` on logout. Remember that other tabs keep their own keys, and that Octane can leak the encrypt flag unless you reset it or use global config.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does history encryption delete the previous pages from the browser?', a: 'No. Encrypted entries stay in history as ArrayBuffers. clearHistory() deletes historyKey from sessionStorage, so those entries cannot be decrypted. Back then re-fetches the URL and auth middleware can redirect to login.' },
+  { q: 'Why did Back still show the account page after logout?', a: 'The usual cause is Inertia::clearHistory() before session()->invalidate(). The flag lives in the session, so invalidate() wipes it. The tab keeps historyKey and restores the page with no request. Call clearHistory() after invalidate() and regenerateToken().' },
+  { q: 'Can I use history encryption on http://192.168.x.x?', a: 'No. crypto.subtle needs a secure context: HTTPS or localhost. On an insecure LAN origin the encrypted visit throws Unable to encrypt history and can leave later SPA visits stuck until a full reload.' },
+  { q: 'Does clearHistory() log out every tab?', a: 'No. sessionStorage is per tab. Logout clears the key in that tab only. Another tab can still restore its cached page until it makes a request that hits auth middleware.' },
+  { q: 'Should I call Inertia::location() when logging out?', a: 'Prefer return to_route("login"). A full reload via Inertia::location() can flash the previous page from Chrome bfcache for a few hundred milliseconds before Inertia re-fetches and redirects.' },
+]} />
+
+## Next steps
+
+- [Laravel Octane with Inertia: 5 state leaks to reset](/laravel-octane-inertia-state-leaks)
+- [Inertia 3.9: unique IVs and prefetch flush on clearHistory](/inertia-3-9-background-polling-navigate-type)
+- [Inertia forms in Vue](/inertia-form-component-vue)
+- [Inertia prefetch cache tags](/inertia-prefetch-cache-tags)
+- [Inertia docs: history encryption](https://laravel.com/inertia/docs/history-encryption)
+
+## Sources
+
+- [Inertia docs: history encryption](https://laravel.com/inertia/docs/history-encryption)
+- [Inertia docs: manual visits](https://laravel.com/inertia/docs/manual-visits)
+- [Inertia docs: redirects](https://laravel.com/inertia/docs/redirects)
+- [Laravel 13 docs: logging out](https://laravel.com/docs/13.x/authentication#logging-out)
+- [Laravel 13 docs: destroying sessions](https://laravel.com/docs/13.x/session#destroying-sessions)
+- [Source: inertia-laravel 3.8.0 ResponseFactory](https://github.com/inertiajs/inertia-laravel/blob/v3.8.0/src/ResponseFactory.php)
+- [Source: inertia-laravel 3.8.0 Response constructor pulls inertia.clear_history](https://github.com/inertiajs/inertia-laravel/blob/v3.8.0/src/Response.php)
+- [Source: inertia-laravel 3.8.0 config/inertia.php](https://github.com/inertiajs/inertia-laravel/blob/v3.8.0/config/inertia.php)
+- [Source: @inertiajs/core 3.12.0 history.ts](https://github.com/inertiajs/inertia/blob/v3.12.0/packages/core/src/history.ts)
+- [Source: @inertiajs/core 3.12.0 encryption.ts](https://github.com/inertiajs/inertia/blob/v3.12.0/packages/core/src/encryption.ts)
+- [Source: @inertiajs/core 3.12.0 router.clearHistory()](https://github.com/inertiajs/inertia/blob/v3.12.0/packages/core/src/router.ts)
+- [MDN: SubtleCrypto](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto)
+- [MDN: Secure contexts](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)
+- [MDN: Window.sessionStorage](https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage)
+- Verified against Laravel 13.49.0 and inertia-laravel 3.8.0 (32 Pest tests, 122 assertions), plus `@inertiajs/core` 3.12.0, `@inertiajs/vue3` 3.12.0 and Vue 3.5.48 (23 Vitest tests, 59 assertions) and Chrome 157 headless checks.
