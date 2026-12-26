@@ -1,0 +1,232 @@
+---
+id: 266
+title: "Laravel Release and Skip: pause or drop a queued job"
+seoTitle: "Laravel Release and Skip job middleware"
+excerpt: "Pause a queued job with Release, or drop it with Skip, before handle() runs. Tries, middleware order, unique locks, batches, and the sync driver."
+date: 2026-12-25T23:30:00Z
+snippet: "Release::when(fn () => ! $this->order->isPaid(), 60)"
+categories: [laravel]
+tags: [laravel, php, testing]
+---
+
+A webhook job is ready to sync an order, and billing is locked for maintenance. Or the customer cancelled, and the job should never call the warehouse API. Putting `$this->release()` or `$this->delete()` inside `handle()` still boots the job, resolves its dependencies, and runs every middleware. Laravel can stop earlier: `Release` puts the job back, `Skip` deletes it, and `handle()` never starts.
+
+<TLDR
+  audience="Laravel developers whose queued jobs should wait for a billing lock, or disappear when an order or tenant is gone"
+  learn={[
+    'How Release::when() / unless() and Skip::when() / unless() short-circuit a job before handle()',
+    'Why closures take zero arguments, and why middleware() beats the $middleware property',
+    'How Release burns tries, and why MaxExceptions does not save you',
+    'Where to put Skip and Release next to RateLimited and WithoutOverlapping',
+  ]}
+  tested="Laravel 13.46.0–13.49.0 · PHP 8.4 · Pest 4 · database queue, real queue:work (38 tests, 180 assertions)"
+>
+
+- `Release::when($condition, $seconds)` calls `$job->release($seconds)` and skips `handle()`. `Skip::when($condition)` returns `false`, and the handler deletes the job. Neither path calls `failed()`.
+- Closures passed to `when()` / `unless()` receive **zero** arguments. Use `$this`. `fn ($job) => ...` throws `ArgumentCountError` while `middleware()` runs.
+- Put both gates in `middleware()`, not in the constructor's `$middleware` property. The property freezes the condition at dispatch time.
+- `Release` still increments attempts. `queue:work` defaults to `--tries=1`, so the second pickup fails unless you raise tries or use `retryUntil()`.
+- On the `sync` driver, `Release::when(true)` silently drops the job: no `handle()`, no requeue, no failure.
+
+</TLDR>
+
+## What Release and Skip actually do
+
+`Illuminate\Queue\Middleware\Release` shipped in Laravel 13.18.1 on 2 July 2026 ([PR #60630](https://github.com/laravel/framework/pull/60630)). `Skip` was already in the job-middleware toolbox. Both live on `middleware()` and decide before `handle()`:
+
+```php title="app/Jobs/SyncOrder.php"
+use Illuminate\Queue\Middleware\Release;
+use Illuminate\Queue\Middleware\Skip;
+
+public function middleware(): array
+{
+    return [
+        Skip::when(fn (): bool => $this->order->cancelled()),
+        Release::when(fn (): bool => $this->order->account->billingLocked(), releaseAfter: 60),
+    ];
+}
+```
+
+`Release::when()` releases when the condition is truthy. `Release::unless()` releases when it is not. `Skip` uses the same pair: `when()` deletes on truthy, `unless()` deletes on falsy. The second argument to `Release` is `releaseAfter`, in seconds, default `0`.
+
+In the lab, `Release::when(true)` left the job on the `jobs` table with `attempts = 1` and `handle()` never ran. `Release::when(false)` ran `handle()` and deleted the row. `Skip::when(true)` emptied `jobs` and left `failed_jobs` empty. `Skip` itself only returns `false`. `CallQueuedHandler` is what deletes the job afterwards.
+
+<Diagram
+  name="laravel-release-skip-job-middleware"
+  alt="A worker picks up a queued job. If a debounced dispatch was superseded, the job is deleted before middleware runs. Otherwise Skip and Release run first. A matching Skip deletes the job without handle. A matching Release puts it back and counts an attempt, then retries until tries or retryUntil is exhausted. If neither gate matches, RateLimited and WithoutOverlapping run, then handle."
+  caption="Skip and Release decide before RateLimited, WithoutOverlapping, and handle()."
+/>
+
+## Pause webhook jobs, skip cancelled orders
+
+A typical Inertia settings page flips a billing lock. Webhook jobs should wait, not fail, and not hammer the payment API. Cancelled orders and deleted tenants should vanish before any HTTP client is resolved.
+
+```php title="app/Jobs/SyncOrder.php"
+class SyncOrder implements ShouldQueue
+{
+    use Dispatchable, InteractsWithQueue, Queueable;
+
+    public int $tries = 10;
+
+    public function __construct(public Order $order) {}
+
+    public function middleware(): array
+    {
+        return [
+            Skip::when(fn (): bool => $this->order->fresh()?->cancelled() ?? true),
+            Release::unless(fn (): bool => $this->order->account->fresh()->readyForSync(), releaseAfter: 60),
+            new RateLimited('order-sync'),
+        ];
+    }
+
+    public function handle(WarehouseClient $warehouse): void
+    {
+        $warehouse->push($this->order);
+    }
+}
+```
+
+`Skip` first means a cancelled order never spends a rate-limit hit. `Release::unless()` parks the job for 60 seconds while billing is locked. `$tries = 10` (or a `retryUntil()`) keeps those parks from becoming `MaxAttemptsExceededException`. `handle()` and `WarehouseClient` only resolve when both gates let the job through.
+
+## Release vs Skip vs manual release() and delete()
+
+| | `Release` middleware | `Skip` middleware | `$this->release()` in `handle()` | `$this->delete()` in `handle()` |
+|---|---|---|---|---|
+| `handle()` runs | No | No | Yes, until you return | Yes, until you return |
+| Container deps on `handle()` | Not resolved | Not resolved | Resolved | Resolved |
+| Later middleware | Skipped | Skipped | Runs, including after-code | Runs, including after-code |
+| Job row | Back on the queue, attempt counted | Deleted | Back on the queue, attempt counted | Deleted |
+| `failed()` / `failed_jobs` | No, unless tries run out later | No | No, unless tries run out later | No |
+| Unique lock | Kept | Released | Kept | Released when the job finishes |
+| Batch / chain | Batch stays pending, chain pauses | Counted successful, chain continues | Same as Release | Same as Skip |
+
+Manual `$this->release(45)` and `$this->delete()` still logged `dependency:resolved` and ran middleware after-code. The middleware versions stopped after earlier middleware and never resolved `handle()`'s dependencies.
+
+<Callout type="tip" title="Use middleware when the job should not start">
+
+Reach for `Release` or `Skip` when the decision is "not yet" or "never". Keep `$this->release()` inside `handle()` when the job already started, for example after an HTTP 429. That path is covered in [rate-limited API jobs](/laravel-queue-429-rate-limited-api).
+
+</Callout>
+
+## Closures take zero arguments
+
+`when()` and `unless()` pass the condition through `value()`. A closure is invoked with no arguments. The official docs already write `function (): bool { return ! $this->order->isPaid(); }`. `$this` works because the closure is bound to the job.
+
+```php
+Release::when(fn (): bool => ! $this->order->isPaid(), releaseAfter: 60); // [!code ++]
+Release::when(fn ($job) => ! $job->order->isPaid(), releaseAfter: 60);   // [!code --]
+```
+
+In the lab, `fn ($job) => true` threw `ArgumentCountError` while `middleware()` was being built. The job failed with `Too few arguments`. An optional `$job = null` did not throw, and `$job` stayed `null`. Nothing is passed in.
+
+The condition is evaluated when `middleware()` builds the object, not later inside `handle()`. `Release::when(function () { ... })` ran the closure once at construction. `handle()` on the middleware did not run it again.
+
+## middleware() sees live state. The $middleware property does not.
+
+`CallQueuedHandler` merges `middleware()` with the `$middleware` property. `middleware()` runs at processing time, so a closure can read the database as it is now. Instantiating `Release::when(...)` in the constructor stores a finished object on `$middleware`. The condition already ran at dispatch.
+
+In the lab we dispatched a job while a flag was unpaid, then flipped the flag before the worker ran. The property version still released, because the decision was frozen at dispatch. Use `middleware()` whenever the answer can change while the job waits.
+
+## releaseAfter is an int, unlike $this->release()
+
+`Release::when()` and `unless()` type the delay as `int` seconds. `CarbonInterval`, `DateInterval`, and a Carbon instance throw `TypeError`. A numeric string such as `'60'` is coerced.
+
+Manual `$this->release()` is untyped and accepts `DateTimeInterface`, `DateInterval`, or `int`. Do not copy that habit into the middleware.
+
+## Tries, --tries=1, MaxExceptions, and retryUntil
+
+Every `Release` increments `attempts`. The docs say to tune `Tries` and `MaxExceptions`. The lab split those two:
+
+- With `$tries = 3`, attempts 1, 2 and 3 released. Attempt 4 failed with `MaxAttemptsExceededException` **before** middleware ran, so the condition was not evaluated a fourth time.
+- `queue:work` defaults to `--tries=1`. A job released once failed on the next pickup. Setting `$tries = 1` on the job did the same.
+- `#[MaxExceptions(1)]` did **not** trip after five releases in a row. The job ran on attempt 6 once the flag flipped. Releases are not exceptions.
+- `retryUntil()` kept releasing through the deadline second (`<=`). The first pickup after that deadline failed with `MaxAttemptsExceededException`.
+
+<Callout type="gotcha" title="Default tries will kill a released job">
+
+A `Release` that looks harmless in tinker dies on the second `queue:work` pass if you never raised tries. Set `$tries` high enough for the wait, or better, add `retryUntil()` so a long billing lock does not count attempts.
+
+</Callout>
+
+## Put Skip and Release before RateLimited and WithoutOverlapping
+
+Middleware is a pipeline. Anything listed **before** `Skip` or `Release` still runs, including its after-code. Anything listed **after** does not.
+
+`RateLimited` before `Skip` or `Release` spent a rate-limit hit on a job that never ran. Putting the gates first left the limiter untouched. See [HTTP 429 and RateLimited](/laravel-queue-429-rate-limited-api) for the limiter itself.
+
+`WithoutOverlapping` first, while another worker held the lock, released the job even when `Skip::when(true)` came second. `Skip` first deleted the obsolete job immediately, and the overlap middleware never ran. After an inner `Skip` or `Release`, `WithoutOverlapping` still released its lock in `finally`, so the next job was not stuck. The overlap defaults are in [WithoutOverlapping](/laravel-without-overlapping-job-middleware-vue).
+
+## Unique jobs, debounced jobs, batches, and chains
+
+`Release` keeps both `ShouldBeUnique` and `ShouldBeUniqueUntilProcessing` locks. Duplicate dispatches were dropped while the released job waited. After `handle()` finished, the lock was free. Manual `$this->release()` inside `handle()` kept the unique lock too. `Skip` released the unique lock, and a later dispatch queued again. More on those locks: [unique jobs until processing](/laravel-unique-jobs-until-processing).
+
+Debounced jobs never reach `middleware()` when a newer dispatch superseded them. The handler deletes the stale row first. `Release` keeps the debounce owner, so a newer dispatch during the release delay superseded the released job: it came back, was deleted, and `handle()` never ran. Details: [debounced jobs](/laravel-debounced-jobs-debouncefor).
+
+`Skip` counted a batched job as successful and let a chain continue to the next job. `Release` left the batch pending and paused the chain until the job finally ran.
+
+## The sync driver drops a Release
+
+On `QUEUE_CONNECTION=sync`, `Release::when(true, 60)` did nothing useful and nothing loud. `handle()` did not run, the job was not requeued, and `failed_jobs` stayed empty. Local `sync` queues will hide a Release that production would retry. Test these jobs on the `database` or `redis` driver.
+
+<Callout type="heads-up" title="sync is not a rehearsal for Release">
+
+If your `.env` uses `sync` in local development, a maintenance `Release` looks like a no-op. Switch that environment to `database` before you trust the gate.
+
+</Callout>
+
+## Try it yourself
+
+<TryIt title="Release once, then watch tries=1 fail">
+
+Use the `database` queue. Dispatch a job whose `middleware()` returns `Release::when(true, 5)`, then:
+
+```bash
+php artisan queue:work --once --tries=1
+php artisan queue:work --once --tries=1
+```
+
+The first pass leaves a row in `jobs` with `attempts = 1`. After five seconds, the second pass moves it to `failed_jobs` with `MaxAttemptsExceededException`. Raise `--tries` or add `retryUntil()`, and the job waits instead of dying.
+
+Then swap in `Skip::when(true)`. One `--once` pass deletes the row, `handle()` never runs, and `failed_jobs` stays empty.
+
+</TryIt>
+
+## Recap
+
+- `Release` parks a job before `handle()`. `Skip` deletes it. Both skip later middleware and `handle()` dependencies.
+- Closures take no arguments. Put the gates in `middleware()`, and pass `releaseAfter` as an integer.
+- `Release` burns attempts. Default `--tries=1` fails the second pickup. `MaxExceptions` ignores releases. `retryUntil()` lasts through the deadline second.
+- List `Skip` and `Release` before `RateLimited`. List `Skip` before `WithoutOverlapping` if obsolete jobs should die even while the lock is held.
+- `Release` keeps unique and debounce ownership. `Skip` finishes the job: unique lock released, batch success, chain continues.
+- Do not trust `Release` on the `sync` driver.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does Release middleware call handle()?', a: 'No. When the condition matches, Release calls $job->release() and later middleware plus handle() never run. Attempts still increment.' },
+  { q: 'Why did my job fail after one Release with MaxAttemptsExceededException?', a: 'queue:work defaults to --tries=1, and a release counts as an attempt. The second pickup fails before middleware runs. Raise tries or use retryUntil().' },
+  { q: 'Can I pass Carbon or DateInterval to Release::when()?', a: 'No. releaseAfter is typed as int seconds. CarbonInterval, DateInterval and Carbon throw TypeError. Manual $this->release() still accepts those types.' },
+  { q: 'Should Skip go before or after WithoutOverlapping?', a: 'Put Skip first if a cancelled job should be deleted even while another worker holds the overlap lock. WithoutOverlapping first will release that job instead.' },
+  { q: 'What happens to a unique job that Skip deletes?', a: 'Skip finishes the job, so the ShouldBeUnique lock is released and a later dispatch can queue. Release keeps the lock while the job waits.' },
+]} />
+
+## Next steps
+
+- [WithoutOverlapping job middleware](/laravel-without-overlapping-job-middleware-vue)
+- [Rate-limited API jobs and HTTP 429](/laravel-queue-429-rate-limited-api)
+- [Unique jobs until processing](/laravel-unique-jobs-until-processing)
+- [Debounced jobs with DebounceFor](/laravel-debounced-jobs-debouncefor)
+- [Laravel docs: releasing jobs](https://laravel.com/php/docs/13.x/queues#releasing-jobs)
+- [Laravel docs: skipping jobs](https://laravel.com/php/docs/13.x/queues#skipping-jobs)
+
+## Sources
+
+- [Laravel 13 docs: releasing jobs](https://laravel.com/php/docs/13.x/queues#releasing-jobs)
+- [Laravel 13 docs: skipping jobs](https://laravel.com/php/docs/13.x/queues#skipping-jobs)
+- [Laravel 13 docs: job middleware](https://laravel.com/php/docs/13.x/queues#job-middleware)
+- [Laravel 13 docs: debounced jobs](https://laravel.com/php/docs/13.x/queues#debounced-jobs)
+- [PR #60630: Add Release queue middleware](https://github.com/laravel/framework/pull/60630) (Laravel 13.18.1, 2 July 2026)
+- [Source: Release middleware](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/Middleware/Release.php)
+- [Source: Skip middleware](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/Middleware/Skip.php)
+- [Source: CallQueuedHandler](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/CallQueuedHandler.php)
+- Verified on Laravel 13.46.0 and PHP 8.4 (38 Pest tests, 180 assertions). `Release.php` and `Skip.php` are byte-identical through Laravel 13.49.0.
