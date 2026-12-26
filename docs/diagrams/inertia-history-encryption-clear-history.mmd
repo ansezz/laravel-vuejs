@@ -1,0 +1,27 @@
+sequenceDiagram
+  actor User
+  participant Tab as Browser tab
+  participant App as Laravel
+
+  User->>Tab: Visit /account
+  Tab->>App: GET /account
+  App-->>Tab: encryptHistory true
+  Tab->>Tab: AES-GCM ArrayBuffer in history.state
+  Tab->>Tab: 256-bit key in sessionStorage historyKey
+
+  User->>App: Log out
+  App->>App: session invalidate, then clearHistory
+  App-->>Tab: Redirect /login with clearHistory true
+  Tab->>Tab: Delete historyKey and drop prefetch
+
+  User->>Tab: Press Back
+  Tab->>Tab: Decrypt fails, missingHistoryItem
+  Tab->>App: GET /account with replace true
+  App-->>Tab: 302 to /login
+
+  Note over User,App: Gotcha path
+  User->>App: clearHistory before invalidate
+  App->>App: Session flag wiped with invalidate
+  App-->>Tab: Login page, historyKey still present
+  User->>Tab: Press Back
+  Tab->>Tab: Decrypt succeeds, privileged page, no request
