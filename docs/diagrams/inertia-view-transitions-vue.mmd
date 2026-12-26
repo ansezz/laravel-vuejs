@@ -1,0 +1,16 @@
+flowchart TD
+  A["Inertia visit<br/>Link, router.visit, useForm,<br/>or visitOptions"] --> B{"viewTransition truthy,<br/>startViewTransition exists,<br/>tab not hidden?"}
+  B -- "No" --> C["Immediate DOM swap<br/>no animation"]
+  B -- "Yes" --> D{"Same component<br/>and validation errors?"}
+  D -- "Yes" --> C
+  D -- "No" --> E["startViewTransition<br/>captures the old snapshot"]
+  E --> F["User callback runs<br/>old DOM still shown"]
+  F --> G["Vue swaps the DOM"]
+  G --> H["updateCallbackDone"]
+  H --> I["ready"]
+  I --> J["Cross-fade or custom CSS"]
+  J --> K["finished"]
+  L["Back / forward<br/>popstate"] --> M["setQuietly forces<br/>viewTransition false"]
+  M --> C
+  N["Duplicate<br/>view-transition-name"] --> O["ready rejects<br/>InvalidStateError"]
+  O --> P["DOM still swaps<br/>no animation"]

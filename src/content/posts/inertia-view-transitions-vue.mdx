@@ -1,0 +1,365 @@
+---
+id: 268
+title: "Inertia view transitions: animate page changes with viewTransition"
+seoTitle: "Inertia View Transitions: viewTransition on Links & Visits"
+excerpt: "Cross-fade Inertia page changes with viewTransition on Links, visits and forms. Callbacks, global defaults, and the gotchas that skip the animation."
+date: 2026-12-26T10:00:00Z
+snippet: "<Link href=\"/posts/1\" view-transition>"
+categories: [vuejs, laravel]
+tags: [inertia, vuejs, laravel]
+---
+
+You click a sidebar link and the next page appears in a hard cut. The layout is the same, the content is not, and the jump feels cheaper than the rest of the app. Inertia can hand that swap to the browser's View Transitions API: one `viewTransition` flag, and Chrome cross-fades the old page into the new one.
+
+<TLDR
+  audience="Laravel + Vue developers on Inertia 2.2.13+ or Inertia 3 who want page changes to animate"
+  learn={[
+    'How to opt in on Link, router.visit, useForm, Form, and a global visitOptions default',
+    'When Inertia skips the animation: hidden tabs, missing API, back/forward, same-page validation errors',
+    'Why a blanket visitOptions default overrides viewTransition: false, and why Link callbacks warn in Vue',
+    'How to honour prefers-reduced-motion, name shared elements, and catch ready rejections',
+  ]}
+  tested="@inertiajs/core 3.12.0 · @inertiajs/vue3 3.12.0 · Vue 3.5.48 · 49 Vitest tests · Chrome 157 headless pixel checks"
+>
+
+- Set `viewTransition: true` on a visit, or add `view-transition` to a `<Link>`. Inertia calls `document.startViewTransition()` and the browser cross-fades. Unsupported browsers swap immediately.
+- The callback runs while the **old** page is still in the DOM. Vue then swaps. `updateCallbackDone` fires, then `ready`, then the cross-fade (~257 ms by default in Chrome 157), then `finished`.
+- `onFinish` runs when the DOM swap finishes, **not** when the animation ends. Hide a spinner in `onFinish`; wait for `transition.finished` if you care about the fade.
+- Browser back/forward never animates. Same-component validation errors skip the transition. Prefetch always forces `viewTransition: false`. Inertia does **not** check `prefers-reduced-motion`.
+
+</TLDR>
+
+## What viewTransition actually hooks
+
+View transitions shipped in Inertia 2.2.13 ([PR #2658](https://github.com/inertiajs/inertia/pull/2658), merged 28 October 2025) and carried into Inertia 3. The Vue docs show the same API on 2.x and 3.x.
+
+The work happens in `@inertiajs/core`'s `page.swap()`. After the next page is resolved, Inertia either swaps immediately or wraps the swap in `document.startViewTransition()`:
+
+```ts title="@inertiajs/core — src/page.ts (swap, simplified)"
+const doSwap = () => this.swapComponent({ component, page, preserveState, initialRender })
+
+if (!viewTransition || !document?.startViewTransition || document.visibilityState === 'hidden') {
+  return doSwap()
+}
+
+const viewTransitionCallback = typeof viewTransition === 'boolean' ? () => null : viewTransition
+
+return new Promise((resolve) => {
+  const transitionResult = document.startViewTransition(() => doSwap().then(resolve))
+  // DOMException rejections on ready / finished / updateCallbackDone are swallowed
+  viewTransitionCallback(transitionResult)
+})
+```
+
+Three gates skip the animation and swap at once:
+
+1. `viewTransition` is falsy (the default).
+2. `document.startViewTransition` is missing.
+3. `document.visibilityState === 'hidden'`. A hidden tab never runs the update callback, so Inertia refuses to start a transition there.
+
+Boolean `true` becomes a no-op callback. A function receives the browser's `ViewTransition` object: `ready`, `updateCallbackDone`, `finished`, and `skipTransition()`.
+
+<Diagram
+  name="inertia-view-transitions-vue"
+  alt="An Inertia visit from Link, router.visit, useForm or visitOptions checks viewTransition, startViewTransition and tab visibility. If any check fails, or the visit stays on the same component with validation errors, the DOM swaps immediately. Otherwise startViewTransition captures the old snapshot, the user callback runs on the old DOM, Vue swaps, then updateCallbackDone, ready, the cross-fade, and finished. Browser back and forward call setQuietly with viewTransition false. A duplicate view-transition-name rejects ready with InvalidStateError, and the DOM still swaps without animating."
+  caption="Inertia starts the transition only after the visit is ready to swap. History restores and skipped gates never animate."
+/>
+
+## Turn it on for one visit
+
+The smallest change is a boolean on the link:
+
+```vue title="resources/js/Layouts/AppSidebar.vue"
+<script setup lang="ts">
+import { Link } from '@inertiajs/vue3'
+</script>
+
+<template>
+  <Link href="/posts/1" view-transition>Read post</Link>
+  <Link href="/posts" method="post" :data="{ title: 'Draft' }" view-transition>
+    Create draft
+  </Link>
+</template>
+```
+
+`:viewTransition="true"` is the same flag. POST links work too.
+
+Programmatic visits take the option on the second argument:
+
+```ts title="resources/js/Pages/Posts/Index.vue"
+import { router, useForm } from '@inertiajs/vue3'
+
+router.visit('/posts/1', { viewTransition: true })
+router.get('/posts', { page: 2 }, { viewTransition: true })
+router.post('/posts/1/publish', {}, { viewTransition: true })
+router.reload({ only: ['posts'], viewTransition: true })
+router.push({ url: '/posts/1', component: 'Posts/Show', viewTransition: true })
+
+const form = useForm({ title: '' })
+form.post('/posts', { viewTransition: true })
+```
+
+`router.push()` is a [client-side visit](https://laravel.com/inertia/docs/3.x/manual-visits): no server request, same `viewTransition` option. Partial reloads animate too, as long as the other gates pass.
+
+The `<Form>` component takes visit options on `:options`:
+
+```vue title="resources/js/Pages/Posts/Create.vue"
+<script setup lang="ts">
+import { Form } from '@inertiajs/vue3'
+</script>
+
+<template>
+  <Form action="/posts" method="post" :options="{ viewTransition: true }">
+    <input type="text" name="title" />
+    <button type="submit">Save</button>
+  </Form>
+</template>
+```
+
+A successful POST that redirects to another page animates like any other visit. More on validation errors below.
+
+## Callbacks, order, and onFinish
+
+Pass a function when you need the `ViewTransition` promises:
+
+```ts title="resources/js/Pages/Posts/Show.vue"
+import { router } from '@inertiajs/vue3'
+
+router.visit('/posts/2', {
+  viewTransition: (transition) => {
+    transition.updateCallbackDone.then(() => {
+      console.log('Vue has swapped the DOM')
+    })
+    transition.ready.then(() => {
+      console.log('Cross-fade is about to start')
+    }).catch(() => {})
+    transition.finished.then(() => {
+      console.log('Animation done')
+    }).catch(() => {})
+  },
+})
+```
+
+In Chrome 157 the order was:
+
+| Step | What you see |
+|---|---|
+| Your callback | Old page still in the DOM |
+| Vue swap | New page rendered. No manual `nextTick` needed |
+| `updateCallbackDone` | Update callback finished |
+| `ready` | Pseudo-elements exist, animation about to start |
+| Cross-fade | ~257 ms with the browser default |
+| `finished` | New page is interactive, animation over |
+
+`swap()` resolves when `doSwap()` finishes, inside the `startViewTransition` callback. The visit's `onFinish` therefore fires **while the fade is still playing**. Use `onFinish` for request bookkeeping. Use `transition.finished` when the UI should wait for the animation.
+
+<Callout type="gotcha" title="Catch ready yourself">
+
+Inertia attaches `.catch()` handlers to `ready`, `finished` and `updateCallbackDone`. Those swallow `DOMException` rejections and rethrow anything else. If **you** write `transition.ready.then(...)` without `.catch(() => {})`, a skipped transition becomes an unhandled rejection in your chain. Duplicate names and `skipTransition()` both reject `ready`.
+
+</Callout>
+
+Throwing synchronously inside the callback also becomes an unhandled rejection. The page still swaps, and later visits still work. Keep the callback boring.
+
+## Global visitOptions, and the override trap
+
+You can default every visit to a transition:
+
+```ts title="resources/js/app.ts"
+import { createInertiaApp } from '@inertiajs/vue3'
+
+createInertiaApp({
+  defaults: {
+    visitOptions: (href, options) => ({
+      viewTransition: options.viewTransition ?? true, // [!code highlight]
+    }),
+  },
+})
+```
+
+At runtime you can also call `config.set('visitOptions', fn)`. `config` is exported from `@inertiajs/vue3`.
+
+The official docs show `return { viewTransition: true }`. That looks harmless. It is not.
+
+`getPendingVisit()` in `router.ts` spreads the call's own options **first**, then spreads the result of `defaults.visitOptions` **on top**:
+
+```ts title="@inertiajs/core — src/router.ts (getPendingVisit)"
+const mergedOptions = {
+  viewTransition: false,
+  ...stripTopLevelUndefined(options),
+  ...stripTopLevelUndefined(configuredOptions), // visitOptions wins
+}
+```
+
+A blanket `() => ({ viewTransition: true })` silently overrides `<Link :view-transition="false">` and `router.visit(url, { viewTransition: false })`. Always write `options.viewTransition ?? true` so a visit can still opt out.
+
+<Callout type="tip" title="Keep an escape hatch">
+
+Infinite scroll, polling and filter reloads often look worse with a full-page fade. Default to `true`, then pass `viewTransition: false` on those visits. The `??` form is what makes that opt-out actually work.
+
+</Callout>
+
+## Vue Link callbacks warn in the console
+
+The docs also show a callback on the Vue `<Link>`:
+
+```vue
+<Link
+  href="/posts/2"
+  :view-transition="(transition) => transition.finished.then(() => console.log('Done'))"
+>
+  Next
+</Link>
+```
+
+That works at runtime. Vue still logs:
+
+```
+[Vue warn]: Invalid prop: type check failed for prop "viewTransition". Expected Boolean | Object, got Function
+```
+
+`packages/vue3/src/link.ts` declares `viewTransition` as `[Boolean, Object]`. A function is neither. If you want a quiet dev console, put the callback on `router.visit()` or in `visitOptions`, and keep `<Link view-transition>` as a boolean.
+
+## When the animation does not run
+
+| Situation | Animates? | Why |
+|---|---|---|
+| `<Link view-transition>` in a supporting browser, visible tab | Yes | Default cross-fade |
+| Browser without `startViewTransition` | No | Immediate swap |
+| Hidden tab (`visibilityState === 'hidden'`) | No | Callback would never run |
+| Browser back / forward | No | `popstate` calls `page.setQuietly()`, which forces `viewTransition: false` |
+| Validation errors, **same** page component | No | `page.set()` clears the flag when `isTheSame` and `errors` is non-empty |
+| Validation errors landing on a **different** component | Yes | The same-component check fails, so the flag stays |
+| Successful POST redirect | Yes | New page, no errors |
+| Prefetch request | No | Prefetch always sets `viewTransition: false` |
+| Instant visit placeholder (`component` option) | Yes, then no | Placeholder swap can animate; the real response forces `viewTransition: false` |
+| Newer visit cancels an in-flight request before swap | Only the newer visit | The cancelled visit never reaches `startViewTransition` |
+| `preserveState` / `preserveScroll` with `viewTransition: true` | Yes | Local state and scroll options still apply |
+
+Back and forward skip the animation even when a global `visitOptions` default is on. History restores go through `setQuietly()`, which never reads that default.
+
+Same-page validation is the other quiet skip. Submit a form on `Posts/Edit`, Laravel redirects back to `Posts/Edit` with `errors`, and Inertia swaps immediately so the error messages are not stuck behind a fade. If the error response is a **different** component, the transition still runs. A successful save that redirects away animates normally.
+
+Instant visits are a two-step swap. The placeholder page can animate in. When the server response arrives, Inertia forces `viewTransition: false` so the real props do not fade a second time. See [instant visits](/inertia-instant-visits-component-pageprops).
+
+`preserveState: true` still keeps local component state across an animated swap. `preserveScroll` still restores scroll regions after the swap. The fade does not reset either option.
+
+## prefers-reduced-motion is on you
+
+Core never reads `prefers-reduced-motion`. In Chrome 157 the default cross-fade still ran with reduced motion enabled. If a user asked the OS to reduce motion, turn the animation off in CSS:
+
+```css title="resources/css/app.css"
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+```
+
+That keeps the DOM swap and drops the motion. Pair it with the [MDN prefers-reduced-motion docs](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion) if you need the media query details.
+
+## Custom CSS and shared element names
+
+The default is a root cross-fade. You can restyle `::view-transition-old(root)` and `::view-transition-new(root)` the same way the Inertia docs borrow from Chrome: fade out, slide, fade in.
+
+To morph one element across pages, give it the same `view-transition-name` on both sides:
+
+```vue title="resources/js/Pages/Users/Show.vue"
+<template>
+  <img :src="user.avatar" alt="" class="avatar-large" />
+</template>
+
+<style>
+.avatar-large {
+  view-transition-name: user-avatar;
+  height: 200px;
+}
+</style>
+```
+
+```vue title="resources/js/Layouts/AppSidebar.vue"
+<template>
+  <img :src="user.avatar" alt="" class="avatar-small" />
+</template>
+
+<style>
+.avatar-small {
+  view-transition-name: user-avatar;
+  height: 40px;
+}
+</style>
+```
+
+The name must be unique among **visible** elements during the snapshot. Two visible nodes sharing `user-avatar` make Chrome log `Unexpected duplicate view-transition-name` and reject `transition.ready` with `InvalidStateError`. `finished` still resolves. The DOM still swaps. You just get no animation.
+
+`transition.skipTransition()` is the intentional version of that skip: `ready` rejects with `AbortError`, the update still runs.
+
+<Callout type="heads-up" title="Name one pair, not a list">
+
+A `v-for` of cards that all set `view-transition-name: card` will collide as soon as two cards are on screen. Give each row a unique name, or only name the one element that actually moves between the two pages.
+
+</Callout>
+
+## Try it yourself
+
+<TryIt title="Fade one visit, then opt a second one out">
+
+In an Inertia 3 Vue app, add the global default with the `??` escape hatch, then drop these two links on a page:
+
+```vue
+<Link href="/posts/1" view-transition>Fade to post</Link>
+<Link href="/posts" :view-transition="false">Index, no fade</Link>
+```
+
+Click the first link: the page should cross-fade. Click the second: it should cut. Then hit the browser Back button. History restore should cut as well, even with the global default on.
+
+In DevTools, enable "prefers-reduced-motion: reduce" and click the first link again. Without the CSS above, Chrome still fades. Add the media query, reload, and the swap should be instant.
+
+</TryIt>
+
+## Recap
+
+- `viewTransition` wraps Inertia's DOM swap in `document.startViewTransition()`. Missing API, hidden tab, or a falsy flag means an immediate swap.
+- Opt in per `<Link>`, `router` visit, `useForm()`, `<Form :options>`, `router.push()`, or a global `visitOptions` default. Write `options.viewTransition ?? true` so a visit can still turn it off.
+- The callback sees the old DOM. Vue swaps next. `onFinish` runs after the swap, while the fade may still be playing.
+- Back/forward, same-component validation errors, prefetch, and the second step of an instant visit skip the animation. Reduced motion is a CSS job, not an Inertia check.
+- Duplicate `view-transition-name` values skip the animation and reject `ready`. Catch that promise in your own callback.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does viewTransition work on Inertia 2?', a: 'Yes, from Inertia 2.2.13. The same option exists on Inertia 3. We tested @inertiajs/vue3 3.12.0.' },
+  { q: 'Why does the browser Back button never animate?', a: 'popstate restores history through page.setQuietly(), which forces viewTransition: false. A global visitOptions default does not change that.' },
+  { q: 'Why did my form validation skip the fade?', a: 'If Laravel redirects back to the same page component with errors, page.set() turns viewTransition off so the errors appear immediately. Errors that land on a different component still animate.' },
+  { q: 'Can I pass a callback to Link view-transition in Vue?', a: 'It runs, but Vue warns because the Link prop type is Boolean | Object. Use router.visit() or visitOptions for callbacks if you want a clean console.' },
+  { q: 'Does Inertia disable view transitions when the user prefers reduced motion?', a: 'No. Core does not check prefers-reduced-motion. Add a CSS media query that sets animation: none on the view-transition pseudo-elements.' },
+]} />
+
+## Next steps
+
+- [Inertia instant visits in Vue](/inertia-instant-visits-component-pageprops)
+- [Inertia prefetch cache tags](/inertia-prefetch-cache-tags)
+- [Inertia forms in Vue](/inertia-form-component-vue)
+- [Keep the Vue layout between Inertia visits](/inertia-vue-persistent-layout)
+- [Inertia docs: view transitions](https://laravel.com/inertia/docs/3.x/view-transitions)
+
+## Sources
+
+- [Inertia 3.x docs: view transitions](https://laravel.com/inertia/docs/3.x/view-transitions)
+- [Inertia 2.x docs: view transitions](https://laravel.com/inertia/docs/2.x/view-transitions) (v2.2.13+)
+- [Inertia docs: events](https://laravel.com/inertia/docs/events)
+- [Inertia docs: links](https://laravel.com/inertia/docs/3.x/links)
+- [Inertia docs: manual visits and client-side visits](https://laravel.com/inertia/docs/3.x/manual-visits)
+- [PR #2658: Support for View Transitions](https://github.com/inertiajs/inertia/pull/2658) (merged 28 October 2025, shipped in 2.2.13)
+- [Source: page.swap() and setQuietly()](https://github.com/inertiajs/inertia/blob/v3.12.0/packages/core/src/page.ts)
+- [Source: router.getPendingVisit() visitOptions merge](https://github.com/inertiajs/inertia/blob/v3.12.0/packages/core/src/router.ts)
+- [Source: Vue Link viewTransition prop](https://github.com/inertiajs/inertia/blob/v3.12.0/packages/vue3/src/link.ts)
+- [MDN: View Transition API](https://developer.mozilla.org/en-US/docs/Web/API/View_Transition_API)
+- [MDN: Document.startViewTransition()](https://developer.mozilla.org/en-US/docs/Web/API/Document/startViewTransition)
+- [MDN: ViewTransition](https://developer.mozilla.org/en-US/docs/Web/API/ViewTransition)
+- [MDN: view-transition-name](https://developer.mozilla.org/en-US/docs/Web/CSS/view-transition-name)
+- [MDN: prefers-reduced-motion](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion)
+- [Chrome: view transitions](https://developer.chrome.com/docs/web-platform/view-transitions)
+- Verified against `@inertiajs/core` 3.12.0, `@inertiajs/vue3` 3.12.0 and Vue 3.5.48 (49 Vitest tests) plus Chrome 157 headless pixel checks.
