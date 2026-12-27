@@ -1,6 +1,6 @@
 ---
 id: 270
-title: "`#[Middleware]`, `#[WithoutMiddleware]`, and `#[Authorize]` Controller Attributes in Laravel 13"
+title: "#[Middleware], #[WithoutMiddleware], and #[Authorize] Controller Attributes in Laravel 13"
 seoTitle: "Laravel 13 Controller Middleware Attributes"
 excerpt: "Put #[Middleware], #[WithoutMiddleware], and #[Authorize] on Laravel 13 controllers. Watch assembly order, only/except, and the 500 and 403 traps."
 date: 2026-12-27T16:00:00Z
@@ -19,7 +19,7 @@ You already know `auth` and `can:update,post` on the route. Then the controller 
     'Why #[Authorize] needs the route parameter name for instance abilities',
     'Why #[WithoutMiddleware] is an exact-string match, and why guests can get 403 instead of login',
   ]}
-  tested="Laravel 13.49.0 · PHP 8.4.28 · Pest 4.7.8 (23 tests, 59 assertions)"
+  tested="Laravel 13.49.0 · PHP 8.4.23 · Pest 4.7.8 (14 tests, 80 assertions)"
 >
 
 - `#[Middleware]`, `#[WithoutMiddleware]`, and `#[Authorize]` live in `Illuminate\Routing\Attributes\Controllers\`. They work on the class or the method, and they are repeatable. They are not in Laravel 12.
@@ -215,7 +215,7 @@ The Laravel docs show this shape:
 public function store() { /* ... */ }
 ```
 
-On PHP 8.4.28 that file does not boot. PHP throws a compile-time fatal: `Constant expression contains invalid operations`. Attribute arguments must be constant expressions, and a closure in an attribute is a PHP 8.5 feature. On PHP 8.4, use a middleware class, an alias, or `HasMiddleware`.
+On PHP 8.4.23 that file does not boot. PHP throws a compile-time fatal: `Constant expression contains invalid operations`. Attribute arguments must be constant expressions, and a closure in an attribute is a PHP 8.5 feature. On PHP 8.4, use a middleware class, an alias, or `HasMiddleware`.
 
 ## `route:list` and `route:cache` keep the attributes
 
@@ -294,4 +294,4 @@ You should see `Authorize:update,post` under the `web` group. Sign in as the own
 - [PR #59944: merge attribute-provided middleware with existing middleware](https://github.com/laravel/framework/pull/59944) (Laravel 13.8.0)
 - [PR #60709: Add WithoutMiddleware controller middleware attribute](https://github.com/laravel/framework/pull/60709) (Laravel 13.20.0)
 - [Laravel framework changelog](https://github.com/laravel/framework/blob/13.x/CHANGELOG.md)
-- Verified on Laravel 13.49.0 and PHP 8.4.28 with Pest 4.7.8 (23 tests, 59 assertions), plus `route:list -v` and `route:cache`.
+- Verified on Laravel 13.49.0 and PHP 8.4.23 with Pest 4.7.8 (14 tests, 80 assertions), plus `route:list -v` and `route:cache`.
