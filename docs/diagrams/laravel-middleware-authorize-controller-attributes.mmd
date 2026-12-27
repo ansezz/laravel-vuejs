@@ -1,0 +1,9 @@
+flowchart TD
+  R["1. Route and route-group middleware"] --> H["2. HasMiddleware middleware()"]
+  H --> P["3. Parent class attributes"]
+  P --> C["4. Child class attributes"]
+  C --> M["5. Method attributes in declaration order"]
+  M --> X["WithoutMiddleware exact-string exclusions"]
+  X --> D["De-duplicate route plus controller"]
+  D --> S["Priority sort can move auth, throttle, can, SubstituteBindings"]
+  S --> A["6. Controller action"]
