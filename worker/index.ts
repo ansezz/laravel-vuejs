@@ -55,18 +55,18 @@ const FORMS: Record<Form, { label: string; fields: Record<string, Field> }> = {
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
-    if (url.hostname === `www.${APEX}`) {
-      url.hostname = APEX
-      return Response.redirect(url.toString(), 301)
-    }
+    const canonical = canonicalRequestUrl(request, url)
     // Merged posts: one strong page per topic, the old URLs 301 to the section that replaced them.
-    const moved = REDIRECTS[url.pathname.replace(/\/+$/, '')]
-    if (moved) return Response.redirect(new URL(moved, url).toString(), 301)
+    const pathKey = canonical.pathname.replace(/\/+$/, '') || '/'
+    const moved = REDIRECTS[pathKey]
+    if (moved) return permanentRedirect(new URL(moved, canonical), url.search)
     // Legacy duplicate of the terms page: one URL per page, so search engines don't split it across two.
-    if (url.pathname === '/page/term-conditions') return Response.redirect(new URL('/page/terms-and-conditions', url).toString(), 301)
+    if (pathKey === '/page/term-conditions') return permanentRedirect(new URL('/page/terms-and-conditions', canonical), url.search)
+    // www, trailing slashes, and /index.html aliases collapse to the canonical apex URL in one hop.
+    if (incomingHostname(request, url) === `www.${APEX}` || canonical.href !== url.href) return permanentRedirect(canonical, url.search)
     // OG images moved from PNG to JPEG; keep old share-card URLs working.
     const og = url.pathname.match(/^\/og\/([a-z0-9-]+)\.png$/)
-    if (og) return Response.redirect(new URL(`/og/${og[1]}.jpg`, url).toString(), 301)
+    if (og) return permanentRedirect(new URL(`/og/${og[1]}.jpg`, url), url.search)
     const match = url.pathname.match(/^\/api\/forms\/([a-z]+)\/?$/)
     if (url.pathname === '/_csp.json' || url.pathname === '/_links.json') return new Response('Not found', { status: 404 })
     if (match) {
@@ -278,6 +278,39 @@ function loadLinks(env: Env, url: URL) {
   return linksLoaded
 }
 const pagePath = (p: string) => p.replace(/\/+$/, '') || '/'
+
+// Canonical path: drop trailing slashes (except /), map /index.html and Cloudflare HTML aliases
+// (/posts.html, /posts/index, /posts/index.html) onto the slashless page URL. API routes keep an
+// optional trailing slash so form POSTs are not redirected.
+function canonicalPathname(pathname: string): string {
+  if (pathname.startsWith('/api/')) return pathname
+  let path = pathname.replace(/\/{2,}/g, '/')
+  if (path.length > 1) path = path.replace(/\/+$/, '') || '/'
+  if (path === '/index' || path === '/index.html') return '/'
+  if (path.endsWith('/index.html')) path = path.slice(0, -'/index.html'.length) || '/'
+  else if (path.endsWith('/index')) path = path.slice(0, -'/index'.length) || '/'
+  else if (path.endsWith('.html')) path = path.slice(0, -'.html'.length) || '/'
+  if (path.length > 1) path = path.replace(/\/+$/, '') || '/'
+  return path || '/'
+}
+
+function incomingHostname(request: Request, url: URL) {
+  return (request.headers.get('Host') ?? url.host).split(':')[0].toLowerCase()
+}
+
+function canonicalRequestUrl(request: Request, url: URL): URL {
+  const out = new URL(url)
+  const host = incomingHostname(request, url)
+  if (host === `www.${APEX}` || out.hostname === `www.${APEX}`) out.hostname = APEX
+  out.pathname = canonicalPathname(out.pathname)
+  return out
+}
+
+function permanentRedirect(target: URL, search: string): Response {
+  const dest = new URL(target)
+  dest.search = search
+  return Response.redirect(dest.toString(), 301)
+}
 
 // True when the client asks for Markdown at least as strongly as for HTML (e.g. `Accept: text/markdown`).
 function wantsMarkdown(request: Request) {

@@ -3,27 +3,26 @@ import { SITE_URL, AUTHOR } from "../config/site";
 import { PACKAGES, SNAPSHOT } from "../data/packages";
 import { CHEATSHEETS } from "../data/cheatsheets";
 
-// Sitemap index (/sitemap.xml) with three child sitemaps. lastmod is only set where we know it:
-// a post's updated/published date, the newest post in a listing, or the "last updated" date of a static page.
+// Sitemap index (/sitemap.xml) with three child sitemaps. Every URL carries lastmod:
+// a post's updated/published date, the newest post in a listing, or the last content change of a static page.
+// /search and /jobs/companies are noindex placeholders and stay out of sitemap-pages.xml.
 type Url = { loc: string; lastmod?: Date };
 export const LEGAL_UPDATED = new Date("2026-10-10T00:00:00Z");
-const PAGES: [string, Date?][] = [
-  ["/page/about-us"],
-  ["/page/contact-us"],
-  ["/page/hire-us"],
-  ["/page/newsletter"],
-  ["/page/faq"],
-  ["/page/courses"],
-  ["/page/products"],
+const PAGES: [string, Date][] = [
+  ["/page/about-us", new Date("2026-10-10T00:00:00Z")],
+  ["/page/contact-us", new Date("2026-10-12T00:00:00Z")],
+  ["/page/hire-us", new Date("2026-10-12T00:00:00Z")],
+  ["/page/newsletter", new Date("2026-10-12T00:00:00Z")],
+  ["/page/faq", new Date("2026-10-10T00:00:00Z")],
+  ["/page/courses", new Date("2026-12-27T00:00:00Z")],
+  ["/page/products", new Date("2026-10-10T00:00:00Z")],
   ["/page/privacy-policy", new Date("2026-10-15T00:00:00Z")],
   ["/page/terms-and-conditions", LEGAL_UPDATED],
   ["/page/dmca-policy", LEGAL_UPDATED],
   ["/page/accessibility", LEGAL_UPDATED],
-  ["/jobs/job-archive"],
-  ["/jobs/create-job"],
-  ["/jobs/pricing"],
-  ["/jobs/companies"],
-  ["/search"],
+  ["/jobs/job-archive", new Date("2026-10-10T00:00:00Z")],
+  ["/jobs/create-job", new Date("2026-11-10T00:00:00Z")],
+  ["/jobs/pricing", new Date("2026-10-10T00:00:00Z")],
 ];
 const PACKAGE_UPDATED = new Date(`${SNAPSHOT.asOf}T00:00:00Z`);
 const newest = (posts: Post[]) =>

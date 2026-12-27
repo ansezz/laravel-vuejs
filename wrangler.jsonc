@@ -1,6 +1,6 @@
 {
   // Cloudflare Worker + static assets: dist/ (astro build) is served as static files;
-  // worker/index.ts handles the form API, and redirects www to the apex.
+  // worker/index.ts handles the form API, and 301s www, trailing slashes and /index.html to the apex.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "laravel-vuejs",
   "main": "worker/index.ts",
