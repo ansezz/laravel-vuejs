@@ -1,0 +1,297 @@
+---
+id: 270
+title: "#[Middleware], #[WithoutMiddleware], and #[Authorize] Controller Attributes in Laravel 13"
+seoTitle: "Laravel 13 Controller Middleware Attributes"
+excerpt: "Put #[Middleware], #[WithoutMiddleware], and #[Authorize] on Laravel 13 controllers. Watch assembly order, only/except, and the 500 and 403 traps."
+date: 2026-12-27T16:00:00Z
+snippet: "#[Authorize('update', 'post')]"
+categories: [laravel]
+tags: [laravel, php, permissions]
+---
+
+You already know `auth` and `can:update,post` on the route. Then the controller grows a second list in `HasMiddleware`, a parent class adds more, and one method needs an exception. Laravel 13 lets you hang that list on the class with `#[Middleware]`, `#[WithoutMiddleware]`, and `#[Authorize]`. The attributes are small. The order they run in, and the strings they match, are not.
+
+<TLDR
+  audience="Laravel 13 developers who want controller middleware and policy checks next to the action"
+  learn={[
+    'Where the three attributes live, and which Laravel 13 releases added them',
+    'The exact assembly order: route, HasMiddleware, parent class, child class, method, action',
+    'Why #[Authorize] needs the route parameter name for instance abilities',
+    'Why #[WithoutMiddleware] is an exact-string match, and why guests can get 403 instead of login',
+  ]}
+  tested="Laravel 13.49.0 · PHP 8.4.23 · Pest 4.7.8 (14 tests, 80 assertions)"
+>
+
+- `#[Middleware]`, `#[WithoutMiddleware]`, and `#[Authorize]` live in `Illuminate\Routing\Attributes\Controllers\`. They work on the class or the method, and they are repeatable. They are not in Laravel 12.
+- Laravel gathers route middleware, then `HasMiddleware::middleware()`, then parent class attributes, then child class attributes, then method attributes in declaration order. `#[Authorize]` is not pushed to the end.
+- For an instance ability, write `#[Authorize('update', 'post')]`. `Post::class` is for class-level abilities such as `viewAny` and `create`. Passing the class on `update` throws **500** `ArgumentCountError`.
+- `#[WithoutMiddleware]` matches the exact middleware string. `#[WithoutMiddleware('web')]` strips the whole `web` group. Pair `#[Authorize]` with `#[Middleware('auth')]` if guests should hit the login page.
+
+</TLDR>
+
+## Three attributes, one controller
+
+All three attributes share the same target: class, method, and repeatable.
+
+| Attribute | Constructor | Added |
+|---|---|---|
+| `#[Middleware]` | `Closure\|string $middleware`, `?array $only`, `?array $except` | Laravel 13.0.0 |
+| `#[Authorize]` | `UnitEnum\|string $ability`, `array\|string\|null $models`, `?array $only`, `?array $except` | Laravel 13.0.0 |
+| `#[WithoutMiddleware]` | `string $middleware`, `?array $only`, `?array $except` | Laravel 13.20.0 |
+
+`#[Authorize]` extends `#[Middleware]`. It builds `can:ability,models` through `Illuminate\Auth\Middleware\Authorize::using()`. `#[WithoutMiddleware]` takes a **string only**. No array, no closure.
+
+Class-level attributes are inherited from Laravel 13.5.0, parent class before child class. From 13.8.0 they merge with `HasMiddleware::middleware()` and the legacy `$this->middleware()` list. Before 13.8, attributes were ignored when either of those was present.
+
+A typical edit action looks like this:
+
+```php title="app/Http/Controllers/PostController.php"
+use App\Models\Post;
+use Illuminate\Routing\Attributes\Controllers\Authorize;
+use Illuminate\Routing\Attributes\Controllers\Middleware;
+
+#[Middleware('auth')]
+class PostController
+{
+    #[Authorize('update', 'post')]
+    public function edit(Post $post)
+    {
+        return view('posts.edit', ['post' => $post]);
+    }
+}
+```
+
+`only` and `except` match **controller method names**. Use `'__invoke'` for an invokable controller. If a method is listed in both `only` and `except`, `except` wins.
+
+```php title="app/Http/Controllers/PostController.php"
+#[Middleware('auth', only: ['edit', 'update'])]
+#[Middleware('subscribed', except: ['index'])]
+class PostController
+{
+    // ...
+}
+```
+
+The older controller-side `authorize()` call is still valid. The [policies guide](/laravel-vue-policies#authorize-in-the-controller) covers that path. These attributes move the same `can` check onto the route pipeline.
+
+## Assembly order is not "attributes last"
+
+<Diagram
+  name="laravel-middleware-authorize-controller-attributes"
+  alt="Laravel builds controller middleware in this order: route and route-group middleware, then HasMiddleware middleware(), then parent class attributes, then child class attributes, then method attributes in declaration order. WithoutMiddleware then removes exact-string matches. Duplicate route and controller middleware are collapsed. Priority sorting can still move auth, throttle, can, and SubstituteBindings ahead of custom route middleware. The controller action runs last."
+  caption="Attributes join the stack after HasMiddleware. Method order is declaration order, then exclusions, de-duplication, and priority sorting."
+/>
+
+On Laravel 13.49.0 the gather step is:
+
+1. Route / route-group middleware
+2. `HasMiddleware::middleware()` (or legacy constructor `$this->middleware()`)
+3. Parent controller class attributes
+4. Child controller class attributes
+5. Method attributes in declaration order
+6. Controller action
+
+`#[Authorize]` is **not** pushed to the end. If a method declares `#[Authorize]` before `#[Middleware]`, authorize runs first.
+
+```php title="app/Http/Controllers/PostController.php"
+#[Authorize('update', 'post')]
+#[Middleware(TraceA::class)]
+public function edit(Post $post)
+{
+    // Authorize, then TraceA, then this method.
+}
+```
+
+Swap those two lines and `TraceA` runs first. In the lab, `gatherMiddleware()` kept that declaration order.
+
+Two later passes still rewrite the list:
+
+- The same middleware on the route **and** the controller is de-duplicated.
+- Priority sorting can still move `auth`, `throttle`, `can`, and `SubstituteBindings` ahead of custom route middleware. A route with `[TraceA::class, 'auth']` ran `auth` before `TraceA` after sorting.
+
+`php artisan route:list -v` is the honest view of the gathered list, including `Authorize:update,post`.
+
+## `#[Authorize]` wants the route parameter, not the class
+
+Route model binding turns `` `{post}` `` into a `Post` before the controller runs. The [binding guide](/laravel-route-model-binding-vue) covers that. `#[Authorize]` does not receive that bound model automatically. The second argument is either a **class name** or a **route parameter name**.
+
+<CodeCompare before="Class string on update" after="Route parameter name">
+
+```php title="app/Http/Controllers/PostController.php"
+#[Authorize('update', Post::class)]
+public function edit(Post $post)
+{
+    // 500 ArgumentCountError
+}
+```
+
+```php title="app/Http/Controllers/PostController.php"
+#[Authorize('update', 'post')]
+public function edit(Post $post)
+{
+    // Policy receives the bound Post
+}
+```
+
+</CodeCompare>
+
+`#[Authorize('update', Post::class)]` passes the class name, not the bound model. In the lab that was **500** `ArgumentCountError`: `Too few arguments to function PostPolicy::update(), 1 passed... 2 expected`.
+
+Use `Post::class` only for class-level abilities:
+
+```php title="app/Http/Controllers/PostController.php"
+#[Authorize('viewAny', Post::class)]
+public function index() { /* ... */ }
+
+#[Authorize('create', Post::class)]
+public function create() { /* ... */ }
+```
+
+`viewAny` and `create` returned 200 for a signed-in user. Guests on `create` got 403, because that policy method type-hints a non-nullable `User`.
+
+If you lock the bound row after authorize, that is a separate step. [`refreshForUpdate()`](/laravel-refreshforupdate-lock-route-bound-model) re-reads the model you already have.
+
+<Callout type="gotcha" title="Wrong parameter name looks like a permissions bug">
+
+`#[Authorize('update', 'article')]` on a `` `{post}` `` route fails closed with **403** `This action is unauthorized.` The policy never sees the post. The route also needs `SubstituteBindings`, which the `web` and `api` groups already include. Drop that middleware and the same 403 appears, because `'post'` never becomes a model.
+
+</Callout>
+
+## Guests get 403, not a login redirect
+
+`can` middleware authorizes. It does not authenticate. Hitting `#[Authorize('update', 'post')]` as a guest, when `PostPolicy::update` type-hints non-nullable `User $user`, returned **403** for both HTML and JSON, even with a named `login` route.
+
+```php title="app/Http/Controllers/PostController.php"
+#[Middleware('auth')]
+#[Authorize('update', 'post')]
+public function edit(Post $post)
+{
+    // Guests redirect to login on HTML, 401 on JSON.
+}
+```
+
+Put `#[Middleware('auth')]` first if you want that redirect. A nullable `?User $user` on the policy method is a different choice: the lab returned **200** for a guest on `updateNullable`.
+
+Backed enum abilities work: `#[Authorize(PostAbility::Update, 'post')]`. Gate abilities work too, as long as the model argument is present when the closure expects it: `#[Authorize('publish-post', 'post')]`.
+
+## `#[WithoutMiddleware]` matches the exact string
+
+```php title="app/Http/Controllers/PostController.php"
+use App\Http\Middleware\EnsureTokenIsValid;
+use Illuminate\Routing\Attributes\Controllers\WithoutMiddleware;
+
+#[WithoutMiddleware('subscribed', except: ['index'])]
+class PostController
+{
+    #[WithoutMiddleware(EnsureTokenIsValid::class)]
+    public function show(Post $post) { /* ... */ }
+}
+```
+
+Exact means exact:
+
+| Route middleware | Attribute | Removed? |
+|---|---|---|
+| `EnsureTokenIsValid::class` | `#[WithoutMiddleware(EnsureTokenIsValid::class)]` | Yes |
+| `EnsureTokenIsValid::class.':team'` | `#[WithoutMiddleware(EnsureTokenIsValid::class)]` | No |
+| `EnsureTokenIsValid::class.':team'` | `#[WithoutMiddleware(EnsureTokenIsValid::class.':team')]` | Yes |
+| `can:update,post` | `#[WithoutMiddleware('can:update,post')]` | Yes |
+| `GroupAwareChild::class` | `#[WithoutMiddleware(GroupAware::class)]` | Yes, parent excludes subclass |
+
+A parent class **does** exclude a subclass. Parameters do not get a free pass. `#[WithoutMiddleware('can:update,post')]` is the string you need for that `can` middleware.
+
+`#[WithoutMiddleware]` cannot remove **global** middleware. And `#[WithoutMiddleware('web')]` strips the entire `web` group, session included. In the lab, that route reported `hasSession: false`.
+
+Class-level `#[WithoutMiddleware]` is inherited by child controllers, same as the docs say.
+
+## Closure middleware needs PHP 8.5
+
+The Laravel docs show this shape:
+
+```php
+#[Middleware(static function (Request $request, Closure $next) {
+    return $next($request);
+})]
+public function store() { /* ... */ }
+```
+
+On PHP 8.4.23 that file does not boot. PHP throws a compile-time fatal: `Constant expression contains invalid operations`. Attribute arguments must be constant expressions, and a closure in an attribute is a PHP 8.5 feature. On PHP 8.4, use a middleware class, an alias, or `HasMiddleware`.
+
+## `route:list` and `route:cache` keep the attributes
+
+```bash
+php artisan route:list -v
+php artisan route:cache
+```
+
+`route:list -v` printed attribute middleware, including `Authorize:update,post` and `Authorize:viewAny,App\Models\Post`. It also reflected `#[WithoutMiddleware]` exclusions: a route that dropped `GroupAware` no longer listed it, and `#[WithoutMiddleware('web')]` listed no `web` group.
+
+`php artisan route:cache` kept those gathered lists and exclusions. After caching, the edit route still gathered `Authorize:update,post`, and the excluded route still carried `GroupAware` in `excludedMiddleware()`.
+
+Job middleware is a different pipeline. [`Release` and `Skip`](/laravel-release-skip-job-middleware) decide before `handle()`, not before a controller action.
+
+## Try it yourself
+
+<TryIt title="Watch gather order and the class-string 500">
+
+In a Laravel 13.49 app on PHP 8.4, add a policy, then:
+
+```php title="routes/web.php"
+use App\Http\Controllers\PostController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/posts/{post}/edit', [PostController::class, 'edit']);
+```
+
+```bash
+php artisan route:list -v --path=posts
+```
+
+You should see `Authorize:update,post` under the `web` group. Sign in as the owner and open the edit URL: 200. Sign in as someone else: 403. Open it as a guest with only `#[Authorize]`: 403, not `/login`. Change the attribute to `Post::class` and the owner request becomes 500 `ArgumentCountError`. Put `'post'` back before you keep the route.
+
+</TryIt>
+
+## Recap
+
+- Laravel 13 controller attributes are `#[Middleware]` and `#[Authorize]` from 13.0, inheritance from 13.5, merge with `HasMiddleware` from 13.8, and `#[WithoutMiddleware]` from 13.20.
+- Gather order is route, `HasMiddleware`, parent class, child class, method declaration order, then the action. Priority sorting and de-duplication still run after that.
+- Instance `#[Authorize]` takes the route parameter name. The model class is for `viewAny` and `create`. A wrong parameter name is a 403, not a 404.
+- Guests on a non-nullable policy user get 403. Add `#[Middleware('auth')]` for a login redirect.
+- `#[WithoutMiddleware]` is an exact-string match, can strip the whole `web` group, and cannot remove global middleware. Closure attributes need PHP 8.5.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Can I use these attributes on Laravel 12?', a: 'No. `#[Middleware]` and `#[Authorize]` shipped in Laravel 13.0.0. `#[WithoutMiddleware]` shipped in Laravel 13.20.0. Laravel 12.x does not have them.' },
+  { q: 'Why did `#[Authorize(\'update\', Post::class)]` return 500?', a: 'The can middleware treated `Post::class` as a class name, not the bound model. `PostPolicy::update()` then received one argument instead of two and threw `ArgumentCountError`. Pass the route parameter name, `post`, for instance abilities.' },
+  { q: 'Why did a guest get 403 instead of the login page?', a: '`#[Authorize]` is the can middleware. It authorizes the current user, including a missing user. If the policy type-hints `User $user`, a guest fails closed with 403. Add `#[Middleware(\'auth\')]` when you want a login redirect.' },
+  { q: 'Why did `#[WithoutMiddleware]` leave `can:update,post` in place?', a: 'The attribute matches the exact middleware string. Pass `can:update,post`, including the ability and parameter. A bare class name does not remove a parameterized alias.' },
+  { q: 'Does route:cache drop controller attributes?', a: 'No. On Laravel 13.49.0, route:cache kept attribute middleware such as Authorize:update,post and kept WithoutMiddleware exclusions.' },
+]} />
+
+## Next steps
+
+- [Authorize a controller action before the Vue page](/laravel-vue-policies#authorize-in-the-controller)
+- [Laravel route model binding for Inertia pages](/laravel-route-model-binding-vue)
+- [Laravel refreshForUpdate(): lock the model you already have](/laravel-refreshforupdate-lock-route-bound-model)
+- [Laravel Release and Skip job middleware](/laravel-release-skip-job-middleware)
+- [Laravel docs: controller middleware attributes](https://laravel.com/docs/13.x/controllers#middleware-attributes)
+- [Laravel docs: authorization attributes](https://laravel.com/docs/13.x/controllers#authorization-attributes)
+
+## Sources
+
+- [Laravel 13 docs: middleware attributes](https://laravel.com/docs/13.x/controllers#middleware-attributes)
+- [Laravel 13 docs: authorization attributes](https://laravel.com/docs/13.x/controllers#authorization-attributes)
+- [Laravel 13 docs: controller middleware](https://laravel.com/docs/13.x/controllers#controller-middleware)
+- [Source: Middleware attribute](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Routing/Attributes/Controllers/Middleware.php)
+- [Source: Authorize attribute](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Routing/Attributes/Controllers/Authorize.php)
+- [Source: WithoutMiddleware attribute](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Routing/Attributes/Controllers/WithoutMiddleware.php)
+- [Source: Route::controllerMiddleware() and gatherMiddleware()](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Routing/Route.php)
+- [Source: Authorize can middleware](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Auth/Middleware/Authorize.php)
+- [PR #59030: Add controller middleware attribute](https://github.com/laravel/framework/pull/59030) (Laravel 13.0.0)
+- [PR #59048: Add Authorize controller middleware attribute](https://github.com/laravel/framework/pull/59048) (Laravel 13.0.0)
+- [PR #59597: inheritance for controller middleware attributes](https://github.com/laravel/framework/pull/59597) (Laravel 13.5.0)
+- [PR #59944: merge attribute-provided middleware with existing middleware](https://github.com/laravel/framework/pull/59944) (Laravel 13.8.0)
+- [PR #60709: Add WithoutMiddleware controller middleware attribute](https://github.com/laravel/framework/pull/60709) (Laravel 13.20.0)
+- [Laravel framework changelog](https://github.com/laravel/framework/blob/13.x/CHANGELOG.md)
+- Verified on Laravel 13.49.0 and PHP 8.4.23 with Pest 4.7.8 (14 tests, 80 assertions), plus `route:list -v` and `route:cache`.
