@@ -4,7 +4,7 @@ import Icon from '../components/Icon.astro'
 import { allPosts } from '../lib/content'
 const latest = (await allPosts()).slice(0, 3)
 ---
-<Base title="Page not found" description="This page doesn't exist. Find what you need from the latest guides or search." noindex>
+<Base title="Page not found" description="This page doesn't exist. Find what you need from the latest guides or search." noindex canonical={false}>
   <section class="hero nf">
     <div class="hero-bg"><span class="orb orb-a"></span><span class="orb orb-b"></span></div>
     <div class="container-narrow" style="text-align:center">

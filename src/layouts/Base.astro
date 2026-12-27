@@ -14,7 +14,7 @@ interface Props {
   image?: string
   type?: 'website' | 'article'
   noindex?: boolean
-  canonical?: string
+  canonical?: string | false
   article?: { published: Date; modified?: Date; tags?: string[]; section?: string; author?: string }
   jsonld?: Record<string, unknown>[]
   imageAlt?: string
@@ -24,7 +24,7 @@ interface Props {
 }
 const { title, description = SITE_DESCRIPTION, image = '/og/default.jpg', type = 'website', noindex = false, article, jsonld = [], imageAlt, markdown, prev, next } = Astro.props
 const path = Astro.url.pathname.replace(/\/$/, '') || '/'
-const canonical = Astro.props.canonical ?? SITE_URL + (path === '/' ? '/' : path)
+const canonical = Astro.props.canonical === false ? undefined : (Astro.props.canonical ?? SITE_URL + (path === '/' ? '/' : path))
 // Every indexable page has a Markdown twin (posts and tools pages bring their own; scripts/markdown.mjs writes the rest
 // from the built HTML). The Worker also serves it for `Accept: text/markdown`.
 const mdUrl = markdown ?? (noindex ? undefined : path === '/' ? '/index.md' : `${path}.md`)
@@ -53,9 +53,9 @@ const graph = { '@context': 'https://schema.org', '@graph': [org, website, ...js
   <link rel="preload" href={newsreader} as="font" type="font/woff2" crossorigin>
   <title>{fullTitle}</title>
   <meta name="description" content={description}>
-  <link rel="canonical" href={canonical}>
-  <link rel="alternate" hreflang="en" href={canonical}>
-  <link rel="alternate" hreflang="x-default" href={canonical}>
+  {canonical && <link rel="canonical" href={canonical}>}
+  {canonical && <link rel="alternate" hreflang="en" href={canonical}>}
+  {canonical && <link rel="alternate" hreflang="x-default" href={canonical}>}
   {prev && <link rel="prev" href={SITE_URL + prev}>}
   {next && <link rel="next" href={SITE_URL + next}>}
   {mdUrl && <link rel="alternate" type="text/markdown" title="Markdown version" href={SITE_URL + mdUrl}>}
@@ -68,7 +68,7 @@ const graph = { '@context': 'https://schema.org', '@graph': [org, website, ...js
   <meta property="og:type" content={type}>
   <meta property="og:site_name" content={SITE_NAME}>
   <meta property="og:locale" content="en_US">
-  <meta property="og:url" content={canonical}>
+  {canonical && <meta property="og:url" content={canonical}>}
   <meta property="og:title" content={title ?? SITE_NAME}>
   <meta property="og:description" content={description}>
   <meta property="og:image" content={img}>

@@ -2,7 +2,7 @@
 // Errors (every indexable page): one <title> of at most 60 characters; one meta description of 50 to 160 characters,
 // unique across the site; one absolute canonical that is the page's own URL; one <h1>; an og:image that exists;
 // JSON-LD that parses, with headline, image and datePublished on articles. The sitemap lists exactly the indexable pages
-// (paginated /posts/page/N excepted) and never a noindex page; robots.txt points at it.
+// (paginated /posts/page/N excepted) and never a noindex page; every sitemap URL has a YYYY-MM-DD lastmod; robots.txt points at it.
 // Warnings: a skipped heading level (h2 -> h4), an <img> without width and height.
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
@@ -99,7 +99,13 @@ const index = readFileSync(join(DIST, 'sitemap.xml'), 'utf8')
 for (const [, loc] of index.matchAll(/<sitemap>\s*<loc>([^<]+)<\/loc>/g)) {
   const child = fileFor(new URL(loc).pathname)
   if (!child) { err(loc, 'sitemap index points at a missing file'); continue }
-  for (const [, u] of readFileSync(child, 'utf8').matchAll(/<url>\s*<loc>([^<]+)<\/loc>/g)) sitemapUrls.add(decode(u))
+  for (const block of readFileSync(child, 'utf8').matchAll(/<url>([\s\S]*?)<\/url>/g)) {
+    const loc = decode(block[1].match(/<loc>([^<]+)<\/loc>/)?.[1] ?? '')
+    if (!loc) { err(loc || child, 'sitemap url is missing <loc>'); continue }
+    sitemapUrls.add(loc)
+    const lastmod = block[1].match(/<lastmod>([^<]+)<\/lastmod>/)?.[1] ?? ''
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(lastmod)) err(loc, `sitemap url is missing a valid <lastmod> (YYYY-MM-DD)`)
+  }
 }
 for (const u of sitemapUrls) {
   if (noindexed.has(u)) err(u, 'is in the sitemap but noindex')

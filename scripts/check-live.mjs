@@ -125,10 +125,14 @@ try {
   const nf = await get('/this-page-does-not-exist-' + Date.now())
   report(nf.status === 404 && (await nf.text()).includes('<title>'), '404 page returns 404 with the custom page', `${nf.status}`)
   const slash = await get('/posts/')
-  report([301, 302, 307, 308].includes(slash.status) && /\/posts$/.test(slash.headers.get('location') ?? ''), '/posts/ redirects to /posts', `${slash.status} -> ${slash.headers.get('location')}`)
+  report(slash.status === 301 && /\/posts$/.test(slash.headers.get('location') ?? ''), '/posts/ redirects to /posts', `${slash.status} -> ${slash.headers.get('location')}`)
+  const indexHtml = await get('/index.html')
+  report(indexHtml.status === 301 && /\/$/.test(new URL(indexHtml.headers.get('location') ?? '/', site).pathname), '/index.html redirects to /', `${indexHtml.status} -> ${indexHtml.headers.get('location')}`)
   if (!isLocal) {
     const www = await get(site.replace('://', '://www.') + '/posts')
     report(www.status === 301 && www.headers.get('location') === `${site}/posts`, 'www redirects to the apex', `${www.status} -> ${www.headers.get('location')}`)
+    const wwwSlash = await get(site.replace('://', '://www.') + '/posts/')
+    report(wwwSlash.status === 301 && wwwSlash.headers.get('location') === `${site}/posts`, 'www + trailing slash redirects to the apex in one hop', `${wwwSlash.status} -> ${wwwSlash.headers.get('location')}`)
   }
 } catch (e) { report(false, 'routing', e.message) }
 

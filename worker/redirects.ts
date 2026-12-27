@@ -25,6 +25,7 @@ export const REDIRECTS: Record<string, string> = {
   "/laravel-abort-404-inertia-vue": "/laravel-route-model-binding-vue#render-the-404-as-a-vue-page",
   "/laravel-activity-log-vue": "/laravel-inertia-vue-crud#an-activity-log-for-the-admin",
   "/laravel-ai-conversation-vue": "/laravel-ai-sdk-vue#continue-a-conversation-the-user-owns",
+  "/laravel-ai-sdk-1-2-1": "/laravel-ai-sdk-1-2-1-stop-middleware",
   "/laravel-ai-sdk-stream-vue": "/laravel-ai-sdk-vue#stream-a-reply-to-vue",
   "/laravel-ai-structured-output-vue": "/laravel-ai-sdk-vue#structured-output-instead-of-parsing-text",
   "/laravel-ai-tool-approval-vue": "/laravel-ai-sdk-vue#tool-approval-pauses-the-agent",
