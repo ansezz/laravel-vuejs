@@ -1,0 +1,321 @@
+---
+id: 271
+title: "Laravel insertOrIgnoreReturning(): Return Only New Rows"
+seoTitle: "Laravel insertOrIgnoreReturning(): new rows only"
+excerpt: "insertOrIgnoreReturning() inserts a webhook batch in one query and returns only the new rows. Duplicates stay out, and jobs fire only for returned IDs."
+date: 2026-12-29T14:00:00Z
+snippet: "insertOrIgnoreReturning($rows, ['id'], ['provider', 'external_id'])"
+categories: [laravel]
+tags: [laravel, php, testing]
+---
+
+A payment provider retries a webhook batch. Half the events are already in your table, and two of them are duplicates of each other. Process every event and you dispatch the same jobs twice, so a retry looks like new work.
+
+Laravel 13 has a query builder method for that batch: `insertOrIgnoreReturning()`. One `INSERT` writes the new rows, skips the unique conflicts, and hands back only what it actually inserted.
+
+<TLDR
+  audience="Laravel 13 developers who import webhook batches, retries, or other insert-once rows and need the new IDs back"
+  learn={[
+    'What insertOrIgnoreReturning() returns, and the SQL it compiles',
+    'How uniqueBy picks one conflict target, and what happens on a different unique index',
+    'How to dispatch jobs only for newly inserted IDs after commit',
+    'Which drivers support it, and why Eloquent still gives you stdClass rows',
+  ]}
+  tested="Laravel 13.49.0 · PHP 8.4.23 · SQLite 3.45.2 · Pest 4.7.8 (48 tests, 328 assertions). PostgreSQL, MariaDB, MySQL, and SQL Server SQL checked via grammar compilation."
+>
+
+- `insertOrIgnoreReturning($values, $returning = ['*'], $uniqueBy = null)` runs one insert and returns a `Collection` of `stdClass` rows for the records that were actually inserted. Duplicates stay in the table unchanged and are omitted from the result.
+- An empty `$values` array returns an empty collection and runs **0 queries**. A batch of only duplicates still runs 1 query and returns an empty collection.
+- PostgreSQL and SQLite support `$uniqueBy`. MariaDB 10.5+ works since Laravel 13.46.0 only when `$uniqueBy` is `null`. MySQL and SQL Server throw `RuntimeException` before any query runs.
+- `Model::query()->insertOrIgnoreReturning(...)` does not return Eloquent models: no automatic timestamps, no casts, and no `creating` / `created` events. Dispatch jobs from the returned IDs, after commit.
+
+</TLDR>
+
+## The problem with retried bulk imports
+
+A typical importer loops the payload, looks up `(provider, external_id)`, and inserts when the row is missing. That is two queries per event, and two workers can still race between the `SELECT` and the `INSERT`.
+
+`insertOrIgnore()` is closer: one statement, duplicates ignored. It returns an affected-row count, not the new IDs. You still need a second query if the next step is "dispatch a job for each row that was actually new".
+
+Retries make that worse. The provider sends the same batch again. Your importer must treat already-seen events as a no-op, including duplicates inside the same payload.
+
+[`saveOrIgnore()`](/laravel-saveorignore-idempotent-inserts) solves the single-model version of this. For a batch, the query builder method is the one that returns the new rows.
+
+## Get back only the new rows
+
+The table needs a real unique index. Without one, there is nothing to conflict on, and duplicates insert.
+
+```php title="database/migrations/2026_12_29_000000_create_webhook_events_table.php"
+Schema::create('webhook_events', function (Blueprint $table) {
+    $table->id();
+    $table->string('provider');
+    $table->string('external_id');
+    $table->json('payload');
+    $table->timestamps();
+    $table->unique(['provider', 'external_id']);
+});
+```
+
+Then insert the batch and ask for the columns you need:
+
+```php
+$rows = [
+    ['provider' => 'stripe', 'external_id' => 'evt_1', 'payload' => json_encode($event1), 'created_at' => now(), 'updated_at' => now()],
+    ['provider' => 'stripe', 'external_id' => 'evt_2', 'payload' => json_encode($event2), 'created_at' => now(), 'updated_at' => now()],
+];
+
+$inserted = DB::table('webhook_events')->insertOrIgnoreReturning(
+    $rows,
+    ['id', 'external_id'],
+    ['provider', 'external_id'],
+);
+```
+
+The default `$returning` is `['*']`. Pass a shorter list when you only need IDs for the next step.
+
+On PostgreSQL and SQLite, a two-row insert with a composite `$uniqueBy` compiles like this:
+
+```sql
+insert into "subscribers" ("provider", "external_id")
+values (?, ?), (?, ?)
+on conflict ("provider", "external_id") do nothing
+returning "id"
+```
+
+With `$uniqueBy = null` the conflict clause is a bare `on conflict do nothing returning *`. A single-column target such as `'email'` or `['email']` compiles to `on conflict ("email") do nothing`.
+
+Laravel sorts each batch row's keys with `ksort()`. A single associative row also works: Laravel wraps it when the first value is not an array.
+
+The method lives on the query builder (`Query/Builder.php`) and has been available since Laravel 13.0.0. Eloquent's builder has no override: `Model::query()->insertOrIgnoreReturning(...)` forwards to the base builder through `toBase()`. `saveOrIgnore()` uses this method internally.
+
+A few return-value rules from the SQLite runs:
+
+- Only newly inserted rows come back. Existing rows stay untouched and are omitted.
+- Inside one batch that contains duplicates, the first row wins.
+- An all-duplicate batch returns an empty `Collection` after 1 query.
+- `[]` returns an empty `Collection` with **0 queries** on every driver, and that early return happens before `$returning` or `$uniqueBy` are validated.
+
+Auto-increment IDs can gap after ignored duplicates. On SQLite we observed IDs `1` and `3`. Never assume contiguous IDs, and never line the result up with the input array by index.
+
+<Callout type="gotcha" title="JSON columns and a single-row array value">
+
+Raw array attributes are not JSON-encoded. Encode JSON yourself, as in the example above. If the first column value of a single associative row is an array, Laravel mistakes that row for a batch and throws `TypeError`.
+
+</Callout>
+
+## Choose which conflicts to ignore
+
+`$uniqueBy = null` ignores a conflict on *any* unique constraint. Passing `$uniqueBy` restricts ignoring to that one conflict target.
+
+On PostgreSQL and SQLite the compiled SQL is:
+
+| `$uniqueBy` | Conflict clause |
+|---|---|
+| `null` | `on conflict do nothing returning *` |
+| `'email'` or `['email']` | `on conflict ("email") do nothing returning "id", "email"` |
+| `['provider', 'external_id']` | `on conflict ("provider", "external_id") do nothing returning "id"` |
+
+Passing an array names **one** composite constraint. It does not mean "ignore conflicts on provider, or on external_id, separately".
+
+If the row conflicts on a *different* unique constraint than the one you named, SQLite throws `Illuminate\Database\UniqueConstraintViolationException`. That is usually what you want: ignore the retry you expected, and let a colliding `slug` or email fail loudly.
+
+A `$uniqueBy` set that does not match a unique or primary key throws `Illuminate\Database\QueryException` with `ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint`.
+
+Empty unique columns are rejected when `$values` is not empty: `$uniqueBy = []` or `''` throws `InvalidArgumentException` (`The unique columns must not be empty.`). Non-empty `$values` with `$returning = []` throws `InvalidArgumentException` (`The returning columns must not be empty.`).
+
+The unique index has to be real. On SQLite, several `NULL` values in a nullable unique column also insert, because SQLite treats those NULLs as distinct.
+
+<Diagram
+  name="laravel-insert-or-ignore-returning"
+  alt="Incoming webhook batch, including retries. If there are no events, return an empty collection and run no query. Otherwise one INSERT uses the unique provider and event ID. New events are inserted and RETURNING gives their IDs. Duplicate events are skipped; existing rows stay unchanged and omitted. Other violations raise an error. After commit, dispatch jobs only for the returned IDs."
+  caption="One insert decides which events are new. Jobs run only for the IDs that came back, and only after commit."
+/>
+
+## Build an idempotent webhook importer
+
+Put the unique index on `(provider, external_id)`, insert the incoming batch in one statement, return `['id']`, and dispatch downstream jobs only for those IDs. Do the dispatch with `DB::afterCommit()` inside the transaction so a rollback never queues work.
+
+```php title="app/Services/WebhookImporter.php"
+namespace App\Services;
+
+use App\Jobs\ProcessWebhookEvent;
+use Illuminate\Support\Facades\DB;
+
+class WebhookImporter
+{
+    public function import(string $provider, array $events): int
+    {
+        $now = now();
+
+        $rows = array_map(fn (array $event) => [
+            'provider' => $provider,
+            'external_id' => $event['id'],
+            'payload' => json_encode($event),
+            'created_at' => $now,
+            'updated_at' => $now,
+        ], $events);
+
+        return DB::transaction(function () use ($rows) {
+            $inserted = DB::table('webhook_events')->insertOrIgnoreReturning(
+                $rows,
+                ['id'],
+                ['provider', 'external_id'],
+            );
+
+            DB::afterCommit(function () use ($inserted) {
+                foreach ($inserted as $row) {
+                    ProcessWebhookEvent::dispatch($row->id);
+                }
+            });
+
+            return $inserted->count();
+        });
+    }
+}
+```
+
+```php title="app/Http/Controllers/StripeWebhookController.php"
+public function __invoke(Request $request, WebhookImporter $importer)
+{
+    $importer->import('stripe', $request->input('events', []));
+
+    return response()->noContent();
+}
+```
+
+A full replay returns an empty collection, so the `afterCommit` loop dispatches nothing. An empty `events` array also dispatches nothing, and it never hits the database. Intra-batch duplicates collapse to the first row.
+
+```php title="tests/Feature/WebhookImporterTest.php"
+use App\Jobs\ProcessWebhookEvent;
+use App\Services\WebhookImporter;
+use Illuminate\Support\Facades\Bus;
+
+it('dispatches jobs only for newly inserted events', function () {
+    Bus::fake();
+
+    $events = [
+        ['id' => 'evt_1', 'type' => 'invoice.paid'],
+        ['id' => 'evt_1', 'type' => 'invoice.paid'],
+        ['id' => 'evt_2', 'type' => 'invoice.paid'],
+    ];
+
+    expect(app(WebhookImporter::class)->import('stripe', $events))->toBe(2);
+    Bus::assertDispatchedTimes(ProcessWebhookEvent::class, 2);
+
+    expect(app(WebhookImporter::class)->import('stripe', $events))->toBe(0);
+    Bus::assertDispatchedTimes(ProcessWebhookEvent::class, 2);
+});
+```
+
+The first import inserts `evt_1` and `evt_2`. The duplicate `evt_1` in the same payload is skipped. The second import is a full replay: zero new rows, zero extra jobs.
+
+## Database support and Eloquent limits
+
+| Driver | `insertOrIgnoreReturning()` | With `$uniqueBy` | `insertReturning()` |
+|---|---|---|---|
+| PostgreSQL | Works | Works | Works |
+| SQLite | Works | Works | Works |
+| MariaDB 10.5+ | Works since Laravel 13.46.0 | Throws `RuntimeException` | Throws `RuntimeException` |
+| MySQL | Throws `RuntimeException` | Throws | Throws `RuntimeException` |
+| SQL Server | Throws `RuntimeException` | Throws | Throws `RuntimeException` |
+
+MariaDB support landed in Laravel 13.46.0 ([PR 62748](https://github.com/laravel/framework/pull/62748)). MariaDB itself has supported `INSERT IGNORE ... RETURNING` since 10.5. With `$uniqueBy = null` the compiled SQL is:
+
+```sql
+insert ignore into `subscribers` (`email`, `name`) values (?, ?), (?, ?) returning *
+```
+
+Passing any `$uniqueBy` on MariaDB throws `RuntimeException`: `This database engine does not support unique columns for insert or ignore with returning.`
+
+MySQL and SQL Server inherit the base grammar and throw `This database engine does not support insert or ignore with returning.` Zero queries run. Regular `insertReturning()` is PostgreSQL and SQLite only; it throws the same kind of `RuntimeException` on MySQL, MariaDB, and SQL Server.
+
+On MySQL, fall back to `insertOrIgnore()` when you only need a count, or to `upsert()` when a conflict should update the existing row. You will not get the new IDs back from those calls.
+
+<Callout type="gotcha" title="SQLite: ON CONFLICT is stricter than INSERT OR IGNORE">
+
+On SQLite, `insertOrIgnore()` compiles to `insert or ignore`, which silently swallows `CHECK` and `NOT NULL` violations. `insertOrIgnoreReturning()` compiles to `ON CONFLICT DO NOTHING` and throws `QueryException` for `CHECK`, `NOT NULL`, and foreign-key violations. That difference is SQLite-specific. Do not generalize it to MariaDB's `INSERT IGNORE`.
+
+</Callout>
+
+Eloquent does not wrap the result. `Model::query()->insertOrIgnoreReturning(...)` still returns a `Collection` of `stdClass`. There are no automatic timestamps, no casts, and no `creating` / `created` / `saving` / `saved` events. Supply `created_at` and `updated_at` yourself, as the importer does.
+
+If you want hydrated models without a second query, `Model::hydrate($rows->all())` works. Hydration fires `retrieved`.
+
+## Which insert method should you use?
+
+| Method | Returns | On a unique conflict | Use when |
+|---|---|---|---|
+| `insertReturning()` | New rows | Throws | You want the inserted rows and a conflict is a real error |
+| `insertOrIgnore()` | Affected-row count | Ignores | You only need a count, or you are on MySQL |
+| `insertOrIgnoreReturning()` | Only the new rows | Ignores matching conflicts | You need the new IDs and must skip retries |
+| `upsert()` | Affected-row count | Updates listed columns | A retry should refresh the existing row |
+| `saveOrIgnore()` | `true` / `false` on one model | Returns `false` | You are inserting one Eloquent model |
+
+`insertReturning()` is the sibling without the ignore: same `$returning` default of `['*']`, and a conflict still throws. Use it when every row in the batch is supposed to be new.
+
+`saveOrIgnore()` is the model-level wrapper around `insertOrIgnoreReturning()`. Prefer it for one row that should fire model events on success. Prefer the query builder method for a batch.
+
+## Try it yourself
+
+<TryIt title="Insert a batch, then replay it">
+
+On SQLite or PostgreSQL, with a unique index on `(provider, external_id)`:
+
+```php
+DB::enableQueryLog();
+
+$batch = [
+    ['provider' => 'stripe', 'external_id' => 'evt_1', 'payload' => '{}', 'created_at' => now(), 'updated_at' => now()],
+    ['provider' => 'stripe', 'external_id' => 'evt_1', 'payload' => '{}', 'created_at' => now(), 'updated_at' => now()],
+    ['provider' => 'stripe', 'external_id' => 'evt_2', 'payload' => '{}', 'created_at' => now(), 'updated_at' => now()],
+];
+
+$first = DB::table('webhook_events')->insertOrIgnoreReturning($batch, ['id', 'external_id'], ['provider', 'external_id']);
+$replay = DB::table('webhook_events')->insertOrIgnoreReturning($batch, ['id', 'external_id'], ['provider', 'external_id']);
+$empty = DB::table('webhook_events')->insertOrIgnoreReturning([]);
+
+$first->pluck('external_id'); // evt_1, evt_2
+$replay->count();             // 0
+$empty->count();              // 0, and the empty call added no query
+```
+
+The first call returns two rows. The replay returns none. `DB::getQueryLog()` should show two inserts, not three.
+
+</TryIt>
+
+## Recap
+
+- `insertOrIgnoreReturning()` inserts a batch in one statement and returns only the rows that were new. Duplicates stay omitted.
+- Pass `$uniqueBy` on PostgreSQL and SQLite so a conflict on a different unique index still throws. An array names one composite constraint.
+- Empty `$values` runs 0 queries. Empty `$returning` or `$uniqueBy` throws when there is something to insert.
+- MariaDB 10.5+ works since Laravel 13.46.0 without `$uniqueBy`. MySQL and SQL Server throw before any query.
+- Eloquent returns `stdClass` rows. Set timestamps yourself, and dispatch jobs only for returned IDs after commit.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'What does insertOrIgnoreReturning() return?', a: 'A Collection of stdClass objects for the rows that were inserted. Existing rows are left unchanged and omitted. An all-duplicate batch returns an empty Collection after one query. An empty values array returns an empty Collection and runs no query.' },
+  { q: 'Does insertOrIgnoreReturning() work on MySQL?', a: 'No. MySQL and SQL Server throw RuntimeException: This database engine does not support insert or ignore with returning. MariaDB 10.5+ works since Laravel 13.46.0, but only when uniqueBy is null. PostgreSQL and SQLite support uniqueBy as well.' },
+  { q: 'Why did SQLite throw on a CHECK or NOT NULL failure?', a: 'insertOrIgnoreReturning() compiles to ON CONFLICT DO NOTHING on SQLite, so CHECK, NOT NULL, and foreign-key violations still throw QueryException. insertOrIgnore() compiles to insert or ignore, which swallows CHECK and NOT NULL failures on SQLite. That swallow is not MariaDB INSERT IGNORE behaviour.' },
+  { q: 'Can I pass uniqueBy as a list of separate unique columns?', a: 'No. An array names one composite unique constraint, such as provider plus external_id. A conflict on a different unique index throws UniqueConstraintViolationException when uniqueBy is set. Leave uniqueBy null to ignore a conflict on any unique constraint.' },
+  { q: 'Does Eloquent insertOrIgnoreReturning() set timestamps and fire events?', a: 'No. Model::query()->insertOrIgnoreReturning() forwards to the query builder and returns stdClass rows. There are no automatic timestamps, casts, or creating/created events. Supply timestamps yourself, or hydrate the returned rows if you need models without a second query.' },
+]} />
+
+## Next steps
+
+- [Laravel saveOrIgnore(): insert once, no try/catch](/laravel-saveorignore-idempotent-inserts)
+- [Laravel 13.46: the where operator trap, usingReadPdo() and quieter job errors](/laravel-13-46-where-operator-trap-read-pdo-report-using)
+- [Laravel docs: query builder inserts](https://laravel.com/docs/13.x/queries#inserts)
+
+## Sources
+
+- [PR 59025: insertOrIgnoreReturning on the query builder](https://github.com/laravel/framework/pull/59025) (Laravel 13.0.0; the original argument order changed before release)
+- [PR 59187: optional uniqueBy for insertOrIgnoreReturning](https://github.com/laravel/framework/pull/59187)
+- [PR 62748: insertOrIgnoreReturning on MariaDB](https://github.com/laravel/framework/pull/62748) (Laravel 13.46.0)
+- [Laravel docs: query builder insert statements](https://laravel.com/docs/13.x/queries#inserts)
+- [Laravel 13.49.0 source: Query\\Builder::insertOrIgnoreReturning()](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Database/Query/Builder.php)
+- [Laravel 13.49.0 source: Query\\Builder::insertReturning()](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Database/Query/Builder.php)
+- [PostgreSQL grammar: compileInsertOrIgnoreReturning()](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Database/Query/Grammars/PostgresGrammar.php)
+- [SQLite grammar: compileInsertOrIgnoreReturning()](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Database/Query/Grammars/SQLiteGrammar.php)
+- [MariaDB grammar: compileInsertOrIgnoreReturning()](https://github.com/laravel/framework/blob/v13.49.0/src/Illuminate/Database/Query/Grammars/MariaDbGrammar.php)
+- Verified on Laravel 13.49.0, PHP 8.4.23, and SQLite 3.45.2 with Pest 4.7.8 (48 tests, 328 assertions). PostgreSQL, MariaDB, MySQL, and SQL Server SQL checked via grammar compilation.
