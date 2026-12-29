@@ -1,0 +1,10 @@
+flowchart TD
+  A[Incoming webhook batch, including retries] --> B{Any events?}
+  B -- No --> C[Return empty collection, no query]
+  B -- Yes --> D[One INSERT with unique provider and event ID]
+  D --> E[New events are inserted]
+  D --> F[Duplicate events are skipped]
+  D --> G[Other violations raise an error]
+  E --> H[RETURNING gives new event IDs]
+  F --> I[Existing rows stay unchanged and omitted]
+  H --> J[After commit, dispatch jobs only for returned IDs]
