@@ -1,0 +1,9 @@
+flowchart TD
+    A[Laravel renders the initial page] --> B[Browser receives a small HTML page with a signed prefetch URL]
+    B --> C[Page load event]
+    C --> D[Low-priority fetch to /_vite/prefetch]
+    D --> E{Signed URL and current manifest?}
+    E -- Yes --> F[Cacheable JSON list of assets]
+    E -- No --> G[403 or 404, browser skips prefetching]
+    F --> H[Browser skips assets already loaded]
+    H --> I[Adds low-priority prefetch links]
