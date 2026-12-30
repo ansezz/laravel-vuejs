@@ -1,0 +1,351 @@
+---
+id: 272
+title: "Laravel 13.50: Vite prefetch route, faster updates & OPcache"
+seoTitle: "Laravel 13.50: Vite Prefetch, UPDATE RETURNING & OPcache"
+excerpt: "Laravel 13.50 moves Vite prefetch lists to a cacheable route, refreshes updated models in one query, adds OPcache preloading, and encrypts broadcasts."
+date: 2026-12-30T09:00:00Z
+snippet: "Vite::prefetch(concurrency: 3)->usePrefetchRoute('resources/js/app.js');"
+categories: [laravel]
+tags: [laravel, php, release, upgrade, inertia]
+---
+
+A large Inertia app can send a long list of prefetchable assets inside every first page. Laravel 13.50 lets you move that list to one cacheable request, and it brings a few other small wins for models, startup and queues.
+
+**Laravel 13.50.0** shipped on 29 Dec 2026. The GitHub release lists 80 changes. The ones you will actually configure or notice are below.
+
+<TLDR
+  audience="Laravel 13 developers shipping Inertia or Vite SPAs, apps with #[Refreshes] models on PostgreSQL or SQLite, and teams who want OPcache preload files or encrypted queued broadcasts"
+  learn={[
+    'How Vite::prefetch()->usePrefetchRoute() moves the asset list off the first HTML response',
+    'How #[Refreshes] models now refresh from UPDATE ... RETURNING on PostgreSQL and SQLite',
+    'How preload:cache writes an OPcache preload file, and what you still have to set in php.ini',
+    'What ShouldBeEncrypted actually protects on queued broadcasts, and what it leaves in the clear',
+  ]}
+  tested="Laravel 13.50.0 · PHP 8.4.23 · SQLite 3.45.2 · Pest 4.7.8 (58 tests, 375 assertions)"
+>
+
+- **Vite prefetch route (`#62973`):** call `Vite::prefetch()` and then `usePrefetchRoute()`. The first HTML stays small. The browser fetches a signed JSON list from `/_vite/prefetch` and caches it for a year.
+- **`#[Refreshes]` on update (`#63101`):** on PostgreSQL and SQLite, saving a changed model returns the refreshed columns from the same `UPDATE`. Laravel 13.49 already did this for inserts.
+- **OPcache commands (`#63170`):** `php artisan preload:cache` writes `bootstrap/cache/preload.php`. Generating the file does nothing until you set `opcache.preload` and reload PHP.
+- **Encrypted queued broadcasts (`#63114`, `#63116`):** events and notifications that implement `ShouldBeEncrypted` now store an encrypted queue payload. Subscribers still receive the original broadcast data.
+
+</TLDR>
+
+## What's new at a glance
+
+| Change | PR | Who should use it |
+|---|---|---|
+| Vite prefetch list served from a signed route | [#62973](https://github.com/laravel/framework/pull/62973) | Inertia and Vite SPAs that already call `Vite::prefetch()` |
+| `UPDATE ... RETURNING` for `#[Refreshes]` | [#63101](https://github.com/laravel/framework/pull/63101) | Models with generated or default columns on PostgreSQL or SQLite |
+| `preload:cache` and `preload:clear` | [#63170](https://github.com/laravel/framework/pull/63170) | PHP-FPM apps that can set `opcache.preload` |
+| Encrypt queued `ShouldBeEncrypted` broadcasts | [#63114](https://github.com/laravel/framework/pull/63114), [#63116](https://github.com/laravel/framework/pull/63116) | Apps that already encrypt jobs or notifications and also broadcast them |
+| `bootConsole()` on service providers | [#63191](https://github.com/laravel/framework/pull/63191) | Package authors registering console-only boot work |
+
+## Serve your Vite prefetch list from a cacheable route
+
+`Vite::prefetch()` already warms split chunks after the first page load. Until 13.50, Laravel wrote every dynamic asset URL into that first HTML response. On a large Inertia app, that list is long, and every visitor downloads it again with the document.
+
+PR [#62973](https://github.com/laravel/framework/pull/62973) adds an opt-in route. Laravel renders a small script. The browser fetches the list once, then the cache can reuse it.
+
+<CodeCompare before="Inline prefetch list" after="Cacheable prefetch route">
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Support\Facades\Vite;
+
+public function boot(): void
+{
+    Vite::prefetch(concurrency: 3);
+}
+```
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Support\Facades\Vite;
+
+public function boot(): void
+{
+    Vite::prefetch(concurrency: 3)
+        ->usePrefetchRoute('resources/js/app.js'); // [!code highlight]
+}
+```
+
+</CodeCompare>
+
+`usePrefetchRoute()` alone does not enable prefetching. Keep the `Vite::prefetch()` call. Concurrency `3` still emits a limit of 3. Calling `prefetch()` with no concurrency still emits `Infinity`. A custom start event is preserved.
+
+The default URL is `/_vite/prefetch`, named `vite.prefetch`. You can pass a custom URI and route name. An empty entrypoint array throws `InvalidArgumentException`.
+
+```php title="app/Providers/AppServiceProvider.php"
+Vite::prefetch(concurrency: 3)
+    ->usePrefetchRoute(
+        'resources/js/app.js',
+        'assets/prefetch',
+        'assets.prefetch',
+    );
+```
+
+The list depends on the **configured** entrypoints, not on the current page's `@vite` tags. Different pages therefore share the same cacheable URL. For a section that needs its own list, pass a closure. The closure receives `(Request $request, array $entrypoints)` and returns a string or string array. Every distinct closure result creates another cached URL variant.
+
+```php
+Vite::prefetch(concurrency: 3)->usePrefetchRoute(
+    fn ($request, $entrypoints) => $request->is('admin/*')
+        ? 'resources/js/admin.js'
+        : 'resources/js/app.js',
+);
+```
+
+<Diagram
+  name="laravel-13-50-vite-prefetch-route"
+  alt="Laravel renders the initial page. The browser receives a small HTML page with a signed prefetch URL. On the page load event it makes a low-priority fetch to /_vite/prefetch. If the signed URL and current manifest match, the route returns a cacheable JSON list of assets. The browser skips assets already loaded and adds low-priority prefetch links. If the signature or manifest is wrong, the route returns 403 or 404 and the browser skips prefetching."
+  caption="Laravel 13.50 keeps the prefetch list out of the initial HTML and lets the browser cache it."
+/>
+
+A successful response is JSON with `Cache-Control: immutable, max-age=31536000, public`. The route set no cookies in our runs. Unsigned or tampered requests return **403**. The JSON omits CSP nonces. The inline script adds the current nonce in the browser. The endpoint still returns assets the current page already loaded, and the browser skips links already present in the document.
+
+Custom build directories on the page are passed into the URL. With the Vite hot server running, Laravel emits no prefetch script.
+
+<Callout type="gotcha" title="Configure the route before boot finishes, then rebuild route:cache">
+
+Laravel registers the route in an application `booted` callback. Call `usePrefetchRoute()` from a provider's `register()` or `boot()`. Enabling it in a later `booted` callback was too late in our runs: the route was missing and rendering failed.
+
+The route is included in `route:cache`. If you change the URI or name, run `route:cache` again. A stale cache broke the page in the lab.
+
+</Callout>
+
+A stale manifest version returns **404** with `no-store`. The browser silently catches fetch errors. Old pages therefore do not break after a deploy, but they will not prefetch.
+
+`manifestHash()` also changed from MD5 to cached xxh128, even if you never call `usePrefetchRoute()`. Both hashes are 32-character hex strings, but the values differ. The hash lives in a static property for the process. `Vite::flush()` does not clear it. Restart long-running workers such as Octane after you deploy a new build.
+
+## Get refreshed model columns straight from an update
+
+Laravel 13.49 made inserts return `#[Refreshes]` columns. 13.50 does the same for model updates on PostgreSQL and SQLite. See the [13.49 release watch](/laravel-13-49-stray-sleeping-refreshes-security) for the insert side, and [`insertOrIgnoreReturning()`](/laravel-insert-or-ignore-returning) if you need the new IDs from a batch insert.
+
+```php title="app/Models/Order.php"
+use Illuminate\Database\Eloquent\Attributes\Refreshes;
+use Illuminate\Database\Eloquent\Model;
+
+#[Refreshes('full_name', 'revision')]
+class Order extends Model
+{
+    // full_name and revision are generated or defaulted in the database
+}
+```
+
+Saving a changed `#[Refreshes]` model now runs **one** `UPDATE ... RETURNING`. The returned values are already available in the `updated` event and are synchronized as tracked changes.
+
+On PostgreSQL and SQLite the compiled SQL looks like this:
+
+```sql
+update "orders" set "first_name" = ?, "updated_at" = ? where "id" = ? returning "full_name", "revision"
+```
+
+We ran the model path on SQLite. PostgreSQL, MySQL, MariaDB, and SQL Server were checked at the grammar level: PostgreSQL compiles the same `RETURNING` clause, and the other three do not.
+
+| Driver | Model save with `#[Refreshes]` | Direct `updateReturning()` |
+|---|---|---|
+| PostgreSQL | `UPDATE ... RETURNING` (grammar) | Works (grammar) |
+| SQLite | `UPDATE ... RETURNING` (ran) | Works (ran) |
+| MySQL | Normal update, then `SELECT` | Throws `RuntimeException` |
+| MariaDB | Normal update, then `SELECT` | Throws `RuntimeException` |
+| SQL Server | Normal update, then `SELECT` | Throws `RuntimeException` |
+
+MariaDB supported `INSERT ... RETURNING`, but not this update method. Unsupported databases fall back to a normal update followed by a `SELECT` when you save a model.
+
+You can also call the query builder directly:
+
+```php
+$rows = DB::table('orders')->updateReturning(
+    ['status' => 'paid'],
+    ['id', 'status'],
+);
+```
+
+That updates every matching row and returns raw `stdClass` objects. It does not add `updated_at` or fire model events. No matches returns an empty collection. An empty returning list throws `InvalidArgumentException` before any update.
+
+There is **no** built-in Eloquent `updateReturning()`. PR [#63185](https://github.com/laravel/framework/pull/63185) removed it before release because it would hide existing Eloquent macros, notably in `tpetry/laravel-postgresql-enhanced`. Use `DB::table()` or `$model->query()->toBase()`. An Eloquent macro with that name still works.
+
+A few model rules from the SQLite runs:
+
+- Unchanged saves, and updates cancelled by an `updating` listener, run no update.
+- Models without `#[Refreshes]` still use a plain `UPDATE`.
+- `increment()` and `decrement()` still do a separate update and `SELECT`.
+- If the row no longer exists, the model falls back to a `SELECT` and throws `ModelNotFoundException`, as before.
+- Generated columns work. A value changed by an **AFTER UPDATE** trigger is not in the returned result. Call `refresh()` when you need the latest trigger value.
+
+## Preload framework classes with OPcache
+
+PR [#63170](https://github.com/laravel/framework/pull/63170) adds two Artisan commands. `php artisan preload:cache` writes `bootstrap/cache/preload.php`, a loop that calls `opcache_compile_file()` for vendor classes, interfaces, and traits already loaded when the command runs. It excludes class names containing `\Console\` and excludes application code. Paths are absolute. Re-running the command overwrites the file.
+
+```bash
+php artisan preload:cache
+php artisan preload:clear
+```
+
+`APP_PRELOAD_CACHE` changes the path. Relative values resolve from the application base path. `preload:clear` deletes the file and also succeeds if it is already absent. Neither `optimize` nor `optimize:clear` manages this file.
+
+Generating the file does nothing by itself. Set the preload path in `php.ini` and reload PHP:
+
+```ini
+opcache.preload=/absolute/path/to/your-app/bootstrap/cache/preload.php
+```
+
+The PR author measured a minimal JSON request dropping from 3.04 ms to 2.69 ms (−11%) and a minimal web request from 4.00 ms to 3.67 ms (−8%) on PHP 8.4, using about 9 MB of OPcache memory. Those numbers are the author's benchmark, not ours. Our PHP build did not include Zend OPcache, so we verified file generation, syntax, and a stub `opcache_compile_file()` run. We did not measure real preloading.
+
+<Callout type="heads-up" title="Reload PHP-FPM after every deploy">
+
+Reload PHP-FPM after every deployment so the new preload file is read. PHP uses one preload setting per PHP-FPM master, so this does not suit several apps sharing one master. PHP will not start if the configured preload file is missing, which matters when you clear the file or on a first deploy. There is no benefit under Octane.
+
+</Callout>
+
+## Keep encrypted broadcasts encrypted in the queue
+
+Previously, broadcast events implementing `ShouldBeEncrypted` were still stored as plain serialized data in the queue. The same gap affected the broadcast stage of encrypted notifications. PRs [#63114](https://github.com/laravel/framework/pull/63114) and [#63116](https://github.com/laravel/framework/pull/63116) close that.
+
+```php title="app/Events/InvoiceUpdated.php"
+use Illuminate\Contracts\Broadcasting\ShouldBroadcast;
+use Illuminate\Contracts\Queue\ShouldBeEncrypted;
+use Illuminate\Foundation\Events\Dispatchable;
+use Illuminate\Queue\SerializesModels;
+
+class InvoiceUpdated implements ShouldBroadcast, ShouldBeEncrypted
+{
+    use Dispatchable, SerializesModels;
+
+    public function __construct(public int $invoiceId, public string $secretNote) {}
+}
+```
+
+The same interface works on a queued notification that broadcasts. Unique broadcasts inherit the flag. `afterCommit` events are stored encrypted after commit and discarded on rollback.
+
+We verified this with a real SQLite database queue and `queue:work`:
+
+- The stored payload of an encrypted event did not contain the secret. The worker decrypted it and broadcast the original data.
+- Events and notifications without the interface stayed unencrypted.
+- Unique encrypted events, immediate notifications, and two-stage queued notifications also encrypted correctly.
+
+<Callout type="gotcha" title="Only the queued job payload at rest is encrypted">
+
+When the worker broadcasts, subscribers receive the original data. Still use private channels for sensitive broadcasts. Outer queue metadata remains readable, including the event class name in `displayName`. Encryption applies when a new payload is created. Jobs already sitting in the queue are not rewritten. `ShouldBroadcastNow` sends immediately and stores no queued job.
+
+</Callout>
+
+## Smaller improvements for providers and monitoring
+
+### `bootConsole()` for console-only provider boot
+
+A service provider can now define `bootConsole()`. Laravel calls it only when `runningInConsole()`, after `boot()` and before the provider's booted callbacks. The base `ServiceProvider` does not define the method. It supports dependency injection and inheritance. If `boot()` throws, `bootConsole()` does not run.
+
+```php title="app/Providers/AppServiceProvider.php"
+public function bootConsole(): void
+{
+    $this->commands([
+        // console-only commands
+    ]);
+}
+```
+
+Use it for registering package commands, publishing resources, and loading migrations. Console here means the CLI process as a whole, including tests and queue workers. It is not limited to Artisan commands that perform a specific task. Packages that still support Laravel versions before 13.50 should keep the `runningInConsole()` check.
+
+### Runtime on `ScheduledBackgroundTaskFinished`
+
+`ScheduledBackgroundTaskFinished` now receives an optional `$runtime` in seconds, rounded to 2 decimals:
+
+```php
+public function __construct(public Event $task, public ?float $runtime = null)
+```
+
+The event also fires for failed background tasks. Manual `schedule:finish` without the start variable gives `null`. Old one-argument construction still works. The runtime is measured when `schedule:finish` fires, after the task's after-callbacks.
+
+### Extra fields on `QueueBusy`
+
+`QueueBusy` still receives `$connectionName`, `$queue`, and `$size`. `queue:monitor` now also fills optional `$pending`, `$delayed`, `$reserved`, and `$oldestPending`. The event fires when total size is **greater than or equal to** `--max`. The docblock calls `$oldestPending` a creation timestamp, but the database queue returns the job's `available_at` timestamp.
+
+### Container switching for Octane and packages
+
+`Dispatcher::setContainer()`, `Kernel::setApplication()`, and `Manager::setContainer()` let long-running processes point those objects at a new container. New event listeners resolve from the new container. An existing Artisan instance is not replaced automatically; reset it with `setArtisan(null)`. `Manager::setContainer()` now also adopts the new container's config. Already-created drivers stay until `forgetDrivers()`. The new container must provide `config`.
+
+## Upgrade notes
+
+```bash
+composer update laravel/framework
+```
+
+Opt-in changes: `usePrefetchRoute()`, `preload:cache`, and `bootConsole()`. Automatic changes: `#[Refreshes]` updates on PostgreSQL and SQLite, encryption of newly queued `ShouldBeEncrypted` broadcasts, `manifestHash()` switching to xxh128, and the extra `QueueBusy` fields when you already listen to that event.
+
+Watch these behaviour changes:
+
+- `Vite::manifestHash()` values change. Restart Octane and other long-running workers after a frontend deploy.
+- AFTER UPDATE triggers can change a column after `RETURNING` has already read it. Call `refresh()` if you need that later value.
+- `Manager::setContainer()` now requires the new container to provide `config`.
+
+A few other fixes from the release notes, described here as the PRs describe them: production 404 responses hide model and enum class names ([#63108](https://github.com/laravel/framework/pull/63108)); signed URL `ignoreQuery` closures receive resolved parameter names ([#63248](https://github.com/laravel/framework/pull/63248)); signed URLs accept only a single numeric `expires` ([#63252](https://github.com/laravel/framework/pull/63252)); restoring a user from a remember cookie stores the password hash in the session ([#63210](https://github.com/laravel/framework/pull/63210)). Other fixes include cursor pagination with `orWhere` ([#63096](https://github.com/laravel/framework/pull/63096)), LazyCollection `containsManyItems()` honouring its callback ([#63102](https://github.com/laravel/framework/pull/63102)), and `schedule:run` no longer showing `DONE` for failed tasks ([#63197](https://github.com/laravel/framework/pull/63197)).
+
+## Try it yourself
+
+<TryIt title="Move the prefetch list onto a route">
+
+In a Laravel 13.50 app that already builds with Vite:
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Support\Facades\Vite;
+
+public function boot(): void
+{
+    Vite::prefetch(concurrency: 3)
+        ->usePrefetchRoute('resources/js/app.js');
+}
+```
+
+```bash
+php artisan route:list --name=vite.prefetch
+```
+
+You should see `vite.prefetch` pointing at `_vite/prefetch`. Load a page, then confirm the first HTML no longer contains the long inline asset list. If you cache routes, run `php artisan route:cache` after adding this.
+
+On SQLite or PostgreSQL you can also save a `#[Refreshes]` model and watch the query log: one `UPDATE ... RETURNING`, no follow-up `SELECT`.
+
+</TryIt>
+
+## Recap
+
+- Laravel 13.50.0 can serve the Vite prefetch list from a signed, cacheable route. Call `Vite::prefetch()` and `usePrefetchRoute()` in `register()` or `boot()`, then rebuild `route:cache` if you use it.
+- `#[Refreshes]` model updates on PostgreSQL and SQLite return the refreshed columns from the same `UPDATE`. Other drivers fall back to update-then-select. There is no Eloquent `updateReturning()` method.
+- `preload:cache` writes an OPcache preload file. You still set `opcache.preload` and reload PHP-FPM. The published timings are the PR author's benchmark.
+- Queued broadcasts and broadcast notifications that implement `ShouldBeEncrypted` now encrypt the job payload. Subscribers still receive the original data, so keep private channels.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Does Laravel 13.50 change Vite prefetching unless I opt in?', a: 'No. Without usePrefetchRoute(), Laravel still writes the prefetch list into the first HTML, same as before. You also still need Vite::prefetch(). The route is not registered until you call both.' },
+  { q: 'Does UPDATE RETURNING for #[Refreshes] work on MySQL?', a: 'No. Model saves on MySQL, MariaDB, and SQL Server still run a normal update and then a SELECT. Direct DB::table()->updateReturning() throws RuntimeException on those drivers. PostgreSQL and SQLite compile UPDATE ... RETURNING. We ran the SQLite path; PostgreSQL was checked via grammar compilation.' },
+  { q: 'Does ShouldBeEncrypted hide broadcast data from WebSocket subscribers?', a: 'No. Only the queued job payload at rest is encrypted. When the worker broadcasts, subscribers receive the original data. Use private channels for sensitive broadcasts. ShouldBroadcastNow stores no queued job.' },
+  { q: 'Does OPcache preloading help Laravel Octane?', a: 'No. The preload file is read when the PHP process starts. Octane keeps workers alive, and the PR notes no benefit under Octane. Preloading is aimed at PHP-FPM, with a reload after every deploy.' },
+  { q: 'Why did the Vite prefetch route disappear after I cached routes?', a: 'The route is included in route:cache. If you change the URI or name, rebuild the cache. Also configure usePrefetchRoute() in register() or boot(). A later booted callback is too late: the route is missing and rendering fails.' },
+]} />
+
+## Next steps
+
+- [Laravel 13.49: Sleep guards, Refreshes RETURNING & 6 security fixes](/laravel-13-49-stray-sleeping-refreshes-security)
+- [Laravel insertOrIgnoreReturning(): Return Only New Rows](/laravel-insert-or-ignore-returning)
+- [Laravel docs: asset prefetching](https://laravel.com/docs/13.x/vite#asset-prefetching)
+- [Laravel docs: refreshing model attributes](https://laravel.com/docs/13.x/eloquent)
+
+## Sources
+
+- [laravel/framework v13.50.0 release](https://github.com/laravel/framework/releases/tag/v13.50.0) (29 Dec 2026, 21:49 UTC)
+- [PR #62973: Offload Vite's prefetch assets to a route](https://github.com/laravel/framework/pull/62973)
+- [PR #63101: Return #[Refreshes] columns from the update on Postgres and SQLite](https://github.com/laravel/framework/pull/63101)
+- [PR #63185: Remove updateReturning() from the Eloquent builder](https://github.com/laravel/framework/pull/63185)
+- [PR #63170: Add a command to generate an OPcache preload file](https://github.com/laravel/framework/pull/63170)
+- [PR #63114: Encrypt queued broadcast events that implement ShouldBeEncrypted](https://github.com/laravel/framework/pull/63114)
+- [PR #63116: Encrypt queued broadcast notifications that implement ShouldBeEncrypted](https://github.com/laravel/framework/pull/63116)
+- [PR #63191: Add bootConsole() hook for console-only provider booting](https://github.com/laravel/framework/pull/63191)
+- [PR #63257: Use bootConsole() for console-only provider bootstrapping](https://github.com/laravel/framework/pull/63257)
+- [PR #62981: Include runtime in ScheduledBackgroundTaskFinished](https://github.com/laravel/framework/pull/62981)
+- [PR #63149: Include queue metrics in queue busy event](https://github.com/laravel/framework/pull/63149)
+- [PR #63111: Allow setting the application of the event dispatcher, console kernel and manager config](https://github.com/laravel/framework/pull/63111)
+- [Laravel 13.50.0 source: Foundation\\Vite](https://github.com/laravel/framework/blob/v13.50.0/src/Illuminate/Foundation/Vite.php)
+- [Laravel 13.50.0 source: Eloquent\\Model](https://github.com/laravel/framework/blob/v13.50.0/src/Illuminate/Database/Eloquent/Model.php)
+- [Laravel docs: Vite asset prefetching](https://laravel.com/docs/13.x/vite#asset-prefetching)
+- [Laravel docs: Eloquent Refreshes attribute](https://laravel.com/docs/13.x/eloquent)
+- [PHP manual: opcache.preload](https://www.php.net/manual/en/opcache.configuration.php#ini.opcache.preload)
+- Verified on Laravel 13.50.0, PHP 8.4.23, and SQLite 3.45.2 with Pest 4.7.8 (58 tests, 375 assertions). PostgreSQL UPDATE ... RETURNING SQL checked via grammar compilation. MySQL, MariaDB, and SQL Server checked at the grammar level. OPcache tests covered preload file generation and syntax; this PHP build did not include Zend OPcache, so real preloading performance was not measured.
