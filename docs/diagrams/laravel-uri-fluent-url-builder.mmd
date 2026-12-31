@@ -1,0 +1,8 @@
+flowchart TD
+  A["Current request"] --> B["Original Uri: request->uri()"]
+  B --> C["withQuery(): category links"]
+  B --> D["withoutQuery(): clear search"]
+  E["Uri::route(): reset link"] --> F["Inertia sends URL strings"]
+  C --> F
+  D --> F
+  F --> G["Vue renders Link components"]

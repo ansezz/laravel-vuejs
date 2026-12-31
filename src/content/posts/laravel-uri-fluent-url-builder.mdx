@@ -1,0 +1,406 @@
+---
+id: 273
+title: "Laravel Uri: Build and Edit URLs Without parse_url()"
+seoTitle: "Laravel Uri: fluent URL and query string builder"
+excerpt: "Laravel's Uri class edits query strings and builds route links. Use it to send filter links to an Inertia Vue page without parse_url()."
+date: 2026-12-31T10:40:00Z
+snippet: "$request->uri()->withoutQuery('page')"
+categories: [laravel]
+tags: [laravel, php, inertia, vuejs]
+---
+
+Your customer is on page 3 of a search for "C++ & mint tea" and clicks the Tea category. The new link loses the search, adds a second `?`, or puts the page number after `#results`. String concatenation did its best.
+
+Laravel has a class for this: `Illuminate\Support\Uri`. It reads and rewrites URLs one part at a time, and each change returns a new object.
+
+<TLDR
+  audience="Laravel 12 and 13 developers building filter links, pagination or redirects, especially for Inertia + Vue"
+  learn={[
+    'How to read and change parts of a URL with Uri',
+    'Which query method merges, replaces or removes parameters',
+    'How to send filter links to an Inertia Vue page',
+    'Which edits break a signed URL',
+  ]}
+  tested="Laravel 13.50.0 · PHP 8.4.23 · Inertia Laravel 3.5.1 · Pest 4.7.8 (11 tests, 49 assertions)"
+>
+
+- Start with `$request->uri()`, `Uri::of()`, `Uri::to()` or `Uri::route()`, then chain `withQuery()`, `withoutQuery()` and `replaceQuery()`.
+- Every change returns a **new** `Uri`. Assign the result, or nothing happens.
+- `Uri` objects serialize to JSON strings, so you can pass them straight to Inertia props.
+- Pass every signed-URL parameter when you sign the route. Changing the query afterwards invalidates the signature.
+
+</TLDR>
+
+## What Laravel Uri is and why most people miss it
+
+`Uri` arrived in Laravel 11.35 on 10 December 2024 and wraps the [League URI](https://github.com/thephpleague/uri) package, which Laravel already installs. There is nothing extra to add with Composer.
+
+It's easy to miss because `route()`, `url()` and PHP's `parse_url()` seem to cover the job. They're fine for generating or reading one URL. Editing is where things get messy: `parse_url()` only splits a string, and PHP has no built-in function that glues the pieces back together.
+
+## The usual way vs Laravel Uri
+
+Say you want to change the sorting, go back to page 1, and keep everything else, including the `#results` fragment.
+
+<CodeCompare before="Usual way: parse_url()" after="Laravel Uri">
+
+```php
+$current = 'https://shop.test/products?search=tea&page=3&sort=name#results';
+
+$parts = parse_url($current);
+parse_str($parts['query'] ?? '', $query);
+
+$query['sort'] = 'newest';
+unset($query['page']);
+
+$next = $parts['scheme'].'://'.$parts['host']
+    .(isset($parts['port']) ? ':'.$parts['port'] : '')
+    .($parts['path'] ?? '')
+    .'?'.http_build_query($query)
+    .(isset($parts['fragment']) ? '#'.$parts['fragment'] : '');
+```
+
+```php
+use Illuminate\Support\Uri;
+
+$current = 'https://shop.test/products?search=tea&page=3&sort=name#results';
+
+$next = Uri::of($current)
+    ->withQuery(['sort' => 'newest'])
+    ->withoutQuery('page')
+    ->value();
+
+// https://shop.test/products?search=tea&sort=newest#results
+```
+
+</CodeCompare>
+
+The first version still ignores usernames and passwords in the URL, and it leaves a trailing `?` if you remove every parameter. The second version drops the `?` when the query becomes empty.
+
+## Create and inspect a Uri
+
+Pick the starting point that matches what you have:
+
+```php
+use Illuminate\Support\Uri;
+
+$uri = Uri::of('https://shop.test/catalog/tea?search=mint#products');
+
+$uri->host();                  // shop.test
+$uri->path();                  // catalog/tea
+$uri->pathSegments()->all();   // ['catalog', 'tea']
+$uri->query()->get('search');  // mint
+$uri->fragment();              // products
+
+Uri::to('/catalog');                       // absolute URL for a path
+Uri::route('products.index');              // named route
+Uri::route('products.index', [], false);   // relative: /products
+```
+
+Inside a controller, `$request->uri()` starts from the current request, query string included. You can also chain `withScheme()`, `withHost()`, `withPort()`, `withPath()` and `withFragment()`.
+
+## Choose the right query method
+
+All of these start from the same URL and return a new `Uri`:
+
+| Method | What it does |
+|---|---|
+| `withQuery([...])` | Adds parameters and overwrites existing keys |
+| `withQueryIfMissing([...])` | Adds only the keys that aren't there yet |
+| `pushOntoQuery($key, $value)` | Adds a value to a list parameter |
+| `withoutQuery($keys)` | Removes one key or a list of keys |
+| `replaceQuery([...])` | Throws away the old query and uses the new one |
+
+```php
+use Illuminate\Support\Uri;
+
+$base = Uri::of('https://shop.test/products?search=tea&page=3');
+
+$base->withQuery(['sort' => 'name'])->value();
+// https://shop.test/products?search=tea&page=3&sort=name
+
+$base->withQueryIfMissing(['page' => 1, 'view' => 'grid'])->value();
+// https://shop.test/products?search=tea&page=3&view=grid
+
+$base->pushOntoQuery('color', ['red', 'blue'])->pushOntoQuery('color', 'red')->value();
+// https://shop.test/products?search=tea&page=3&color%5B0%5D=red&color%5B1%5D=blue
+
+$base->replaceQuery([])->value();
+// https://shop.test/products
+```
+
+Notice that adding `red` twice didn't duplicate it: `pushOntoQuery()` removes duplicate values from a list.
+
+## Build filter links for an Inertia Vue catalog
+
+Let's build a small tea shop catalog. Changing a category or clearing the search should return to the first page. Sorting should keep a default of `newest` unless the customer picked another one.
+
+```php title="app/Services/CatalogLinks.php"
+<?php
+
+namespace App\Services;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Uri;
+
+class CatalogLinks
+{
+    public function build(Request $request): array
+    {
+        $current = $request->uri()
+            ->withQueryIfMissing(['sort' => 'newest']);
+
+        $categories = [];
+
+        foreach (['tea' => 'Tea', 'coffee' => 'Coffee'] as $slug => $label) {
+            $categories[] = [
+                'label' => $label,
+                'url' => $current
+                    ->withQuery(['category' => $slug])
+                    ->withoutQuery('page'),
+            ];
+        }
+
+        return [
+            'categories' => $categories,
+            'clearSearch' => $current->withoutQuery(['search', 'page']),
+            'reset' => Uri::route('products.index'),
+        ];
+    }
+}
+```
+
+Because `Uri` is immutable, every link starts from the same `$current` object. The Tea link can't leak its category into the Coffee link.
+
+Now send those links with Inertia:
+
+```php title="routes/web.php"
+use App\Services\CatalogLinks;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+use Inertia\Inertia;
+
+Route::get('/products', function (Request $request, CatalogLinks $links) {
+    return Inertia::render('Products/Index', [
+        'filters' => $request->only(['category', 'search']),
+        'links' => $links->build($request),
+    ]);
+})->name('products.index');
+```
+
+`Uri` implements `JsonSerializable`, so Inertia converts each object into a plain URL string. In Vue, use those strings with `Link`:
+
+```vue title="resources/js/pages/Products/Index.vue"
+<script setup lang="ts">
+import { Link } from '@inertiajs/vue3'
+
+defineProps<{
+  filters: { category?: string; search?: string }
+  links: {
+    categories: { label: string; url: string }[]
+    clearSearch: string
+    reset: string
+  }
+}>()
+</script>
+
+<template>
+  <nav aria-label="Product filters">
+    <Link
+      v-for="category in links.categories"
+      :key="category.label"
+      :href="category.url"
+      preserve-scroll
+    >
+      {{ category.label }}
+    </Link>
+
+    <Link v-if="filters.search" :href="links.clearSearch" preserve-scroll>
+      Clear search
+    </Link>
+    <Link :href="links.reset">Reset all filters</Link>
+  </nav>
+</template>
+```
+
+Laravel handles the encoding on the server. Your Vue component only renders links.
+
+### Return a Uri as a redirect
+
+`Uri` is also a response. Return one from a route and Laravel sends a 302 redirect. Use `redirect()` if you need another status code:
+
+```php title="routes/web.php"
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Uri;
+
+Route::get('/old-products', function (Request $request) {
+    return Uri::route('products.index')
+        ->replaceQuery($request->query())
+        ->redirect(301);
+});
+
+Route::get('/tea', function () {
+    return Uri::route('products.index', ['category' => 'tea']);
+});
+```
+
+<Diagram
+  name="laravel-uri-fluent-url-builder"
+  alt="The current request becomes a Uri object. From that same object, withQuery creates category links, withoutQuery creates a clear-search link, and a named route creates a reset link. Inertia sends the links to Vue as strings."
+  caption="Each branch creates a new URL. The original stays unchanged."
+/>
+
+## Create signed URLs with Uri
+
+Put all query parameters in the route parameters when you create a signed link:
+
+```php
+use Illuminate\Support\Uri;
+
+$download = Uri::temporarySignedRoute(
+    'invoices.show',
+    now()->addMinutes(15),
+    ['invoice' => 5, 'download' => 1],
+);
+```
+
+The route needs the `signed` middleware to check the signature. If you later call `$download->withQuery(['download' => 2])`, Laravel rejects the link with a 403. A fragment is added after the signed part and isn't sent to the server, so `$download->withFragment('pdf')` still works.
+
+## Gotchas to know before you switch
+
+### Edits do nothing unless you keep the result
+
+```php
+use Illuminate\Support\Uri;
+
+$url = Uri::of('https://shop.test/products?page=3');
+
+$url->withoutQuery('page');
+$url->value(); // still https://shop.test/products?page=3
+
+$url = $url->withoutQuery('page');
+$url->value(); // https://shop.test/products
+```
+
+The same applies inside `when()`. Return the changed object from the callback:
+
+```php
+use Illuminate\Support\Uri;
+
+$search = 'C++ & mint tea';
+
+$url = Uri::to('/products')
+    ->when($search !== '', fn (Uri $uri) => $uri->withQuery(['search' => $search]));
+
+$url->value();
+// https://shop.test/products?search=C%2B%2B%20%26%20mint%20tea
+```
+
+### Raw URLs and Laravel requests decode plus signs differently
+
+HTML forms and JavaScript's `URLSearchParams` encode a space as `+`. If you pass such a URL straight to `Uri::of()`, a `+` stays a literal plus, because League URI decodes with RFC 3986 rules by default.
+
+```php
+use Illuminate\Support\Uri;
+
+Uri::of('https://shop.test/products?search=mint+tea')
+    ->withQuery(['page' => 2])
+    ->value();
+
+// https://shop.test/products?search=mint%2Btea&page=2
+```
+
+`$request->uri()` doesn't have this surprise: Laravel rebuilds the current URL, and in my test `?search=mint+tea` became `search=mint%20tea`. For stored or external URLs that use form encoding, parse them first:
+
+```php
+use Illuminate\Support\Uri;
+
+$uri = Uri::of('https://shop.test/products?search=mint+tea&symbol=C%2B%2B#results');
+
+parse_str($uri->query()->value(), $query);
+$fixed = $uri->replaceQuery($query)->withQuery(['page' => 2]);
+
+$fixed->value();
+// https://shop.test/products?search=mint%20tea&symbol=C%2B%2B&page=2#results
+```
+
+### Rewriting a query normalizes it
+
+Any query edit parses the whole query string and writes it back. Repeated scalar keys collapse to the last value: `?tag=x&tag=y` becomes `?tag=y`. Use array syntax like `tag[]=x&tag[]=y` for multiple values.
+
+Null values disappear when Laravel builds the query string. `false` becomes `0`, and `true` becomes `1`. An empty parameter still counts as present, so `withQueryIfMissing()` won't replace `?sort=`.
+
+### Dots mean nested parameters
+
+`withQuery(['filter.color' => 'blue'])` sets `filter[color]`. That's handy for nested filters, but avoid it if a third-party API expects a literal dot in a parameter you are adding.
+
+### path() removes slashes, and decode() is only for display
+
+`Uri::of('https://shop.test/products/')->path()` returns `products`, without the leading or trailing slash. Don't use `path()` if you need to preserve the exact original path.
+
+`decode()` is for reading only. It turns `search=a%26b` into `search=a&b`, which looks like two parameters. Store and send `value()` instead.
+
+<Callout type="gotcha" title="A Uri is not a safe redirect check">
+
+Parsing a URL doesn't tell you whether it's trustworthy. Never redirect to a user-supplied URL just because `Uri::of()` accepted it. Build redirects to your own named routes, or compare the origin against an allowlist, as shown in [Laravel 13.41's Uri::origin() example](/laravel-13-41-signed-url-fix-request-uuid).
+
+</Callout>
+
+## How useful is this?
+
+**8 / 10** for catalog pages, admin tables, and anything that keeps filters in the URL. It replaces a small pile of fragile string code, and immutability makes it safe to generate several links from one starting point.
+
+If you only need to add a parameter to the current request, `$request->fullUrlWithQuery()` or `url()->query()` is already enough. For plain named routes, keep using `route()`.
+
+## Try it yourself
+
+<TryIt title="Edit a URL in Tinker">
+
+Run `php artisan tinker` and paste this:
+
+```php
+use Illuminate\Support\Uri;
+
+$uri = Uri::of('https://shop.test/products?search=tea&utm_source=mail#results');
+
+$clean = $uri->withoutQuery('utm_source')->withQuery(['page' => 2]);
+
+$clean->value(); // https://shop.test/products?search=tea&page=2#results
+$uri->value();   // the original, unchanged
+```
+
+</TryIt>
+
+## Recap
+
+- `Illuminate\Support\Uri` creates URLs from strings, paths, named routes and the current request.
+- `withQuery()` merges, `replaceQuery()` replaces, and `withoutQuery()` removes parameters while keeping the rest of the URL.
+- Every edit returns a new object, so save the result.
+- Inertia serializes `Uri` objects as strings for your Vue links.
+- Include all query parameters before signing a URL, and be careful with form-encoded `+` in raw URLs.
+
+## FAQ
+
+<FAQ items={[
+  { q: 'Which Laravel versions include Illuminate\\Support\\Uri?', a: 'It was added in Laravel 11.35 and is available in Laravel 12 and 13. These examples ran on Laravel 13.50.0.' },
+  { q: 'Do I need to install league/uri myself?', a: 'No. Laravel installs League URI as a dependency.' },
+  { q: 'How do I convert a Laravel Uri to a string?', a: 'Call value(), or cast the object with (string) $uri. Encoding it as JSON also produces a string.' },
+  { q: 'What is the difference between withQuery() and replaceQuery()?', a: 'withQuery() keeps existing parameters and adds or overwrites the ones you pass. replaceQuery() removes all existing parameters first.' },
+  { q: 'Can I change the query string of a signed URL?', a: 'Not after signing it. Changing a signed query parameter invalidates the signature. Include the parameters in the array you pass to Uri::signedRoute() or Uri::temporarySignedRoute().' },
+]} />
+
+## Next steps
+
+- [Laravel and Vue pagination](/laravel-vue-pagination)
+- [Laravel 13.41 and Uri::origin()](/laravel-13-41-signed-url-fix-request-uuid)
+- [Laravel Wayfinder query strings](/laravel-wayfinder-vue#query-strings)
+- [Laravel docs: URI helpers](https://laravel.com/docs/13.x/helpers#uri)
+
+## Sources
+
+- [Laravel docs: URI helpers](https://laravel.com/docs/13.x/helpers#uri)
+- [Laravel docs: URL generation](https://laravel.com/docs/13.x/urls#fluent-uri-objects)
+- [Laravel 11.35.0 release notes](https://github.com/laravel/framework/releases/tag/v11.35.0)
+- [PR 53731: URI parsing and mutation](https://github.com/laravel/framework/pull/53731)
+- [Laravel 13.50.0 source: Uri.php](https://github.com/laravel/framework/blob/v13.50.0/src/Illuminate/Support/Uri.php)
+- [Laravel 13.50.0 source: UriQueryString.php](https://github.com/laravel/framework/blob/v13.50.0/src/Illuminate/Support/UriQueryString.php)
